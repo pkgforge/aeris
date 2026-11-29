@@ -1,0 +1,6 @@
+//! The application's views: the pages drawn inside the main window.
+//!
+//! Each module owns one page's state and rendering. The manifest view's data
+//! model lives here before the adapters and application depend on it.
+
+pub mod manifest;

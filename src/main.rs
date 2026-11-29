@@ -5,6 +5,7 @@ mod core;
 mod runtime;
 mod styles;
 mod theme;
+mod views;
 mod xdg;
 
 fn main() {}
