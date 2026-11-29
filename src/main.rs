@@ -3,5 +3,6 @@
 mod styles;
 mod xdg;
 mod assets;
+mod theme;
 
 fn main() {}
