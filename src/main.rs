@@ -2,5 +2,6 @@
 
 mod styles;
 mod xdg;
+mod assets;
 
 fn main() {}
