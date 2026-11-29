@@ -176,11 +176,7 @@ fn use_dark(theme: AppTheme) -> bool {
 
 /// Returns the palette a theme choice resolves to.
 pub fn current_theme(theme: AppTheme) -> ThemePalette {
-    if use_dark(theme) {
-        dark()
-    } else {
-        light()
-    }
+    if use_dark(theme) { dark() } else { light() }
 }
 
 /// Converts one palette entry into an smudge color.
@@ -227,7 +223,9 @@ pub fn smudge_theme(theme: AppTheme) -> smudge::core::theme::Theme {
     result.colors.insert(ColorToken::SURFACE.0, surface);
     result.colors.insert(ColorToken::SURFACE_HOVER.0, hover);
     result.colors.insert(ColorToken::SURFACE_PRESSED.0, hover);
-    result.colors.insert(ColorToken::SURFACE_SELECTED.0, primary);
+    result
+        .colors
+        .insert(ColorToken::SURFACE_SELECTED.0, primary);
     result.colors.insert(ColorToken::TEXT.0, text);
     result.colors.insert(ColorToken::TEXT_MUTED.0, text_muted);
     result.colors.insert(ColorToken::ACCENT.0, primary);
@@ -258,12 +256,7 @@ mod tests {
     fn light_colors_are_the_exact_rgba8_tuples() {
         let palette = light();
         let actual = [
-            hsl_to_rgba8(
-                palette.bg[0],
-                palette.bg[1],
-                palette.bg[2],
-                palette.bg[3],
-            ),
+            hsl_to_rgba8(palette.bg[0], palette.bg[1], palette.bg[2], palette.bg[3]),
             hsl_to_rgba8(
                 palette.surface[0],
                 palette.surface[1],
@@ -341,12 +334,7 @@ mod tests {
     fn dark_colors_are_the_exact_rgba8_tuples() {
         let palette = dark();
         let actual = [
-            hsl_to_rgba8(
-                palette.bg[0],
-                palette.bg[1],
-                palette.bg[2],
-                palette.bg[3],
-            ),
+            hsl_to_rgba8(palette.bg[0], palette.bg[1], palette.bg[2], palette.bg[3]),
             hsl_to_rgba8(
                 palette.surface[0],
                 palette.surface[1],
@@ -472,7 +460,10 @@ mod tests {
                 assert!(theme.colors.contains_key(key));
             }
             assert_eq!(theme.colors["surface"], color_of(palette.surface));
-            assert_eq!(theme.colors[ColorToken::ACCENT.0], color_of(palette.primary));
+            assert_eq!(
+                theme.colors[ColorToken::ACCENT.0],
+                color_of(palette.primary)
+            );
             assert_eq!(
                 theme.colors[ColorToken::ACCENT_TEXT.0],
                 smudge::core::geometry::Color::WHITE
