@@ -1,0 +1,44 @@
+[package]
+name = "aeris"
+version = "0.2.1"
+edition = "2024"
+description = "Manages your package managers"
+license = "MIT"
+repository = "https://github.com/pkgforge/aeris"
+readme = "README.md"
+keywords = ["package-manager", "gui", "soar", "linux"]
+categories = ["gui"]
+
+[dependencies]
+smudge = { path = "../smudge/crates/smudge", features = ["image", "image-svg"] }
+async-trait = "0.1.89"
+env_logger = "0.11.8"
+log = "0.4.29"
+regex = "1.12"
+rfd = "0.15"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0.18"
+tokio = { version = "1.49.0", features = ["sync", "fs", "rt-multi-thread"] }
+unicode-segmentation = "1.12"
+toml = "1.0.1"
+toml_edit = "0.25.1"
+shellexpand = "3.0"
+ureq = { version = "3.2.0", features = ["json"] }
+which = "7.0"
+notify = "8.2.0"
+portable-pty = "0.9.0"
+
+[dev-dependencies]
+smudge-test = { path = "../smudge/crates/smudge-test" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = "z"
+strip = true
+lto = true
+panic = "abort"
+codegen-units = 1
