@@ -5,6 +5,7 @@
 //! keep those tasks buildable on their own. They converge here so later app
 //! modules refer to one canonical type through this root.
 
+pub mod actions;
 mod message;
 pub mod state;
 
@@ -13,6 +14,12 @@ use std::time::{Duration, Instant};
 
 pub use crate::config::View;
 pub use crate::theme::AppTheme;
+pub use actions::{
+    active_bin_path, adapters_for, changed_between, held_by, held_keys, list_package_binaries,
+    missing_manifest, perform_search, rank_results, readable, register_new, scope_note,
+    searchable_adapter_ids, searching_adapters, subsequence_score, toggle_manager, update_outcome,
+    version_of, wholesale_outcome,
+};
 pub use message::{ConfirmAction, RepoInfo};
 pub use state::{
     AdapterViewState, AppMessage, AppState, BrowseState, InstalledState, ManagerLimit, Question,

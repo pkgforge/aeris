@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use smudge::core::channel::UiSender;
 use smudge::core::reactive::RwSignal;
+use smudge::core::timer::TimerHandle;
 
 use crate::config::AerisConfig;
 use crate::core::adapter::{AdapterId, ProgressEvent, ProgressSender};
@@ -441,6 +442,8 @@ pub struct AppState {
     pub manifest_reload_due: Option<Instant>,
     /// Sends a message to the UI thread from a worker.
     pub ui_sender: Option<UiSender<AppMessage>>,
+    /// Cancels the pending debounced search when replaced or abandoned.
+    pub search_timer: Option<TimerHandle>,
 }
 
 impl Default for AppState {
@@ -502,6 +505,7 @@ impl Default for AppState {
             _manifest_watcher: None,
             manifest_reload_due: None,
             ui_sender: None,
+            search_timer: None,
         }
     }
 }
@@ -598,6 +602,8 @@ pub enum AppMessage {
         version: u64,
         /// The installed packages the managers reported.
         packages: Vec<InstalledPackage>,
+        /// The keys by which a held package can be recognised in a search.
+        held: HashSet<String>,
         /// The managers that can report installed packages.
         updatable_adapters: HashSet<String>,
         /// The reason the load failed, when it did.
@@ -726,6 +732,21 @@ pub enum AppMessage {
         adapter_id: String,
         /// The reason the save failed, when it did.
         error: Option<String>,
+    },
+    /// One package operation ended and its UI state needs cleaning up.
+    OperationFinished {
+        /// Which package operation ended.
+        kind: crate::app::actions::OperationKind,
+        /// The progress key of the operation.
+        key: String,
+        /// The adapter and package id, for marking the install state.
+        package: Option<(String, String)>,
+        /// How the operation ended.
+        status: OperationStatus,
+        /// A transient message to show, when the outcome called for one.
+        toast: Option<(ToastLevel, String)>,
+        /// Whether the installed list should be loaded again.
+        reload_installed: bool,
     },
     /// The result of trying to launch a binary.
     Launched {
@@ -956,6 +977,7 @@ mod tests {
         assert!(state.adapter.is_none());
         assert!(state.question.is_none());
         assert!(state.ui_sender.is_none());
+        assert!(state.search_timer.is_none());
         assert!(state.output_log.is_empty());
     }
 
@@ -1006,7 +1028,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 34 AppMessage variants can be constructed with its payload.
+    /// Every one of the 35 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1072,6 +1094,7 @@ mod tests {
             AppMessage::InstalledList {
                 version: 2,
                 packages: Vec::new(),
+                held: HashSet::new(),
                 updatable_adapters: HashSet::new(),
                 error: None,
             },
@@ -1178,6 +1201,14 @@ mod tests {
                 adapter_id: "soar".into(),
                 error: None,
             },
+            AppMessage::OperationFinished {
+                kind: crate::app::actions::OperationKind::Install,
+                key: "soar:demo".into(),
+                package: Some(("soar".into(), "demo".into())),
+                status: OperationStatus::Completed,
+                toast: Some((ToastLevel::Success, "Installed demo".into())),
+                reload_installed: true,
+            },
             AppMessage::Launched {
                 label: "demo".into(),
                 error: None,
@@ -1199,7 +1230,7 @@ mod tests {
                 reason: None,
             },
         ];
-        assert_eq!(messages.len(), 34);
+        assert_eq!(messages.len(), 35);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));
@@ -1249,13 +1280,14 @@ mod tests {
         assert!(matches!(wrapped, AppMessage::Progress(_)));
     }
 
-    /// AppState keeps all 54 fields the source root owned, in the same roles.
+    /// AppState keeps all 54 source fields plus the search timer handle that
+    /// makes the debounce cancellable, in the same roles.
     #[test]
-    fn app_state_has_fifty_four_fields() {
+    fn app_state_has_fifty_five_fields() {
         let state = AppState::default();
         macro_rules! count_fields {
             () => { 0usize };
-            ($head:expr $(, $tail:expr)*) => { 1usize + count_fields!($($tail),*) };
+            ($head:expr $(, $tail:expr)*) => {{ let _ = &$head; 1usize + count_fields!($($tail),*) }};
         }
         assert_eq!(
             count_fields!(
@@ -1312,9 +1344,10 @@ mod tests {
                 &state.manifest_watcher_rx,
                 &state._manifest_watcher,
                 &state.manifest_reload_due,
-                &state.ui_sender
+                &state.ui_sender,
+                &state.search_timer
             ),
-            54
+            55
         );
     }
 }
