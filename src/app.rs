@@ -7,6 +7,7 @@
 
 pub mod actions;
 mod message;
+pub mod shell;
 pub mod state;
 
 use std::collections::{HashMap, HashSet};
@@ -24,9 +25,9 @@ pub use actions::{
 };
 pub use message::{ConfirmAction, RepoInfo, WorkScope};
 pub use state::{
-    AdapterViewState, AppMessage, AppState, BrowseState, InstalledState, ManagerLimit,
-    OUTPUT_LOG_LINES, Question, RegisteredAdapter, RegistryTest, SettingsEdit, SettingsEditScope,
-    SettingsState, TOAST_DURATION, UpdatesState,
+    AdapterViewState, AppMessage, AppState, BrowseState, EscapeTarget, InstalledState,
+    ManagerLimit, OUTPUT_LOG_LINES, Question, RegisteredAdapter, RegistryTest, SettingsEdit,
+    SettingsEditScope, SettingsState, TOAST_DURATION, UpdatesState,
 };
 
 use smudge::core::channel::UiSender;
@@ -209,6 +210,35 @@ fn select_default_mode(manager: &crate::core::adapter_manager::AdapterManager) -
     } else {
         PackageMode::User
     }
+}
+
+/// Switches the scope shown, when an enabled manager can work in the new one.
+///
+/// A manager turned off does not count, so switching to a scope only it
+/// offered would leave the views showing packages nobody can act on. The
+/// per-view caches are invalidated so the next render loads the new scope.
+fn toggle_mode(state: &mut AppState) {
+    let wanted = match state.current_mode {
+        PackageMode::User => PackageMode::System,
+        PackageMode::System => PackageMode::User,
+    };
+    let works = state
+        .adapter_manager
+        .enabled_adapters()
+        .iter()
+        .any(|info| match wanted {
+            PackageMode::User => info.capabilities.supports_user_packages,
+            PackageMode::System => info.capabilities.supports_system_packages,
+        });
+    if !works {
+        return;
+    }
+    state.current_mode = wanted;
+    state.installed_state.loaded = false;
+    state.installed_state.packages.clear();
+    state.updates_state.checked = false;
+    state.updates_state.updates.clear();
+    state.updates_state.limits.clear();
 }
 
 /// Watches the manifest's parent directory for changes to the manifest path.
@@ -972,6 +1002,19 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                 );
             }
         }
+        AppMessage::SetView { view } => state.current_view = view,
+        AppMessage::ToggleMode => toggle_mode(state),
+        AppMessage::DismissEscape { item } => match item {
+            EscapeTarget::SettingsEdit => actions::close_settings_edit(state),
+            EscapeTarget::ManifestEdit => actions::close_manifest_edit(state),
+            EscapeTarget::RunPicker => state.run_picker = None,
+            EscapeTarget::BrowseSelection => state.browse_state.selected.clear(),
+            EscapeTarget::InstalledSelection => state.installed_state.selected.clear(),
+            EscapeTarget::BrowseDetail => {
+                state.browse_state.selected_package = None;
+                state.browse_state.selected_detail = None;
+            }
+        },
         AppMessage::ManifestChanged => actions::process_manifest_watch(state),
         AppMessage::ReloadManifest => actions::reload_manifest_diff(state),
         AppMessage::AdapterAvailability {
@@ -2902,5 +2945,90 @@ mod tests {
 
         let mut state = AppState::default();
         dispatch(&mut state, ConfirmAction::ImportInstalledManifest);
+    }
+
+    /// The shell's navigation, scope and dismissal messages reach the state.
+    #[test]
+    fn shell_messages_navigate_toggle_and_dismiss() {
+        let mut state = AppState::default();
+
+        apply(&mut state, AppMessage::SetView { view: View::Browse });
+        assert_eq!(state.current_view, View::Browse);
+
+        state.adapter_manager.set_adapter_enabled("system", false);
+        apply(&mut state, AppMessage::ToggleMode);
+        assert_eq!(state.current_mode, PackageMode::User);
+
+        state.settings_state.edit = Some(SettingsEdit {
+            scope: SettingsEditScope::Adapter,
+            key: "cache_dir".into(),
+            label: "Cache directory".into(),
+            field_type: crate::core::config::ConfigFieldType::Text,
+            input: "/tmp/cache".into(),
+        });
+        apply(
+            &mut state,
+            AppMessage::DismissEscape {
+                item: EscapeTarget::SettingsEdit,
+            },
+        );
+        assert!(state.settings_state.edit.is_none());
+
+        state.run_picker = Some(crate::app::RunPicker {
+            package_name: "demo".into(),
+            package_key: "soar:demo@1.0".into(),
+            binaries: vec![PathBuf::from("/usr/bin/demo")],
+        });
+        apply(
+            &mut state,
+            AppMessage::DismissEscape {
+                item: EscapeTarget::RunPicker,
+            },
+        );
+        assert!(state.run_picker.is_none());
+
+        state.browse_state.selected.insert("soar:demo".into());
+        apply(
+            &mut state,
+            AppMessage::DismissEscape {
+                item: EscapeTarget::BrowseSelection,
+            },
+        );
+        assert!(state.browse_state.selected.is_empty());
+
+        state
+            .installed_state
+            .selected
+            .insert("soar:demo@1.0".into());
+        apply(
+            &mut state,
+            AppMessage::DismissEscape {
+                item: EscapeTarget::InstalledSelection,
+            },
+        );
+        assert!(state.installed_state.selected.is_empty());
+
+        state.browse_state.selected_package = Some(Package {
+            id: "demo".into(),
+            name: "demo".into(),
+            version: "1.0".into(),
+            adapter_id: "soar".into(),
+            description: None,
+            size: None,
+            homepage: None,
+            license: None,
+            installed: false,
+            update_available: false,
+            category: None,
+            tags: Vec::new(),
+            icon_url: None,
+        });
+        apply(
+            &mut state,
+            AppMessage::DismissEscape {
+                item: EscapeTarget::BrowseDetail,
+            },
+        );
+        assert!(state.browse_state.selected_package.is_none());
     }
 }

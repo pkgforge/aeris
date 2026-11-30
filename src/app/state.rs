@@ -527,6 +527,23 @@ impl std::fmt::Debug for RegisteredAdapter {
     }
 }
 
+/// The item an Escape key press clears when nothing with its own message owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeTarget {
+    /// The settings editor.
+    SettingsEdit,
+    /// The manifest editor.
+    ManifestEdit,
+    /// The run picker.
+    RunPicker,
+    /// The selected browse results.
+    BrowseSelection,
+    /// The selected installed packages.
+    InstalledSelection,
+    /// The open browse detail panel.
+    BrowseDetail,
+}
+
 /// Progress events carry the same payloads the adapters report. Results carry
 /// a version so a reply from an older request can be discarded.
 #[derive(Debug)]
@@ -813,6 +830,21 @@ pub enum AppMessage {
         /// The answer the person typed.
         answer: String,
     },
+    /// The person chose a destination in the navigation rail.
+    SetView {
+        /// The destination to show.
+        view: crate::config::View,
+    },
+    /// The person asked to switch between the user and system scopes.
+    ToggleMode,
+    /// The topmost dismissible item should be closed without an answer.
+    ///
+    /// Carry which item the root key handler chose, so one message covers
+    /// the editor, picker and selection cases of the section 6.8 order.
+    DismissEscape {
+        /// Which overlay or selection should be cleared.
+        item: EscapeTarget,
+    },
     /// A change to the manifest file was noticed on disk.
     ManifestChanged,
     /// The manifest file needs to be reloaded from disk.
@@ -1064,7 +1096,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 43 AppMessage variants can be constructed with its payload.
+    /// Every one of the 46 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1291,8 +1323,15 @@ mod tests {
                 available: true,
                 reason: None,
             },
+            AppMessage::SetView {
+                view: crate::config::View::Browse,
+            },
+            AppMessage::ToggleMode,
+            AppMessage::DismissEscape {
+                item: EscapeTarget::SettingsEdit,
+            },
         ];
-        assert_eq!(messages.len(), 43);
+        assert_eq!(messages.len(), 46);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));
