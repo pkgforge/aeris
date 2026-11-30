@@ -1,0 +1,11 @@
+//! Adapters that drive a package manager by running it.
+//!
+//! Everything one of these needs is in its manifest, so a manager that can
+//! already answer in JSON is supported by data alone. Stdin is closed for
+//! every run, so a manager that prompts sees the end of input rather than
+//! leaving the window waiting on an answer it cannot give.
+
+pub mod manifest;
+
+/// What a manager that describes itself is asked to print its manifest.
+pub const DESCRIBE_ARGS: &[&str] = &["plugin-manifest"];

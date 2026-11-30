@@ -8,6 +8,8 @@ use std::{fmt::Write, path::PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::adapters::command::manifest::{self, search_paths};
+
 /// The registry format this build reads.
 ///
 /// A listing from a newer format is refused rather than read only in part. It
@@ -126,72 +128,9 @@ pub struct PluginEntry {
     pub source: String,
 }
 
-/// The minimal manifest shape registry code needs before T11 provides the real parser.
-struct PortableManifest {
-    /// The id the adapter claims.
-    pub id: String,
-    /// The name the adapter claims.
-    pub name: String,
-    /// The version the adapter claims.
-    pub version: String,
-    /// The command that decides whether the adapter is usable.
-    pub detect_command: String,
-}
-
-/// Where manifests written by hand are looked for, until T11 provides the real parser.
-fn search_paths() -> Vec<PathBuf> {
-    let mut paths = vec![crate::xdg::data_home().join("aeris").join("adapters")];
-    paths.extend(
-        crate::xdg::data_dirs()
-            .into_iter()
-            .map(|dir| dir.join("aeris").join("adapters")),
-    );
-    paths.push(PathBuf::from("./adapters"));
-    paths
-}
-
-/// Read the manifest fields registry code uses, until T11 provides the real parser.
-fn parse_manifest(text: &str) -> Result<PortableManifest, String> {
-    let value: toml::Value =
-        toml::from_str(text).map_err(|e| format!("could not read manifest: {e}"))?;
-
-    let field = |key: &str| -> String {
-        value
-            .get(key)
-            .and_then(toml::Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-
-    let id = field("id");
-    let name = field("name");
-    let version = field("version");
-    let detect_command = value
-        .get("detect")
-        .and_then(|detect| detect.get("command"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-
-    if id.is_empty() {
-        return Err("manifest has no id".into());
-    }
-    if name.is_empty() {
-        return Err("manifest has no name".into());
-    }
-    if detect_command.is_empty() {
-        return Err("manifest has no detect.command".into());
-    }
-
-    Ok(PortableManifest {
-        id,
-        name,
-        version,
-        detect_command,
-    })
-}
-
-/// Compare alphanumeric segments, with text comparison where both do not parse as numbers, until T12 provides the real version parser.
+/// Compare alphanumeric segments, with text comparison where both do not parse as numbers.
+///
+/// Converges to `crate::adapters::command::version::at_least` at T12.
 fn version_at_least(have: &str, want: &str) -> bool {
     let split = |s: &str| -> Vec<String> {
         s.split(|c: char| !c.is_ascii_alphanumeric())
@@ -400,7 +339,7 @@ pub fn download_plugin(entry: &PluginEntry) -> Result<PathBuf, String> {
 
     let text = String::from_utf8(manifest)
         .map_err(|_| format!("{} sent a manifest that is not text", entry.id))?;
-    let parsed = parse_manifest(&text).map_err(|e| format!("{}: {e}", entry.id))?;
+    let parsed = manifest::parse(&text).map_err(|e| format!("{}: {e}", entry.id))?;
 
     if parsed.id != entry.id {
         return Err(format!(
@@ -442,15 +381,15 @@ pub fn update_for(entry: &PluginEntry) -> Option<String> {
 /// The command an adapter already on disk needs in order to work.
 pub fn installed_needs(id: &str) -> Option<String> {
     let text = std::fs::read_to_string(adapter_path(id)).ok()?;
-    let manifest = parse_manifest(&text).ok()?;
+    let manifest = manifest::parse(&text).ok()?;
 
-    Some(manifest.detect_command)
+    Some(manifest.detect.command)
 }
 
 /// The version of an adapter already on disk, when its manifest gives one.
 pub fn installed_plugin_version(id: &str) -> Option<String> {
     let text = std::fs::read_to_string(adapter_path(id)).ok()?;
-    let manifest = parse_manifest(&text).ok()?;
+    let manifest = manifest::parse(&text).ok()?;
 
     (!manifest.version.is_empty()).then_some(manifest.version)
 }
