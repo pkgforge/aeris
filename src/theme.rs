@@ -3,9 +3,10 @@
 use std::sync::OnceLock;
 
 /// The color scheme the user asks aeris to use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AppTheme {
     /// Follow the desktop's reported preference.
+    #[default]
     System,
     /// Always use light colors.
     Light,
@@ -13,8 +14,10 @@ pub enum AppTheme {
     Dark,
 }
 
-/// Every theme choice, in the order the settings view lists them.
-pub const ALL: &[AppTheme] = &[AppTheme::System, AppTheme::Light, AppTheme::Dark];
+impl AppTheme {
+    /// Every theme choice, in the order the settings view lists them.
+    pub const ALL: [AppTheme; 3] = [AppTheme::System, AppTheme::Light, AppTheme::Dark];
+}
 
 /// The ten colors aeris paints with, kept as normalized HSLA fractions.
 pub struct ThemePalette {

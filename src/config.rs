@@ -29,9 +29,10 @@ fn parse_interval(written: &str) -> Option<Duration> {
 }
 
 /// The destinations the interface can show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum View {
     /// The overview of what is installed and what can be updated.
+    #[default]
     Dashboard,
     /// The list of adapters available from the registries.
     Browse,
