@@ -37,7 +37,7 @@ pub fn view(state: &AppState, signals: &UiSignals) -> impl IntoElement + use<> {
         .child(
             column()
                 .child(header(state, signals))
-                .child(content(signals)),
+                .child(content(state, signals)),
         )
         .on_key(move |event| {
             if !event.pressed || event.repeat {
@@ -220,9 +220,10 @@ fn header(state: &AppState, signals: &UiSignals) -> impl IntoElement {
 
 /// Builds the page area for the destination currently selected.
 ///
-/// Each arm renders an empty panel named for its destination. The view tasks
-/// replace these arms one at a time until T65 mounts all seven real pages.
-fn content(signals: &UiSignals) -> AnyElement {
+/// Each stub arm renders an empty panel named for its destination. T28 has
+/// replaced the Dashboard arm with the real page; the view tasks replace the
+/// rest one at a time until T65 mounts all seven real pages.
+fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
     let dashboard = signals.current_view.clone();
     let browse = signals.current_view.clone();
     let installed = signals.current_view.clone();
@@ -230,11 +231,13 @@ fn content(signals: &UiSignals) -> AnyElement {
     let adapters = signals.current_view.clone();
     let manifest = signals.current_view.clone();
     let settings = signals.current_view.clone();
+    let dashboard_hidden = dashboard.clone();
     column()
-        .child(show(
-            move || dashboard.get() == View::Dashboard,
-            placeholder_dashboard,
-        ))
+        .child(
+            panel()
+                .hidden(move || dashboard_hidden.get() != View::Dashboard)
+                .child(crate::views::dashboard::render_dashboard(state, signals)),
+        )
         .child(show(
             move || browse.get() == View::Browse,
             placeholder_browse,
@@ -260,11 +263,6 @@ fn content(signals: &UiSignals) -> AnyElement {
             placeholder_settings,
         ))
         .into_any()
-}
-
-/// Renders the empty Dashboard page.
-fn placeholder_dashboard() -> AnyElement {
-    panel().child(label(View::Dashboard.to_string())).into_any()
 }
 
 /// Renders the empty Browse page.
@@ -692,11 +690,11 @@ mod tests {
         assert!(!context.browse_detail);
     }
 
-    /// The dispatch still holds exactly seven stub arms.
+    /// The dispatch holds six stub arms after T28 mounts the real Dashboard.
     #[test]
-    fn dispatch_has_seven_stub_arms() {
+    fn dispatch_has_six_stub_arms() {
         let marker = concat!("fn ", "placeholder_");
-        assert_eq!(include_str!("shell.rs").matches(marker).count(), 7);
+        assert_eq!(include_str!("shell.rs").matches(marker).count(), 6);
     }
 
     /// The shell builds from a default state without touching a manager.

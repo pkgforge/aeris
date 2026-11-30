@@ -883,6 +883,14 @@ pub enum AppMessage {
         /// The reason it cannot be reached, when it cannot.
         reason: Option<String>,
     },
+    /// The dashboard asked for its first load of installed and updates.
+    DashboardAutoLoad,
+    /// The dashboard's Refresh action asked to reload the installed list.
+    RefreshInstalled,
+    /// The dashboard's Check Updates action asked for a fresh update check.
+    CheckUpdates,
+    /// The dashboard's Sync Repos action asked managers to sync their repos.
+    SyncRepos,
 }
 
 impl From<ProgressEvent> for AppMessage {
@@ -1121,7 +1129,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 49 AppMessage variants can be constructed with its payload.
+    /// Every one of the 53 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1362,6 +1370,10 @@ mod tests {
                 available: true,
                 reason: None,
             },
+            AppMessage::DashboardAutoLoad,
+            AppMessage::RefreshInstalled,
+            AppMessage::CheckUpdates,
+            AppMessage::SyncRepos,
             AppMessage::SetView {
                 view: crate::config::View::Browse,
             },
@@ -1370,7 +1382,7 @@ mod tests {
                 item: EscapeTarget::SettingsEdit,
             },
         ];
-        assert_eq!(messages.len(), 49);
+        assert_eq!(messages.len(), 53);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));

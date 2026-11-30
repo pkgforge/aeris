@@ -187,6 +187,12 @@ pub struct UiSignals {
     pub answer_input: RwSignal<String>,
     /// The reason the last manifest apply failed.
     pub manifest_status: RwSignal<String>,
+    /// Whether an update check has completed at least once.
+    pub updates_checked: RwSignal<bool>,
+    /// How many managers are enabled.
+    pub adapter_count: RwSignal<usize>,
+    /// How many installed packages reported a problem.
+    pub unhealthy_count: RwSignal<usize>,
     /// Last published question-open flag, set by `sync`.
     published_question_open: std::cell::Cell<bool>,
     /// Last published confirm-open flag, set by `sync`.
@@ -238,6 +244,16 @@ impl UiSignals {
             updates_loading: RwSignal::new(state.updates_state.loading),
             answer_input: state.answer_input.clone(),
             manifest_status: RwSignal::new(manifest_status_line(&state.manifest_state.status)),
+            updates_checked: RwSignal::new(state.updates_state.checked),
+            adapter_count: RwSignal::new(state.adapter_manager.enabled_adapters().len()),
+            unhealthy_count: RwSignal::new(
+                state
+                    .installed_state
+                    .packages
+                    .iter()
+                    .filter(|p| !p.is_healthy)
+                    .count(),
+            ),
             published_question_open: std::cell::Cell::new(state.question.is_some()),
             published_confirm_open: std::cell::Cell::new(state.confirm_dialog.is_some()),
             published_run_picker_open: std::cell::Cell::new(state.run_picker.is_some()),
@@ -297,6 +313,17 @@ impl UiSignals {
         self.updates_loading.set(state.updates_state.loading);
         self.manifest_status
             .set(manifest_status_line(&state.manifest_state.status));
+        self.updates_checked.set(state.updates_state.checked);
+        self.adapter_count
+            .set(state.adapter_manager.enabled_adapters().len());
+        self.unhealthy_count.set(
+            state
+                .installed_state
+                .packages
+                .iter()
+                .filter(|p| !p.is_healthy)
+                .count(),
+        );
     }
 
     /// Applies the dismissals an overlay made by writing its open flag false.
@@ -766,6 +793,10 @@ fn toggle_mode(state: &mut AppState) {
     state.updates_state.checked = false;
     state.updates_state.updates.clear();
     state.updates_state.limits.clear();
+    if state.current_view == View::Dashboard {
+        actions::load_installed(state);
+        check_updates(state);
+    }
 }
 
 /// Watches the manifest's parent directory for changes to the manifest path.
@@ -1565,7 +1596,21 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
         AppMessage::LaunchBinary { path, package_key } => {
             actions::spawn_binary(state, &path, &package_key);
         }
-        AppMessage::SetView { view } => state.current_view = view,
+        AppMessage::SetView { view } => {
+            state.current_view = view;
+            if view == View::Dashboard
+                && !state.installed_state.loaded
+                && !state.installed_state.loading
+            {
+                actions::load_installed(state);
+            }
+            if view == View::Dashboard
+                && !state.updates_state.checked
+                && !state.updates_state.loading
+            {
+                check_updates(state);
+            }
+        }
         AppMessage::ToggleMode => toggle_mode(state),
         AppMessage::DismissEscape { item } => match item {
             EscapeTarget::SettingsEdit => actions::close_settings_edit(state),
@@ -1592,8 +1637,75 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                 state.soar_problem = reason;
             }
         }
+        AppMessage::DashboardAutoLoad => {
+            if !state.installed_state.loaded && !state.installed_state.loading {
+                actions::load_installed(state);
+            }
+            if !state.updates_state.checked && !state.updates_state.loading {
+                check_updates(state);
+            }
+        }
+        AppMessage::RefreshInstalled => actions::load_installed(state),
+        AppMessage::CheckUpdates => {
+            check_updates(state);
+        }
+        AppMessage::SyncRepos => actions::sync_all_repos(state),
     }
     expire_toasts(state);
+}
+
+/// Ask the managers that can list updates for the ones available now.
+///
+/// The check runs on the shared runtime and reports one versioned result.
+/// Managers that cannot list updates still describe what they can do in the
+/// limits the Updates view shows, so the dashboard's `checked` flag becomes
+/// true once they answer.
+fn check_updates(state: &mut AppState) {
+    state.updates_state.loading = true;
+    state.updates_state.error = None;
+    state.updates_state.result_version += 1;
+    let version = state.updates_state.result_version;
+
+    let mode = state.current_mode;
+    let manager_adapters = actions::adapters_for(state, mode);
+    let ui_sender = state.ui_sender.clone();
+
+    tokio_spawn(async move {
+        let mut all_updates = Vec::new();
+        let mut limits = Vec::new();
+        for adapter in &manager_adapters {
+            let capabilities = adapter.capabilities();
+            if capabilities.can_list_updates
+                && let Ok(updates) = adapter.list_updates(mode).await
+            {
+                all_updates.extend(updates);
+            }
+            let said = if !capabilities.can_update {
+                continue;
+            } else if !capabilities.can_list_updates {
+                "does not report which packages have updates."
+            } else if !capabilities.can_update_one {
+                "updates everything it holds in one go."
+            } else {
+                continue;
+            };
+            limits.push(ManagerLimit {
+                adapter_id: adapter.info().id.clone(),
+                adapter_name: adapter.info().name.clone(),
+                said: said.to_string(),
+                can_update_all: capabilities.can_update_all,
+            });
+        }
+        post(
+            &ui_sender,
+            AppMessage::UpdatesList {
+                version,
+                updates: all_updates,
+                limits,
+                error: None,
+            },
+        );
+    });
 }
 
 /// Drop what the render loop no longer needs: children that exited and
