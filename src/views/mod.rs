@@ -4,3 +4,4 @@
 //! model lives here before the adapters and application depend on it.
 
 pub mod manifest;
+pub mod titlebar;

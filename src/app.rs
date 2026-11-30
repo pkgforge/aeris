@@ -400,6 +400,7 @@ pub fn view_with_signals(
         .background(ColorToken("bg"))
         .child(shell::view(state, &signals))
         .child(overlays::view(state, &signals))
+        .children(crate::views::titlebar::render_resize_edges())
 }
 
 /// The root element for a state whose mirrors can be built on the spot.

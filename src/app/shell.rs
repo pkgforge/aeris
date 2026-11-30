@@ -3,8 +3,8 @@
 //! The shell owns the frame around the seven pages. It reads the state it is
 //! given and builds elements; anything that has to change the state goes
 //! through the UI sender carried in that state. The seven page helpers are
-//! placeholders until the view tasks replace them, and the window controls
-//! here are a local stand-in until T27 provides the real title bar.
+//! placeholders until the view tasks replace them; the header mounts the
+//! title bar's window controls and starts a window drag from its own press.
 
 use smudge::core::input::{Handled, Key};
 use smudge::prelude::*;
@@ -87,15 +87,6 @@ pub fn mode_toggle_visible(state: &AppState) -> bool {
         && enabled
             .iter()
             .any(|info| info.capabilities.supports_system_packages)
-}
-
-/// Stands in for the window controls until T27 supplies the real title bar.
-///
-/// The shell calls this in the header so the frame is complete while the
-/// title bar task lands. T27 replaces this function with the one in
-/// `views::titlebar`; nothing outside this module depends on it.
-fn window_controls() -> impl IntoElement {
-    row().child(button("Close"))
 }
 
 /// Builds the 200 pixel navigation rail.
@@ -223,7 +214,8 @@ fn header(state: &AppState, signals: &UiSignals) -> impl IntoElement {
     row()
         .child(label(move || view.get().to_string()).text_size(font_size::HEADING))
         .child(trailing)
-        .child(window_controls())
+        .child(crate::views::titlebar::window_controls())
+        .on_pointer_down(|_| crate::views::titlebar::start_move())
 }
 
 /// Builds the page area for the destination currently selected.
