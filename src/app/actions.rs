@@ -34,8 +34,8 @@ use crate::views::manifest::{
 };
 
 use super::{
-    AppMessage, AppState, AppTheme, ConfirmAction, OperationStatus, RepoInfo, SOAR_ID,
-    SettingsEdit, SettingsEditScope, Toast, ToastLevel, View,
+    AppMessage, AppState, AppTheme, ConfirmAction, OperationStatus, RepoInfo, RunPicker,
+    RunningProcess, SOAR_ID, SettingsEdit, SettingsEditScope, Toast, ToastLevel, View,
     state::{MANIFEST_RELOAD_COALESCE_MS, SEARCH_DEBOUNCE, SELF_WRITE_DEBOUNCE},
 };
 
@@ -2443,11 +2443,211 @@ pub fn process_manifest_watch(state: &mut AppState) {
     }
 }
 
+/// Run an installed package by enumerating executables in its install path.
+///
+/// A missing install path, a manager that cannot run packages, or a manager
+/// that does not say where it links commands each end with an error toast.
+/// One binary is launched at once; several open the picker for the person to
+/// choose from. Where a manager links what it installs is its own business,
+/// so the package's own adapter is asked rather than assuming every package
+/// went where the built-in one puts things.
+pub fn run_installed(state: &mut AppState, installed: InstalledPackage) {
+    let install_path = match installed.install_path.as_deref() {
+        Some(path) => PathBuf::from(path),
+        None => {
+            toast(
+                state,
+                ToastLevel::Error,
+                format!("No install path for {}", installed.package.name),
+            );
+            return;
+        }
+    };
+
+    let adapter = match state
+        .adapter_manager
+        .get_adapter(&installed.package.adapter_id)
+    {
+        Some(adapter) => adapter,
+        None => return,
+    };
+    if !adapter.capabilities().can_run {
+        toast(
+            state,
+            ToastLevel::Error,
+            format!(
+                "{} does not support running packages",
+                installed.package.adapter_id
+            ),
+        );
+        return;
+    }
+
+    let package_key = installed.unique_key();
+    let package_name = installed.package.name.clone();
+    let ui_sender = state.ui_sender.clone();
+
+    tokio_spawn(async move {
+        let paths = tokio_spawn(async move { adapter.paths().await })
+            .await
+            .unwrap_or_else(|error| {
+                Err(crate::core::adapter::AdapterError::Other(format!(
+                    "{error}"
+                )))
+            });
+
+        send(
+            &ui_sender,
+            AppMessage::RunPaths {
+                package_name,
+                package_key,
+                install_path,
+                paths,
+            },
+        );
+    });
+}
+
+/// Turn the paths a manager reported into the binaries it exposes for one
+/// install, and ask the UI to launch or pick one of them.
+///
+/// This is the UI-side second half of [`run_installed`]: it reads the manager
+/// answer without touching an adapter or blocking a worker.
+pub fn apply_run_paths(
+    state: &mut AppState,
+    package_name: String,
+    package_key: String,
+    install_path: PathBuf,
+    paths: crate::core::adapter::Result<HashMap<String, String>>,
+) {
+    let bin_path = match paths.as_ref().ok().and_then(active_bin_path) {
+        Some(bin_path) => bin_path,
+        None => {
+            toast(
+                state,
+                ToastLevel::Error,
+                format!(
+                    "{package_name} cannot be run: its manager did not say where it links commands"
+                ),
+            );
+            return;
+        }
+    };
+
+    let binaries = list_package_binaries(&install_path, &bin_path);
+    match binaries.len() {
+        0 => toast(
+            state,
+            ToastLevel::Error,
+            format!(
+                "No binaries from {} are exposed in {}",
+                install_path.display(),
+                bin_path.display()
+            ),
+        ),
+        1 => {
+            let path = binaries
+                .into_iter()
+                .next()
+                .expect("one binary was reported");
+            spawn_binary(state, &path, &package_key);
+        }
+        _ => {
+            state.run_picker = Some(RunPicker {
+                package_name,
+                binaries,
+                package_key,
+            });
+        }
+    }
+}
+
+/// Launch one binary and remember its child process under the package key.
+///
+/// The label comes from the binary's file name, falling back to `binary` for
+/// a path that has none. A failed launch says which path failed and why.
+pub fn spawn_binary(state: &mut AppState, path: &Path, package_key: &str) {
+    let label = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("binary")
+        .to_string();
+    match std::process::Command::new(path).spawn() {
+        Ok(child) => {
+            let id = state.next_run_id;
+            state.next_run_id = state.next_run_id.wrapping_add(1);
+            state
+                .running_processes
+                .entry(package_key.to_string())
+                .or_default()
+                .push(RunningProcess {
+                    id,
+                    label: label.clone(),
+                    child,
+                });
+            toast(state, ToastLevel::Info, format!("Launched {label}"));
+        }
+        Err(error) => toast(
+            state,
+            ToastLevel::Error,
+            format!("Failed to run {}: {error}", path.display()),
+        ),
+    }
+}
+
+/// Stop every running process belonging to one package.
+///
+/// Processes are keyed by the installed package's unique key, so two versions
+/// of the same package can be stopped independently. The entry is removed
+/// whether or not any child could be killed.
+pub fn stop_running(state: &mut AppState, package_key: &str) {
+    let mut killed = 0;
+    if let Some(processes) = state.running_processes.get_mut(package_key) {
+        for process in processes.iter_mut() {
+            if process.child.kill().is_ok() {
+                killed += 1;
+            }
+        }
+    }
+    state.running_processes.remove(package_key);
+    if killed > 0 {
+        toast(
+            state,
+            ToastLevel::Info,
+            format!("Stopped {killed} process(es)"),
+        );
+    }
+}
+
+/// Reap exited child processes so the running map stays accurate.
+///
+/// A child that already exited, or whose status cannot be read, is dropped.
+/// Keys left with no children are removed so a Stop button does not linger.
+pub fn reap_running(state: &mut AppState) {
+    let mut empty_keys = Vec::new();
+    for (key, processes) in state.running_processes.iter_mut() {
+        processes.retain_mut(|process| match process.child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => false,
+        });
+        if processes.is_empty() {
+            empty_keys.push(key.clone());
+        }
+    }
+    for key in empty_keys {
+        state.running_processes.remove(&key);
+    }
+}
+
 /// The tests ported from the original app root, with the exact assertions and
 /// strings of section 6.4.
 #[cfg(test)]
 mod tests {
     use super::readable;
+    use crate::app::{ToastLevel, state::AppState};
+    use crate::core::package::InstalledPackage;
+    use std::collections::HashMap;
 
     /// Older installed metadata carried a family; a search today answers with
     /// the bare name, and a shared name says nothing.
@@ -2983,5 +3183,355 @@ mod tests {
                 .contains("Manifest file is missing")
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A distinct directory name keeps each run's fixtures apart on disk.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "aeris-t21-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock is after the epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).expect("scratch directory is writable");
+        path
+    }
+
+    /// An installed package carrying the fields the run handlers read.
+    fn installed(
+        name: &str,
+        adapter_id: &str,
+        install_path: Option<std::path::PathBuf>,
+    ) -> InstalledPackage {
+        InstalledPackage {
+            package: crate::core::package::Package {
+                id: name.to_string(),
+                name: name.to_string(),
+                version: "1.0".into(),
+                adapter_id: adapter_id.to_string(),
+                description: None,
+                size: None,
+                homepage: None,
+                license: None,
+                installed: true,
+                update_available: false,
+                category: None,
+                tags: Vec::new(),
+                icon_url: None,
+            },
+            installed_at: String::new(),
+            install_size: 0,
+            install_path: install_path.map(|path| path.to_string_lossy().to_string()),
+            pinned: false,
+            auto_installed: false,
+            is_healthy: true,
+            profile: None,
+        }
+    }
+
+    /// The last toast's message, for asserting the exact section 6.4 strings.
+    fn last_message(state: &crate::app::AppState) -> &str {
+        state
+            .toasts
+            .last()
+            .expect("a toast was shown")
+            .message
+            .as_str()
+    }
+
+    /// A package with no install path is refused with the exact error toast.
+    #[test]
+    fn a_package_with_no_install_path_says_so() {
+        let mut state = crate::app::AppState::default();
+        super::run_installed(&mut state, installed("demo", "soar", None));
+        assert_eq!(last_message(&state), "No install path for demo");
+        assert_eq!(state.toasts.last().expect("toast").level, ToastLevel::Error);
+    }
+
+    /// A manager without the run capability is refused with its id in the error.
+    #[test]
+    fn a_manager_that_cannot_run_says_so() {
+        let root = scratch("cannot-run");
+        let manifest = crate::adapters::command::manifest::parse(
+            "schema_version = 1\nid = \"no-run\"\nname = \"No Run\"\n\n[detect]\ncommand = \"sh\"\n\n[ops.search]\nargs = [\"-c\", \"true\"]\noutput = { format = \"json\" }\n",
+        )
+        .expect("manifest parses");
+        let adapter: std::sync::Arc<dyn crate::core::adapter::Adapter> = std::sync::Arc::new(
+            crate::adapters::command::CommandAdapter::new(manifest, None).expect("sh is installed"),
+        );
+        assert!(!adapter.capabilities().can_run);
+        let mut state = AppState::default();
+        state.adapter_manager.register(adapter);
+        super::run_installed(&mut state, installed("demo", "no-run", Some(root.clone())));
+        assert_eq!(
+            last_message(&state),
+            "no-run does not support running packages"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// No exposed symlink is an error naming both the install path and bin path.
+    #[test]
+    fn no_exposed_binaries_names_both_paths() {
+        let root = scratch("zero-binaries");
+        let install = root.join("install");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&install).expect("install dir");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let mut state = crate::app::AppState::default();
+        let paths = HashMap::from([("bin".to_string(), bin.to_string_lossy().to_string())]);
+        super::apply_run_paths(
+            &mut state,
+            "demo".into(),
+            "soar:demo@1.0".into(),
+            install.clone(),
+            Ok(paths),
+        );
+        assert_eq!(
+            last_message(&state),
+            format!(
+                "No binaries from {} are exposed in {}",
+                install.display(),
+                bin.display()
+            )
+        );
+        assert!(state.run_picker.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A manager that cannot say where it links commands is refused exactly.
+    #[test]
+    fn a_manager_without_a_bin_path_cannot_run() {
+        let root = scratch("no-bin-path");
+        let mut state = crate::app::AppState::default();
+        super::apply_run_paths(
+            &mut state,
+            "demo".into(),
+            "soar:demo@1.0".into(),
+            root.clone(),
+            Ok(HashMap::new()),
+        );
+        assert_eq!(
+            last_message(&state),
+            "demo cannot be run: its manager did not say where it links commands"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A manager error about paths reads the same as a missing bin path.
+    #[test]
+    fn a_failed_paths_query_cannot_run() {
+        let root = scratch("paths-failed");
+        let mut state = crate::app::AppState::default();
+        super::apply_run_paths(
+            &mut state,
+            "demo".into(),
+            "soar:demo@1.0".into(),
+            root.clone(),
+            Err(crate::core::adapter::AdapterError::Other("offline".into())),
+        );
+        assert_eq!(
+            last_message(&state),
+            "demo cannot be run: its manager did not say where it links commands"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Only symlinks into the install dir are offered; other links and real
+    /// files in the bin dir are ignored.
+    #[test]
+    fn only_links_into_the_install_directory_are_binaries() {
+        let root = scratch("symlinks");
+        let install = root.join("install");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(install.join("lib")).expect("install dir");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        std::fs::write(install.join("demo"), "#!/bin/sh\nexit 0\n").expect("binary");
+        std::fs::write(install.join("lib").join("helper"), "not runnable").expect("helper");
+        std::fs::write(bin.join("manager"), "real file").expect("real file");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(install.join("demo"), bin.join("demo")).expect("good link");
+            symlink(install.join("lib").join("helper"), bin.join("helper"))
+                .expect("also inside install");
+            symlink(root.join("missing"), bin.join("broken")).expect("broken link");
+            symlink(std::env::temp_dir(), bin.join("outside")).expect("outside link");
+        }
+
+        let binaries = super::list_package_binaries(&install, &bin);
+        let names: Vec<&str> = binaries
+            .iter()
+            .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+            .collect();
+        #[cfg(unix)]
+        assert_eq!(names, vec!["demo", "helper"]);
+        #[cfg(not(unix))]
+        assert!(names.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One exposed binary is launched without opening the picker.
+    #[test]
+    fn one_binary_is_launched_and_tracked_by_unique_key() {
+        let root = scratch("one-binary");
+        let install = root.join("install");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&install).expect("install dir");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let binary = install.join("sleeper");
+        std::fs::write(&binary, "#!/bin/sh\nexec sleep 30\n").expect("binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&binary, bin.join("sleeper")).expect("link");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        }
+        let paths = HashMap::from([("bin".to_string(), bin.to_string_lossy().to_string())]);
+
+        let mut state = crate::app::AppState::default();
+        let package = installed("demo", "soar", Some(install.clone()));
+        let key = package.unique_key();
+        super::apply_run_paths(
+            &mut state,
+            "demo".into(),
+            key.clone(),
+            install.clone(),
+            Ok(paths),
+        );
+        assert!(state.run_picker.is_none());
+        assert_eq!(last_message(&state), "Launched sleeper");
+        assert_eq!(state.toasts.last().expect("toast").level, ToastLevel::Info);
+        assert_eq!(state.running_processes[&key].len(), 1);
+        assert_eq!(state.running_processes[&key][0].label, "sleeper");
+        assert_eq!(state.running_processes[&key][0].id, 1);
+        assert_eq!(state.next_run_id, 2);
+
+        super::stop_running(&mut state, &key);
+        assert_eq!(last_message(&state), "Stopped 1 process(es)");
+        assert!(!state.running_processes.contains_key(&key));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Several exposed binaries open a picker carrying every candidate.
+    #[test]
+    fn many_binaries_open_the_run_picker() {
+        let root = scratch("many-binaries");
+        let install = root.join("install");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&install).expect("install dir");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        for name in ["alpha", "beta", "gamma"] {
+            std::fs::write(install.join(name), "#!/bin/sh\nexit 0\n").expect("binary");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            for name in ["alpha", "beta", "gamma"] {
+                symlink(install.join(name), bin.join(name)).expect("link");
+            }
+        }
+        let paths = HashMap::from([("bin".to_string(), bin.to_string_lossy().to_string())]);
+        let mut state = crate::app::AppState::default();
+        super::apply_run_paths(
+            &mut state,
+            "demo".into(),
+            "soar:demo@1.0".into(),
+            install.clone(),
+            Ok(paths),
+        );
+        let picker = state.run_picker.as_ref().expect("picker opened");
+        assert_eq!(picker.package_name, "demo");
+        assert_eq!(picker.package_key, "soar:demo@1.0");
+        #[cfg(unix)]
+        assert_eq!(picker.binaries.len(), 3);
+        #[cfg(not(unix))]
+        assert!(picker.binaries.is_empty());
+        assert!(state.toasts.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A path that cannot be launched reports its name and the reason.
+    #[test]
+    fn a_failed_launch_names_the_path() {
+        let root = scratch("failed-launch");
+        let missing = root.join("absent-binary");
+        let mut state = crate::app::AppState::default();
+        super::spawn_binary(&mut state, &missing, "soar:demo@1.0");
+        let message = last_message(&state);
+        assert!(
+            message.starts_with(&format!("Failed to run {}: ", missing.display())),
+            "unexpected toast: {message}"
+        );
+        assert_eq!(state.toasts.last().expect("toast").level, ToastLevel::Error);
+        assert!(state.running_processes.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Reaping drops exited children and removes keys left with none.
+    #[test]
+    fn reaping_drops_exited_children_and_empty_keys() {
+        let root = scratch("reap");
+        let mut state = crate::app::AppState::default();
+        let key = "soar:demo@1.0".to_string();
+
+        let finished = std::process::Command::new("true")
+            .spawn()
+            .expect("a quick process starts");
+        let running = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("a long process starts");
+        state.running_processes.insert(
+            key.clone(),
+            vec![
+                crate::app::RunningProcess {
+                    id: 1,
+                    label: "done".into(),
+                    child: finished,
+                },
+                crate::app::RunningProcess {
+                    id: 2,
+                    label: "waiting".into(),
+                    child: running,
+                },
+            ],
+        );
+        state.running_processes.insert(
+            "soar:other@2.0".into(),
+            vec![crate::app::RunningProcess {
+                id: 3,
+                label: "gone".into(),
+                child: std::process::Command::new("true")
+                    .spawn()
+                    .expect("a quick process starts"),
+            }],
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        super::reap_running(&mut state);
+        let survivors = state.running_processes.get(&key).expect("key survives");
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].label, "waiting");
+        assert!(!state.running_processes.contains_key("soar:other@2.0"));
+
+        super::stop_running(&mut state, &key);
+        assert_eq!(last_message(&state), "Stopped 1 process(es)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Stopping a key with no children is silent and leaves other keys alone.
+    #[test]
+    fn stopping_an_unknown_key_is_silent() {
+        let mut state = crate::app::AppState::default();
+        super::stop_running(&mut state, "soar:absent@1.0");
+        assert!(state.toasts.is_empty());
+        assert!(state.running_processes.is_empty());
     }
 }

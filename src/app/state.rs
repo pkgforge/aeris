@@ -772,6 +772,18 @@ pub enum AppMessage {
         /// Whether the installed list should be loaded again.
         reload_installed: bool,
     },
+    /// The paths a manager reported for a package asked to run, for the UI
+    /// to turn into a launch or a picker without calling an adapter.
+    RunPaths {
+        /// The name of the package being run.
+        package_name: String,
+        /// The unique key under which launched processes are tracked.
+        package_key: String,
+        /// Where the package was installed, to match against exposed links.
+        install_path: PathBuf,
+        /// The manager's answer, or the reason it failed.
+        paths: crate::core::adapter::Result<HashMap<String, String>>,
+    },
     /// The result of trying to launch a binary.
     Launched {
         /// The name shown on the Stop button.
@@ -1052,7 +1064,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 42 AppMessage variants can be constructed with its payload.
+    /// Every one of the 43 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1253,6 +1265,12 @@ mod tests {
                 toast: Some((ToastLevel::Success, "Installed demo".into())),
                 reload_installed: true,
             },
+            AppMessage::RunPaths {
+                package_name: "demo".into(),
+                package_key: "soar:demo@1.0".into(),
+                install_path: PathBuf::from("/tmp/demo"),
+                paths: Ok(HashMap::new()),
+            },
             AppMessage::Launched {
                 label: "demo".into(),
                 error: None,
@@ -1274,7 +1292,7 @@ mod tests {
                 reason: None,
             },
         ];
-        assert_eq!(messages.len(), 42);
+        assert_eq!(messages.len(), 43);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));
