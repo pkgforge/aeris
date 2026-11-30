@@ -1,6 +1,7 @@
 //! Aeris, a desktop front end for the package managers you already have.
 
 mod assets;
+mod config;
 mod core;
 mod runtime;
 mod styles;
