@@ -6,6 +6,7 @@
 //! modules refer to one canonical type through this root.
 
 mod message;
+pub mod state;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -13,6 +14,10 @@ use std::time::{Duration, Instant};
 pub use crate::config::View;
 pub use crate::theme::AppTheme;
 pub use message::{ConfirmAction, RepoInfo};
+pub use state::{
+    AdapterViewState, AppMessage, AppState, BrowseState, InstalledState, ManagerLimit, Question,
+    RegistryTest, SettingsEdit, SettingsEditScope, SettingsState, UpdatesState,
+};
 
 /// The name shown in the window and the title bar.
 pub const APP_NAME: &str = "Aeris";

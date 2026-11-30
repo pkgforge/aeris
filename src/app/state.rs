@@ -1,0 +1,1320 @@
+//! View state and the messages that move the application forward.
+//!
+//! The five view states mirror the fields their source views kept in `App`.
+//! [`AppState`] holds everything the root owns, with GPUI handles replaced by
+//! plain values, and [`AppMessage`] is what a worker sends back to the UI.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use smudge::core::channel::UiSender;
+use smudge::core::reactive::RwSignal;
+
+use crate::config::AerisConfig;
+use crate::core::adapter::{AdapterId, ProgressEvent, ProgressSender};
+use crate::core::adapter_manager::AdapterManager;
+use crate::core::config::{AdapterConfig, ConfigFieldType, ConfigSchema};
+use crate::core::desktop::Desktop;
+use crate::core::icons::{IconIndex, IconMap};
+use crate::core::package::{InstalledPackage, Package, PackageDetail, Update};
+use crate::core::privilege::PackageMode;
+use crate::core::profile::Profile;
+use crate::core::registry::{PluginEntry, Source};
+use crate::core::repository::Repository;
+use crate::views::manifest::{ManifestApplyReport, ManifestDiff, ManifestEditKind, ManifestState};
+
+use super::{
+    ActiveOperation, AppTheme, ConfirmAction, OperationStatus, RepoInfo, RunPicker, RunningProcess,
+    Toast, ToastLevel, View,
+};
+
+/// How long a change arriving after one of our own writes is treated as ours.
+pub const SELF_WRITE_DEBOUNCE: Duration = Duration::from_millis(750);
+
+/// How long typing has to stop before the managers are asked.
+pub const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// How much of a manager's output is kept per operation.
+pub const OUTPUT_LOG_LINES: usize = 500;
+
+/// How long to wait after a notify event before reloading the manifest.
+pub const MANIFEST_RELOAD_COALESCE_MS: u64 = 200;
+
+/// How long a toast stays on screen.
+pub const TOAST_DURATION: Duration = Duration::from_secs(5);
+
+/// Everything the Browse view reads and writes.
+pub struct BrowseState {
+    /// The text the person typed into the search box.
+    pub search_query: RwSignal<String>,
+    /// The packages returned by the most recent accepted search.
+    pub search_results: Vec<Package>,
+    /// Whether a search is in flight.
+    pub loading: bool,
+    /// Whether a search has been run at all in this window.
+    pub has_searched: bool,
+    /// Why the search failed, when it did.
+    pub error: Option<String>,
+    /// Why an install failed, when it did.
+    pub install_error: Option<String>,
+    /// The number of the most recent search, for discarding stale replies.
+    pub result_version: u64,
+    /// The progress key of the package being installed.
+    pub installing: Option<String>,
+    /// The package whose detail panel is open.
+    pub selected_package: Option<Package>,
+    /// What a manager knows about the selected package.
+    pub selected_detail: Option<PackageDetail>,
+    /// Whether a detail request is in flight.
+    pub detail_loading: bool,
+    /// Why the detail request failed, when it did.
+    pub detail_error: Option<String>,
+    /// The number of the most recent detail request, for stale replies.
+    pub detail_request_id: u64,
+    /// The debounce generation the current edit belongs to.
+    pub search_debounce_version: u64,
+    /// The progress keys selected for a batch install.
+    pub selected: HashSet<String>,
+    /// The last reported status of each package, keyed by progress key.
+    pub package_progress: HashMap<String, OperationStatus>,
+    /// The managers the search is narrowed to; empty means every manager.
+    pub manager_filter: HashSet<String>,
+}
+
+impl Default for BrowseState {
+    /// Builds an empty Browse page with no search and no result.
+    fn default() -> Self {
+        Self {
+            search_query: RwSignal::new(String::new()),
+            search_results: Vec::new(),
+            loading: false,
+            has_searched: false,
+            error: None,
+            install_error: None,
+            result_version: 0,
+            installing: None,
+            selected_package: None,
+            selected_detail: None,
+            detail_loading: false,
+            detail_error: None,
+            detail_request_id: 0,
+            search_debounce_version: 0,
+            selected: HashSet::new(),
+            package_progress: HashMap::new(),
+            manager_filter: HashSet::new(),
+        }
+    }
+}
+
+/// Everything the Installed view reads and writes.
+#[derive(Debug, Default)]
+pub struct InstalledState {
+    /// The packages known to be installed.
+    pub packages: Vec<InstalledPackage>,
+    /// Whether a load is in flight.
+    pub loading: bool,
+    /// Whether the first load has completed.
+    pub loaded: bool,
+    /// Why the load failed, when it did.
+    pub error: Option<String>,
+    /// The number of the most recent load, for discarding stale replies.
+    pub result_version: u64,
+    /// The unique key of the package being removed, or `__batch__`.
+    pub removing: Option<String>,
+    /// The progress key of the package being updated, or `__batch__`.
+    pub updating: Option<String>,
+    /// The ids of managers that can report installed packages.
+    pub updatable_adapters: HashSet<String>,
+    /// Every installed package, keyed by package key.
+    pub held: HashSet<String>,
+    /// The unique keys selected for a batch removal.
+    pub selected: HashSet<String>,
+    /// The last reported status of each package, keyed by progress key.
+    pub package_progress: HashMap<String, OperationStatus>,
+}
+
+/// Something a manager cannot do that Updates would otherwise offer.
+#[derive(Debug, Clone)]
+pub struct ManagerLimit {
+    /// The manager's identifier.
+    pub adapter_id: String,
+    /// The manager's name as a person sees it.
+    pub adapter_name: String,
+    /// What the manager said it cannot do.
+    pub said: String,
+    /// Whether updating everything it holds is still on the table.
+    pub can_update_all: bool,
+}
+
+/// Everything the Updates view reads and writes.
+#[derive(Debug, Default)]
+pub struct UpdatesState {
+    /// The updates the managers reported.
+    pub updates: Vec<Update>,
+    /// Whether a check is in flight.
+    pub loading: bool,
+    /// Whether the first check has completed.
+    pub checked: bool,
+    /// Why the check failed, when it did.
+    pub error: Option<String>,
+    /// The number of the most recent check, for discarding stale replies.
+    pub result_version: u64,
+    /// The progress key of the package being updated, `__all__` or `__batch__`.
+    pub updating: Option<String>,
+    /// What each manager cannot offer in this view.
+    pub limits: Vec<ManagerLimit>,
+    /// The progress keys selected for a batch update.
+    pub selected: HashSet<String>,
+    /// The last reported status of each package, keyed by progress key.
+    pub package_progress: HashMap<String, OperationStatus>,
+}
+
+/// Which setting an open editor is editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsEditScope {
+    /// A field on the active adapter's configuration.
+    Adapter,
+    /// What a registry is called, by its place in the list.
+    RegistryName(usize),
+    /// Where a registry is read from, by its place in the list.
+    RegistryUrl(usize),
+}
+
+/// One open settings editor.
+#[derive(Debug, Clone)]
+pub struct SettingsEdit {
+    /// The setting being edited.
+    pub scope: SettingsEditScope,
+    /// The key of the setting.
+    pub key: String,
+    /// The label shown above the input.
+    pub label: String,
+    /// The kind of control the setting uses.
+    pub field_type: ConfigFieldType,
+    /// The text held in the editor.
+    pub input: String,
+}
+
+/// How a registry answered when it was last read.
+#[derive(Debug, Clone)]
+pub enum RegistryTest {
+    /// The probe is still in flight.
+    Running,
+    /// The registry offered this many adapters.
+    Offered(usize),
+    /// The probe failed with this reason.
+    Failed(String),
+}
+
+/// Everything the Settings view reads and writes.
+#[derive(Debug)]
+pub struct SettingsState {
+    /// The theme the person chose.
+    pub selected_theme: AppTheme,
+    /// The view shown when the window opens.
+    pub startup_view: View,
+    /// Whether desktop notifications were asked for.
+    pub notifications: bool,
+    /// The registries to read, in the order they are trusted.
+    pub registries: Vec<Source>,
+    /// The last probe of each registry, keyed by URL.
+    pub registry_tests: HashMap<String, RegistryTest>,
+    /// Whether aeris's own settings differ from what is on disk.
+    pub aeris_dirty: bool,
+    /// Why saving aeris's settings failed.
+    pub aeris_save_error: Option<String>,
+    /// Whether the last save of aeris's settings succeeded.
+    pub aeris_save_success: bool,
+    /// The fields the active adapter advertises.
+    pub adapter_schema: Option<ConfigSchema>,
+    /// The adapter's settings as the person has edited them.
+    pub adapter_config: AdapterConfig,
+    /// The adapter's settings as they were loaded.
+    pub adapter_config_original: AdapterConfig,
+    /// The adapter's settings as they stand on disk.
+    pub current_config: AdapterConfig,
+    /// The aeris-managed overrides, keyed by field key.
+    pub adapter_settings: HashMap<String, String>,
+    /// Whether the adapter's settings differ from what is on disk.
+    pub adapter_dirty: bool,
+    /// Why saving the adapter's settings failed.
+    pub adapter_save_error: Option<String>,
+    /// Whether the last save of the adapter's settings succeeded.
+    pub adapter_save_success: bool,
+    /// Whether a save is in flight.
+    pub saving: bool,
+    /// The editor currently open, if any.
+    pub edit: Option<SettingsEdit>,
+}
+
+impl Default for SettingsState {
+    /// Builds an unopened settings page with the default theme and view.
+    fn default() -> Self {
+        Self {
+            selected_theme: AppTheme::System,
+            startup_view: View::Dashboard,
+            notifications: true,
+            registries: Vec::new(),
+            registry_tests: HashMap::new(),
+            aeris_dirty: false,
+            aeris_save_error: None,
+            aeris_save_success: false,
+            adapter_schema: None,
+            adapter_config: AdapterConfig::default(),
+            adapter_config_original: AdapterConfig::default(),
+            current_config: AdapterConfig::default(),
+            adapter_settings: HashMap::new(),
+            adapter_dirty: false,
+            adapter_save_error: None,
+            adapter_save_success: false,
+            saving: false,
+            edit: None,
+        }
+    }
+}
+
+/// Everything the Adapters view reads and writes.
+#[derive(Default)]
+pub struct AdapterViewState {
+    /// The plugins offered by the registries.
+    pub registry_plugins: Vec<PluginEntry>,
+    /// How many registries the listing was drawn from.
+    pub registry_count: usize,
+    /// Whether a registry listing is in flight.
+    pub registry_loading: bool,
+    /// Why the registry listing failed, when it did.
+    pub registry_error: Option<String>,
+    /// When the listing on show was read.
+    pub registry_read_at: Option<std::time::SystemTime>,
+    /// Whether the page has looked for registry plugins yet.
+    pub registry_considered: bool,
+    /// The plugin being installed, if any.
+    pub installing_plugin: Option<String>,
+    /// The plugin being removed, if any.
+    pub removing_plugin: Option<String>,
+    /// The repositories each manager reported.
+    pub repos_by_adapter: HashMap<String, Vec<RepoInfo>>,
+    /// Whether each manager's repository load is in flight.
+    pub repos_loading: HashMap<String, bool>,
+    /// Whether each manager's repositories have been loaded.
+    pub repos_loaded: HashMap<String, bool>,
+    /// Why each manager's repository load failed.
+    pub repos_error: HashMap<String, String>,
+    /// The number of the most recent repository listing.
+    pub repos_version: u64,
+    /// The manager whose repositories are syncing, if any.
+    pub syncing: Option<String>,
+    /// Why a repository sync failed, when it did.
+    pub sync_error: Option<String>,
+    /// The profiles each manager reported.
+    pub profiles_by_adapter: HashMap<String, Vec<Profile>>,
+    /// Whether each manager's profile load is in flight.
+    pub profiles_loading: HashMap<String, bool>,
+    /// Why each manager's profile load failed.
+    pub profiles_error: HashMap<String, String>,
+    /// The profile being switched to, if any.
+    pub switching_profile: Option<String>,
+}
+
+/// A manager waiting on an answer, and the way to give it one.
+#[derive(Debug, Clone)]
+pub struct Question {
+    /// The manager asking the question.
+    pub adapter_id: String,
+    /// The package the question is about.
+    pub package_id: String,
+    /// What the manager wrote before it stopped, the question last.
+    pub asked: String,
+    /// Where the person's answer is sent.
+    pub answer: std::sync::mpsc::Sender<String>,
+}
+
+/// Everything the application root owns.
+pub struct AppState {
+    /// The theme the person chose.
+    pub selected_theme: AppTheme,
+    /// The destination currently shown.
+    pub current_view: View,
+    /// Whether the sidebar is expanded.
+    pub sidebar_expanded: bool,
+    /// The settings loaded from disk.
+    pub aeris_config: AerisConfig,
+    /// The manager aeris drives, absent when none could be reached.
+    pub adapter: Option<Arc<dyn crate::core::adapter::Adapter>>,
+    /// Why soar could not be used, for the adapters page to explain.
+    pub soar_problem: Option<String>,
+    /// Where the manager keeps its files, read once at startup.
+    pub paths: HashMap<String, String>,
+    /// What the desktop entries on disk say about installed packages.
+    pub desktop: Arc<Desktop>,
+    /// Which packages have a published icon, and where those are served from.
+    pub icon_index: Arc<IconIndex>,
+    /// Which icon a package is drawn with, where that is not simply its own.
+    pub icon_map: Arc<IconMap>,
+    /// Icons already on disk, by application.
+    pub icons: HashMap<String, PathBuf>,
+    /// Applications still waiting for their icon, in the order first asked.
+    pub icon_queue: VecDeque<String>,
+    /// Every application ever queued, so a redraw does not ask twice.
+    pub icon_asked: HashSet<String>,
+    /// How many icons are being fetched right now.
+    pub icons_in_flight: usize,
+    /// Which set of browse results the list is showing.
+    pub browse_list: Vec<Package>,
+    /// The version of the browse results the list was told about.
+    pub browse_list_version: u64,
+    /// Which set of installed packages the list is showing.
+    pub installed_list: Vec<InstalledPackage>,
+    /// The version of the installed list the list was told about.
+    pub installed_list_version: u64,
+    /// Which set of updates the list is showing.
+    pub updates_list: Vec<Update>,
+    /// The version of the updates list the list was told about.
+    pub updates_list_version: u64,
+    /// When aeris last wrote the declarative file itself.
+    pub last_self_write: std::cell::Cell<Option<Instant>>,
+    /// The registered managers and the ids the person turned off.
+    pub adapter_manager: AdapterManager,
+    /// Everything the Adapters view reads and writes.
+    pub adapter_view: AdapterViewState,
+    /// The action held back until the person confirms it.
+    pub confirm_dialog: Option<ConfirmAction>,
+    /// What a manager stopped to ask, and the way back to it.
+    pub question: Option<Question>,
+    /// The text of the answer being typed.
+    pub answer_input: RwSignal<String>,
+    /// The package binaries offered when one package has several.
+    pub run_picker: Option<RunPicker>,
+    /// Running processes launched via Run, keyed by package unique key.
+    pub running_processes: HashMap<String, Vec<RunningProcess>>,
+    /// The identifier for the next launched process.
+    pub next_run_id: u64,
+    /// The work currently in flight, if any.
+    pub active_operation: Option<ActiveOperation>,
+    /// The last reported status of each package, keyed by progress key.
+    pub package_progress: HashMap<String, OperationStatus>,
+    /// The identifier for the next operation record.
+    pub next_operation_id: u64,
+    /// The transient messages waiting to be shown.
+    pub toasts: Vec<Toast>,
+    /// The identifier for the next toast.
+    pub next_toast_id: u64,
+    /// The latest batch progress: adapter id, completed, total and failed.
+    pub batch_progress: Option<(String, u32, u32, u32)>,
+    /// What each manager has written, keyed by progress key.
+    pub output_log: HashMap<String, VecDeque<String>>,
+    /// The operation whose output is open, if any.
+    pub open_log: Option<String>,
+    /// Where the question text is scrolled to.
+    pub question_scroll: RwSignal<f32>,
+    /// Where the open output log is scrolled to.
+    pub output_scroll: RwSignal<f32>,
+    /// Where operations write their progress.
+    pub progress_sender: ProgressSender,
+    /// The receiving end of the progress channel, drained by the UI timer.
+    pub progress_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<ProgressEvent>>,
+    /// The scope selected for the next install.
+    pub selected_install_mode: PackageMode,
+    /// The scope currently shown.
+    pub current_mode: PackageMode,
+    /// Everything the Browse view reads and writes.
+    pub browse_state: BrowseState,
+    /// Everything the Installed view reads and writes.
+    pub installed_state: InstalledState,
+    /// Everything the Updates view reads and writes.
+    pub updates_state: UpdatesState,
+    /// Everything the Settings view reads and writes.
+    pub settings_state: SettingsState,
+    /// Everything the Manifest view reads and writes.
+    pub manifest_state: ManifestState,
+    /// The text typed into the search box.
+    pub search_input: RwSignal<String>,
+    /// Whether an overlay wants its input focused on the next render.
+    pub pending_settings_edit_focus: bool,
+    /// Receives a notification each time the watched manifest changes.
+    pub manifest_watcher_rx: Option<std::sync::mpsc::Receiver<()>>,
+    /// Kept alive so the underlying inotify or fsevent handles stay registered.
+    pub _manifest_watcher: Option<Box<dyn std::any::Any + Send>>,
+    /// The earliest instant at which a queued external reload may run.
+    pub manifest_reload_due: Option<Instant>,
+    /// Sends a message to the UI thread from a worker.
+    pub ui_sender: Option<UiSender<AppMessage>>,
+}
+
+impl Default for AppState {
+    /// Builds an empty state, with the default mode and unopened views.
+    fn default() -> Self {
+        let (progress_sender, progress_receiver) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            selected_theme: AppTheme::System,
+            current_view: View::Dashboard,
+            sidebar_expanded: false,
+            aeris_config: AerisConfig::default(),
+            adapter: None,
+            soar_problem: None,
+            paths: HashMap::new(),
+            desktop: Arc::new(Desktop::default()),
+            icon_index: Arc::new(IconIndex::default()),
+            icon_map: Arc::new(IconMap::default()),
+            icons: HashMap::new(),
+            icon_queue: VecDeque::new(),
+            icon_asked: HashSet::new(),
+            icons_in_flight: 0,
+            browse_list: Vec::new(),
+            browse_list_version: u64::MAX,
+            installed_list: Vec::new(),
+            installed_list_version: u64::MAX,
+            updates_list: Vec::new(),
+            updates_list_version: u64::MAX,
+            last_self_write: std::cell::Cell::new(None),
+            adapter_manager: AdapterManager::new(),
+            adapter_view: AdapterViewState::default(),
+            confirm_dialog: None,
+            question: None,
+            answer_input: RwSignal::new(String::new()),
+            run_picker: None,
+            running_processes: HashMap::new(),
+            next_run_id: 1,
+            active_operation: None,
+            package_progress: HashMap::new(),
+            next_operation_id: 1,
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            batch_progress: None,
+            output_log: HashMap::new(),
+            open_log: None,
+            question_scroll: RwSignal::new(0.0),
+            output_scroll: RwSignal::new(0.0),
+            progress_sender,
+            progress_receiver: Some(progress_receiver),
+            selected_install_mode: PackageMode::User,
+            current_mode: PackageMode::User,
+            browse_state: BrowseState::default(),
+            installed_state: InstalledState::default(),
+            updates_state: UpdatesState::default(),
+            settings_state: SettingsState::default(),
+            manifest_state: ManifestState::default(),
+            search_input: RwSignal::new(String::new()),
+            pending_settings_edit_focus: false,
+            manifest_watcher_rx: None,
+            _manifest_watcher: None,
+            manifest_reload_due: None,
+            ui_sender: None,
+        }
+    }
+}
+
+/// A transition a worker asks the UI thread to apply.
+///
+/// Progress events carry the same payloads the adapters report. Results carry
+/// a version so a reply from an older request can be discarded.
+#[derive(Debug)]
+pub enum AppMessage {
+    /// Bytes downloaded so far for one package.
+    ProgressDownload {
+        /// The manager doing the download.
+        adapter_id: AdapterId,
+        /// The package being downloaded.
+        package_id: String,
+        /// The number of bytes received.
+        current_bytes: u64,
+        /// The total number of bytes expected.
+        total_bytes: u64,
+    },
+    /// A stage of an operation and how far through it the manager is.
+    ProgressPhase {
+        /// The manager running the phase.
+        adapter_id: AdapterId,
+        /// The package the phase applies to.
+        package_id: String,
+        /// The manager's name for the stage.
+        phase: String,
+        /// How far through the stage the manager is, from 0 to 100.
+        progress_percent: f32,
+    },
+    /// One line as the manager wrote it, kept whole for the output log.
+    ProgressStatus {
+        /// The manager that wrote the line.
+        adapter_id: AdapterId,
+        /// The package the line is about.
+        package_id: String,
+        /// The line exactly as the manager wrote it.
+        message: String,
+    },
+    /// The manager stopped to ask something and is waiting on the answer.
+    ProgressAsked {
+        /// The manager asking the question.
+        adapter_id: AdapterId,
+        /// The package the question is about.
+        package_id: String,
+        /// The question to put to the person.
+        question: String,
+        /// Where the person's answer is sent.
+        answer: std::sync::mpsc::Sender<String>,
+    },
+    /// The operation for one package finished successfully.
+    ProgressCompleted {
+        /// The manager that finished.
+        adapter_id: AdapterId,
+        /// The package that finished.
+        package_id: String,
+    },
+    /// The operation for one package failed.
+    ProgressFailed {
+        /// The manager that failed.
+        adapter_id: AdapterId,
+        /// The package that failed.
+        package_id: String,
+        /// What the manager said about the failure.
+        error: String,
+    },
+    /// Progress across all the packages of one batch.
+    ProgressBatch {
+        /// The manager running the batch.
+        adapter_id: AdapterId,
+        /// How many packages are done.
+        completed: u32,
+        /// How many packages the batch holds.
+        total: u32,
+        /// How many of the completed packages failed.
+        failed: u32,
+    },
+    /// A raw progress event, for the cases that do not need a distinct name.
+    Progress(ProgressEvent),
+    /// The search results for one generation of the query.
+    SearchResults {
+        /// The generation the reply belongs to.
+        version: u64,
+        /// The packages returned by the managers.
+        packages: Vec<Package>,
+        /// The reason the search failed, when it did.
+        error: Option<String>,
+    },
+    /// The installed packages for one generation of the load.
+    InstalledList {
+        /// The generation the reply belongs to.
+        version: u64,
+        /// The installed packages the managers reported.
+        packages: Vec<InstalledPackage>,
+        /// The managers that can report installed packages.
+        updatable_adapters: HashSet<String>,
+        /// The reason the load failed, when it did.
+        error: Option<String>,
+    },
+    /// The available updates for one generation of the check.
+    UpdatesList {
+        /// The generation the reply belongs to.
+        version: u64,
+        /// The updates the managers reported.
+        updates: Vec<Update>,
+        /// What each manager cannot offer in this view.
+        limits: Vec<ManagerLimit>,
+        /// The reason the check failed, when it did.
+        error: Option<String>,
+    },
+    /// The detail of one package, for a particular request.
+    PackageDetail {
+        /// The request this reply answers.
+        request_id: u64,
+        /// The package the detail is about.
+        package: Package,
+        /// What the manager knows about the package, or why it failed.
+        detail: Result<PackageDetail, String>,
+    },
+    /// The plugins the registries offered.
+    RegistryResult {
+        /// Every plugin the registries listed.
+        plugins: Vec<PluginEntry>,
+        /// How many registries the listing was drawn from.
+        count: usize,
+        /// The reason the listing failed, when it did.
+        error: Option<String>,
+        /// When the listing on show was read.
+        read_at: Option<std::time::SystemTime>,
+    },
+    /// The repositories one manager reported.
+    ReposResult {
+        /// The manager whose repositories were read.
+        adapter_id: String,
+        /// The repositories it reported.
+        repos: Vec<RepoInfo>,
+        /// The reason the read failed, when it did.
+        error: Option<String>,
+    },
+    /// The complete set of repositories, keyed by manager.
+    ReposList {
+        /// The repositories of each manager.
+        repos: HashMap<String, Vec<RepoInfo>>,
+        /// The reason the load failed, when it did.
+        error: Option<String>,
+    },
+    /// The profiles one manager reported.
+    ProfilesResult {
+        /// The manager whose profiles were read.
+        adapter_id: String,
+        /// The profiles it reported.
+        profiles: Vec<Profile>,
+        /// The reason the read failed, when it did.
+        error: Option<String>,
+    },
+    /// The complete set of profiles, keyed by manager.
+    ProfilesList {
+        /// The profiles of each manager.
+        profiles: HashMap<String, Vec<Profile>>,
+        /// The reason the load failed, when it did.
+        error: Option<String>,
+    },
+    /// The repositories of one manager after a sync.
+    ReposSynced {
+        /// The manager whose repositories were synced.
+        adapter_id: String,
+        /// The repositories after the sync.
+        repos: Vec<Repository>,
+        /// The reason the sync failed, when it did.
+        error: Option<String>,
+    },
+    /// The result of comparing a manifest with the installed set.
+    ManifestDiff {
+        /// The reconciliation, or the reason it failed.
+        diff: Result<ManifestDiff, String>,
+    },
+    /// The report from applying a manifest diff.
+    ManifestApplied {
+        /// The counts from the apply, or the reason it failed.
+        report: Result<ManifestApplyReport, String>,
+    },
+    /// The manifest entry an editor is about to open.
+    ManifestEdit {
+        /// What kind of edit is being made.
+        kind: ManifestEditKind,
+        /// The values shown in the editor.
+        fields: HashMap<String, String>,
+    },
+    /// The result of probing one registry's adapters.
+    RegistryTestResult {
+        /// The URL of the registry that was probed.
+        url: String,
+        /// How the registry answered.
+        result: Result<usize, String>,
+    },
+    /// The result of installing one registry plugin.
+    PluginInstalled {
+        /// The name of the plugin.
+        name: String,
+        /// The reason the install was incomplete, when it was.
+        warning: Option<String>,
+        /// The reason the install failed, when it did.
+        error: Option<String>,
+    },
+    /// The result of removing one registry plugin.
+    PluginRemoved {
+        /// The name of the plugin.
+        name: String,
+        /// The reason the removal failed, when it did.
+        error: Option<String>,
+    },
+    /// The result of saving aeris's own settings.
+    AerisSettingsSaved {
+        /// The reason the save failed, when it did.
+        error: Option<String>,
+    },
+    /// The result of saving one adapter's settings.
+    AdapterSettingsSaved {
+        /// The manager whose settings were saved.
+        adapter_id: String,
+        /// The reason the save failed, when it did.
+        error: Option<String>,
+    },
+    /// The result of trying to launch a binary.
+    Launched {
+        /// The name shown on the Stop button.
+        label: String,
+        /// The reason the launch failed, when it did.
+        error: Option<String>,
+    },
+    /// A transient message to show for five seconds.
+    Toast {
+        /// How urgently the message should be read.
+        level: ToastLevel,
+        /// The words shown to the person.
+        message: String,
+    },
+    /// Remove a toast by its identifier.
+    RemoveToast {
+        /// The identifier of the toast to remove.
+        id: u64,
+    },
+    /// An action the person confirmed or declined.
+    ConfirmAnswer {
+        /// Whether the person accepted the action.
+        accepted: bool,
+    },
+    /// The person's answer to a manager's question.
+    QuestionAnswer {
+        /// The answer the person typed.
+        answer: String,
+    },
+    /// A change to the manifest file was noticed on disk.
+    ManifestChanged,
+    /// The manifest file needs to be reloaded from disk.
+    ReloadManifest,
+    /// A manager was retried or forgotten.
+    AdapterAvailability {
+        /// The manager whose availability changed.
+        adapter_id: String,
+        /// Whether it can now be reached.
+        available: bool,
+        /// The reason it cannot be reached, when it cannot.
+        reason: Option<String>,
+    },
+}
+
+impl From<ProgressEvent> for AppMessage {
+    /// Wraps a progress event so a worker can send it through the UI channel.
+    fn from(event: ProgressEvent) -> Self {
+        AppMessage::Progress(event)
+    }
+}
+
+impl std::fmt::Debug for AppState {
+    /// Writes the state's identity, skipping handles that cannot be shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("selected_theme", &self.selected_theme)
+            .field("current_view", &self.current_view)
+            .field("current_mode", &self.current_mode)
+            .field("adapter_count", &self.adapter_manager.list_adapters().len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The field counts of the five view states and the defaults of the root.
+
+    use super::*;
+
+    /// A Browse state with every field written out, so adding one is a compile error.
+    #[test]
+    fn browse_state_has_seventeen_fields() {
+        let state = BrowseState {
+            search_query: RwSignal::new("ripgrep".into()),
+            search_results: Vec::new(),
+            loading: false,
+            has_searched: true,
+            error: None,
+            install_error: None,
+            result_version: 3,
+            installing: None,
+            selected_package: None,
+            selected_detail: None,
+            detail_loading: false,
+            detail_error: None,
+            detail_request_id: 7,
+            search_debounce_version: 2,
+            selected: HashSet::new(),
+            package_progress: HashMap::new(),
+            manager_filter: HashSet::from(["soar".into()]),
+        };
+        assert_eq!(state.result_version, 3);
+        assert_eq!(state.detail_request_id, 7);
+        assert_eq!(state.search_debounce_version, 2);
+        assert!(state.has_searched);
+        assert_eq!(state.manager_filter.len(), 1);
+        assert_eq!(BrowseState::default().search_results.len(), 0);
+    }
+
+    /// An Installed state with every field written out.
+    #[test]
+    fn installed_state_has_eleven_fields() {
+        let state = InstalledState {
+            packages: Vec::new(),
+            loading: false,
+            loaded: true,
+            error: None,
+            result_version: 4,
+            removing: Some("__batch__".into()),
+            updating: None,
+            updatable_adapters: HashSet::new(),
+            held: HashSet::new(),
+            selected: HashSet::new(),
+            package_progress: HashMap::new(),
+        };
+        assert!(state.loaded);
+        assert_eq!(state.result_version, 4);
+        assert_eq!(state.removing.as_deref(), Some("__batch__"));
+        assert_eq!(InstalledState::default().packages.len(), 0);
+    }
+
+    /// An Updates state with every field written out.
+    #[test]
+    fn updates_state_has_nine_fields() {
+        let state = UpdatesState {
+            updates: Vec::new(),
+            loading: false,
+            checked: true,
+            error: None,
+            result_version: 5,
+            updating: Some("__all__".into()),
+            limits: Vec::new(),
+            selected: HashSet::new(),
+            package_progress: HashMap::new(),
+        };
+        assert!(state.checked);
+        assert_eq!(state.result_version, 5);
+        assert_eq!(state.updating.as_deref(), Some("__all__"));
+        assert_eq!(UpdatesState::default().updates.len(), 0);
+    }
+
+    /// An Adapter view state with every field written out.
+    #[test]
+    fn adapter_view_state_has_nineteen_fields() {
+        let state = AdapterViewState {
+            registry_plugins: Vec::new(),
+            registry_count: 2,
+            registry_loading: false,
+            registry_error: None,
+            registry_read_at: None,
+            registry_considered: true,
+            installing_plugin: None,
+            removing_plugin: None,
+            repos_by_adapter: HashMap::new(),
+            repos_loading: HashMap::new(),
+            repos_loaded: HashMap::new(),
+            repos_error: HashMap::new(),
+            repos_version: 6,
+            syncing: None,
+            sync_error: None,
+            profiles_by_adapter: HashMap::new(),
+            profiles_loading: HashMap::new(),
+            profiles_error: HashMap::new(),
+            switching_profile: None,
+        };
+        assert_eq!(state.registry_count, 2);
+        assert_eq!(state.repos_version, 6);
+        assert!(state.registry_considered);
+        assert_eq!(AdapterViewState::default().registry_plugins.len(), 0);
+    }
+
+    /// A Settings state with every field written out.
+    #[test]
+    fn settings_state_has_eighteen_fields() {
+        let state = SettingsState {
+            selected_theme: AppTheme::Dark,
+            startup_view: View::Browse,
+            notifications: true,
+            registries: Vec::new(),
+            registry_tests: HashMap::new(),
+            aeris_dirty: false,
+            aeris_save_error: None,
+            aeris_save_success: false,
+            adapter_schema: None,
+            adapter_config: AdapterConfig::default(),
+            adapter_config_original: AdapterConfig::default(),
+            current_config: AdapterConfig::default(),
+            adapter_settings: HashMap::new(),
+            adapter_dirty: false,
+            adapter_save_error: None,
+            adapter_save_success: false,
+            saving: false,
+            edit: None,
+        };
+        assert_eq!(state.selected_theme, AppTheme::Dark);
+        assert_eq!(state.startup_view, View::Browse);
+        assert!(state.notifications);
+        let empty = SettingsState::default();
+        assert_eq!(empty.selected_theme, AppTheme::System);
+        assert_eq!(empty.startup_view, View::Dashboard);
+        assert!(empty.edit.is_none());
+    }
+
+    /// ManagerLimit carries its four fields, and the root state can be built.
+    #[test]
+    fn manager_limit_and_root_state_defaults() {
+        let limit = ManagerLimit {
+            adapter_id: "soar".into(),
+            adapter_name: "Soar".into(),
+            said: "does not report which packages have updates.".into(),
+            can_update_all: true,
+        };
+        assert_eq!(limit.adapter_id, "soar");
+        assert!(limit.can_update_all);
+
+        let state = AppState::default();
+        assert_eq!(state.selected_theme, AppTheme::System);
+        assert_eq!(state.current_view, View::Dashboard);
+        assert_eq!(state.current_mode, PackageMode::User);
+        assert_eq!(state.selected_install_mode, PackageMode::User);
+        assert_eq!(state.next_run_id, 1);
+        assert_eq!(state.next_operation_id, 1);
+        assert_eq!(state.next_toast_id, 1);
+        assert!(state.browse_list_version == u64::MAX);
+        assert!(state.installed_list_version == u64::MAX);
+        assert!(state.updates_list_version == u64::MAX);
+        assert!(state.adapter.is_none());
+        assert!(state.question.is_none());
+        assert!(state.ui_sender.is_none());
+        assert!(state.output_log.is_empty());
+    }
+
+    /// The exact constants from section 6.1 are carried in this module.
+    #[test]
+    fn app_constants_are_exact() {
+        assert_eq!(SELF_WRITE_DEBOUNCE, Duration::from_millis(750));
+        assert_eq!(SEARCH_DEBOUNCE, Duration::from_millis(250));
+        assert_eq!(OUTPUT_LOG_LINES, 500);
+        assert_eq!(MANIFEST_RELOAD_COALESCE_MS, 200);
+        assert_eq!(TOAST_DURATION, Duration::from_secs(5));
+    }
+
+    /// Every settings edit scope and registry test result can be named.
+    #[test]
+    fn settings_edits_and_registry_tests_hold_their_payloads() {
+        let scopes = [
+            SettingsEditScope::Adapter,
+            SettingsEditScope::RegistryName(1),
+            SettingsEditScope::RegistryUrl(2),
+        ];
+        assert_eq!(scopes.len(), 3);
+        assert!(matches!(scopes[0], SettingsEditScope::Adapter));
+        assert!(matches!(scopes[1], SettingsEditScope::RegistryName(1)));
+        assert!(matches!(scopes[2], SettingsEditScope::RegistryUrl(2)));
+
+        let edit = SettingsEdit {
+            scope: SettingsEditScope::Adapter,
+            key: "cache_dir".into(),
+            label: "Cache directory".into(),
+            field_type: ConfigFieldType::Text,
+            input: "/tmp/cache".into(),
+        };
+        assert_eq!(edit.input, "/tmp/cache");
+        assert_eq!(edit.key, "cache_dir");
+
+        let tests = [
+            RegistryTest::Running,
+            RegistryTest::Offered(3),
+            RegistryTest::Failed("offline".into()),
+        ];
+        assert_eq!(tests.len(), 3);
+        assert!(matches!(tests[0], RegistryTest::Running));
+        assert!(matches!(tests[1], RegistryTest::Offered(3)));
+        assert!(matches!(
+            &tests[2],
+            RegistryTest::Failed(reason) if reason == "offline"
+        ));
+    }
+
+    /// Every one of the 34 AppMessage variants can be constructed with its payload.
+    #[test]
+    fn app_message_variants_carry_their_payloads() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let question = Question {
+            adapter_id: "soar".into(),
+            package_id: "pkg".into(),
+            asked: "Continue?".into(),
+            answer: tx.clone(),
+        };
+        assert_eq!(question.asked, "Continue?");
+        assert_eq!(question.package_id, "pkg");
+
+        let messages = [
+            AppMessage::ProgressDownload {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                current_bytes: 1,
+                total_bytes: 2,
+            },
+            AppMessage::ProgressPhase {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                phase: "unpacking".into(),
+                progress_percent: 0.5,
+            },
+            AppMessage::ProgressStatus {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                message: "line".into(),
+            },
+            AppMessage::ProgressAsked {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                question: "Continue?".into(),
+                answer: tx,
+            },
+            AppMessage::ProgressCompleted {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+            },
+            AppMessage::ProgressFailed {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                error: "bad".into(),
+            },
+            AppMessage::ProgressBatch {
+                adapter_id: "soar".into(),
+                completed: 1,
+                total: 2,
+                failed: 0,
+            },
+            AppMessage::Progress(ProgressEvent::Download {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                current_bytes: 1,
+                total_bytes: 2,
+            }),
+            AppMessage::SearchResults {
+                version: 1,
+                packages: Vec::new(),
+                error: None,
+            },
+            AppMessage::InstalledList {
+                version: 2,
+                packages: Vec::new(),
+                updatable_adapters: HashSet::new(),
+                error: None,
+            },
+            AppMessage::UpdatesList {
+                version: 3,
+                updates: Vec::new(),
+                limits: Vec::new(),
+                error: None,
+            },
+            AppMessage::PackageDetail {
+                request_id: 4,
+                package: Package {
+                    id: "pkg".into(),
+                    name: "pkg".into(),
+                    version: "1.0".into(),
+                    adapter_id: "soar".into(),
+                    description: None,
+                    size: None,
+                    homepage: None,
+                    license: None,
+                    installed: false,
+                    update_available: false,
+                    category: None,
+                    tags: Vec::new(),
+                    icon_url: None,
+                },
+                detail: Ok(PackageDetail {
+                    package: Package {
+                        id: "pkg".into(),
+                        name: "pkg".into(),
+                        version: "1.0".into(),
+                        adapter_id: "soar".into(),
+                        description: None,
+                        size: None,
+                        homepage: None,
+                        license: None,
+                        installed: false,
+                        update_available: false,
+                        category: None,
+                        tags: Vec::new(),
+                        icon_url: None,
+                    },
+                    pkg_type: None,
+                    source: None,
+                    build_date: None,
+                    download_url: None,
+                    extra: Vec::new(),
+                }),
+            },
+            AppMessage::RegistryResult {
+                plugins: Vec::new(),
+                count: 0,
+                error: None,
+                read_at: None,
+            },
+            AppMessage::ReposResult {
+                adapter_id: "soar".into(),
+                repos: Vec::new(),
+                error: None,
+            },
+            AppMessage::ReposList {
+                repos: HashMap::new(),
+                error: None,
+            },
+            AppMessage::ProfilesResult {
+                adapter_id: "soar".into(),
+                profiles: Vec::new(),
+                error: None,
+            },
+            AppMessage::ProfilesList {
+                profiles: HashMap::new(),
+                error: None,
+            },
+            AppMessage::ReposSynced {
+                adapter_id: "soar".into(),
+                repos: Vec::new(),
+                error: None,
+            },
+            AppMessage::ManifestDiff {
+                diff: Ok(ManifestDiff::default()),
+            },
+            AppMessage::ManifestApplied {
+                report: Ok(ManifestApplyReport::default()),
+            },
+            AppMessage::ManifestEdit {
+                kind: ManifestEditKind::Add,
+                fields: HashMap::new(),
+            },
+            AppMessage::RegistryTestResult {
+                url: "https://example.invalid/repo".into(),
+                result: Ok(2),
+            },
+            AppMessage::PluginInstalled {
+                name: "demo".into(),
+                warning: None,
+                error: None,
+            },
+            AppMessage::PluginRemoved {
+                name: "demo".into(),
+                error: None,
+            },
+            AppMessage::AerisSettingsSaved { error: None },
+            AppMessage::AdapterSettingsSaved {
+                adapter_id: "soar".into(),
+                error: None,
+            },
+            AppMessage::Launched {
+                label: "demo".into(),
+                error: None,
+            },
+            AppMessage::Toast {
+                level: ToastLevel::Info,
+                message: "hello".into(),
+            },
+            AppMessage::RemoveToast { id: 9 },
+            AppMessage::ConfirmAnswer { accepted: true },
+            AppMessage::QuestionAnswer {
+                answer: "yes".into(),
+            },
+            AppMessage::ManifestChanged,
+            AppMessage::ReloadManifest,
+            AppMessage::AdapterAvailability {
+                adapter_id: "soar".into(),
+                available: true,
+                reason: None,
+            },
+        ];
+        assert_eq!(messages.len(), 34);
+        assert!(messages.iter().any(
+            |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
+        ));
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            AppMessage::Progress(ProgressEvent::Download { .. })
+        )));
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, AppMessage::PackageDetail { request_id: 4, .. }))
+        );
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            AppMessage::ManifestEdit {
+                kind: ManifestEditKind::Add,
+                ..
+            }
+        )));
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            AppMessage::RegistryTestResult { result: Ok(2), .. }
+        )));
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, AppMessage::AerisSettingsSaved { error: None }))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, AppMessage::ManifestChanged))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, AppMessage::ReloadManifest))
+        );
+
+        let wrapped: AppMessage = ProgressEvent::BatchProgress {
+            adapter_id: "soar".into(),
+            completed: 1,
+            total: 1,
+            failed: 0,
+        }
+        .into();
+        assert!(matches!(wrapped, AppMessage::Progress(_)));
+    }
+
+    /// AppState keeps all 54 fields the source root owned, in the same roles.
+    #[test]
+    fn app_state_has_fifty_four_fields() {
+        let state = AppState::default();
+        macro_rules! count_fields {
+            () => { 0usize };
+            ($head:expr $(, $tail:expr)*) => { 1usize + count_fields!($($tail),*) };
+        }
+        assert_eq!(
+            count_fields!(
+                &state.selected_theme,
+                &state.current_view,
+                &state.sidebar_expanded,
+                &state.aeris_config,
+                &state.adapter,
+                &state.soar_problem,
+                &state.paths,
+                &state.desktop,
+                &state.icon_index,
+                &state.icon_map,
+                &state.icons,
+                &state.icon_queue,
+                &state.icon_asked,
+                &state.icons_in_flight,
+                &state.browse_list,
+                &state.browse_list_version,
+                &state.installed_list,
+                &state.installed_list_version,
+                &state.updates_list,
+                &state.updates_list_version,
+                &state.last_self_write,
+                &state.adapter_manager,
+                &state.adapter_view,
+                &state.confirm_dialog,
+                &state.question,
+                &state.answer_input,
+                &state.run_picker,
+                &state.running_processes,
+                &state.next_run_id,
+                &state.active_operation,
+                &state.package_progress,
+                &state.next_operation_id,
+                &state.toasts,
+                &state.next_toast_id,
+                &state.batch_progress,
+                &state.output_log,
+                &state.open_log,
+                &state.question_scroll,
+                &state.output_scroll,
+                &state.progress_sender,
+                &state.progress_receiver,
+                &state.selected_install_mode,
+                &state.current_mode,
+                &state.browse_state,
+                &state.installed_state,
+                &state.updates_state,
+                &state.settings_state,
+                &state.manifest_state,
+                &state.search_input,
+                &state.pending_settings_edit_focus,
+                &state.manifest_watcher_rx,
+                &state._manifest_watcher,
+                &state.manifest_reload_due,
+                &state.ui_sender
+            ),
+            54
+        );
+    }
+}
