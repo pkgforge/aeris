@@ -62,6 +62,23 @@ pub enum ConfirmAction {
     ImportInstalledManifest,
 }
 
+/// Which view's in-flight flag a finished worker belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkScope {
+    /// The Adapters view's registry listing.
+    Registry,
+    /// The Adapters view's repository listing for one manager.
+    Repo(String),
+    /// The Adapters view's repository sync.
+    Sync,
+    /// The Adapters view's profile listing for one manager.
+    Profile(String),
+    /// The Adapters view's active profile switch.
+    SwitchProfile,
+    /// The Manifest view's apply.
+    ManifestApply,
+}
+
 /// What a manager knows about one of the repositories it reads.
 #[derive(Debug, Clone, Default)]
 pub struct RepoInfo {

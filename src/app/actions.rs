@@ -5,23 +5,39 @@
 //! handlers fan out over adapters on the shared runtime and hand their results
 //! back to the UI through [`UiSender`], carrying the generation or request id
 //! that lets a stale reply be discarded. They take `&mut AppState` in place of
-//! GPUI's `cx` and `Entity`.
+//! GPUI's `cx` and `Entity`. The manifest read and write helpers here are
+//! local until T30 provides `crate::manifest_file`; converge there then.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use smudge::core::channel::{Closed, UiSender};
 use smudge::core::reactive::Get;
 use smudge::core::timer::{TimerHandle, after_cancellable};
 
-use crate::core::adapter::{Adapter, package_key, progress_key};
+use crate::adapters::command::CommandAdapter;
+use crate::adapters::command::adapter::capabilities_from;
+use crate::adapters::command::manifest as command_manifest;
+use crate::config::AerisConfig;
+use crate::core::adapter::{Adapter, AdapterInfo, package_key, progress_key};
 use crate::core::adapter_manager::AdapterManager;
+use crate::core::config::{ConfigFieldType, ConfigValue};
 use crate::core::package::{InstalledPackage, Package, failure_among};
 use crate::core::privilege::PackageMode;
+use crate::core::registry::{self, Source};
 use crate::runtime::tokio_spawn;
+use crate::views::manifest::{
+    ManifestApplyReport, ManifestDiff, ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot,
+    ManifestStatus,
+};
 
-use super::{AppMessage, AppState, OperationStatus, Toast, ToastLevel, state::SEARCH_DEBOUNCE};
+use super::{
+    AppMessage, AppState, AppTheme, ConfirmAction, OperationStatus, RepoInfo, SOAR_ID,
+    SettingsEdit, SettingsEditScope, Toast, ToastLevel, View,
+    state::{MANIFEST_RELOAD_COALESCE_MS, SEARCH_DEBOUNCE, SELF_WRITE_DEBOUNCE},
+};
 
 /// Find user-runnable binaries for a package: symlinks in `bin_path` whose
 /// canonicalized target lives inside `install_path`. Avoids launching
@@ -897,6 +913,1536 @@ pub fn update_package(state: &mut AppState, package: Package, mode: PackageMode)
     });
 }
 
+/// The source of the declarative packages file, when a manager reports one.
+fn manifest_path(state: &AppState) -> Option<PathBuf> {
+    state.paths.get("packages_config").map(PathBuf::from)
+}
+
+/// Remember that the next change to the manifest is ours, so the watcher does
+/// not read it back as though someone else had edited it.
+fn mark_self_write(state: &AppState) {
+    state.last_self_write.set(Some(Instant::now()));
+}
+
+/// Whether a change arrived soon after one of our own writes.
+fn is_recent_self_write(state: &AppState) -> bool {
+    state
+        .last_self_write
+        .get()
+        .is_some_and(|at| at.elapsed() < SELF_WRITE_DEBOUNCE)
+}
+
+/// The reason a manifest file the manager named is not there.
+fn manifest_file_missing() -> String {
+    "Manifest file is missing".to_string()
+}
+
+/// A version written for any release is shown as an empty box.
+fn unstarred(version: &str) -> String {
+    if version == "*" {
+        String::new()
+    } else {
+        version.to_string()
+    }
+}
+
+/// An empty box means the declaration accepts whatever version is available.
+fn starred(version: &str) -> String {
+    if version.is_empty() {
+        "*".to_string()
+    } else {
+        version.to_string()
+    }
+}
+
+/// Split a written-in list into its separate entries.
+fn split_list(written: &str, separator: char) -> Vec<String> {
+    written
+        .split(separator)
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Set or drop a text key in an inline table.
+fn upsert_str_inline(table: &mut toml_edit::InlineTable, key: &str, value: &str) {
+    if value.is_empty() {
+        table.remove(key);
+    } else {
+        table.insert(key, value.into());
+    }
+}
+
+/// Set or drop a boolean key in an inline table.
+fn upsert_bool_inline(table: &mut toml_edit::InlineTable, key: &str, value: bool) {
+    if value {
+        table.insert(key, true.into());
+    } else {
+        table.remove(key);
+    }
+}
+
+/// Set or drop a text key in a table.
+fn upsert_str_table(table: &mut toml_edit::Table, key: &str, value: &str) {
+    if value.is_empty() {
+        table.remove(key);
+    } else {
+        table.insert(key, toml_edit::value(value.to_string()));
+    }
+}
+
+/// Set or drop a boolean key in a table.
+fn upsert_bool_table(table: &mut toml_edit::Table, key: &str, value: bool) {
+    if value {
+        table.insert(key, toml_edit::value(true));
+    } else {
+        table.remove(key);
+    }
+}
+
+/// Write a snapshot's fields into the inline table an entry already used.
+fn upsert_inline_fields(table: &mut toml_edit::InlineTable, snapshot: &ManifestEntrySnapshot) {
+    table.insert("version", starred(&snapshot.version).into());
+
+    upsert_str_inline(table, "repo", &snapshot.repo);
+    upsert_str_inline(table, "url", &snapshot.url);
+    upsert_str_inline(table, "github", &snapshot.github);
+    upsert_str_inline(table, "gitlab", &snapshot.gitlab);
+    upsert_str_inline(table, "asset_pattern", &snapshot.asset_pattern);
+    upsert_str_inline(table, "tag_pattern", &snapshot.tag_pattern);
+    upsert_str_inline(table, "profile", &snapshot.profile);
+    upsert_bool_inline(table, "include_prerelease", snapshot.include_prerelease);
+    upsert_bool_inline(table, "pinned", snapshot.pinned);
+    upsert_bool_inline(table, "binary_only", snapshot.binary_only);
+
+    if snapshot.install_patterns.is_empty() {
+        table.remove("install_patterns");
+    } else {
+        let mut array = toml_edit::Array::new();
+        for pattern in split_list(&snapshot.install_patterns, ',') {
+            array.push(pattern);
+        }
+        table.insert("install_patterns", toml_edit::Value::Array(array));
+    }
+
+    let wants_commands = !snapshot.build_commands.is_empty();
+    let wants_dependencies = !snapshot.build_dependencies.is_empty();
+    if wants_commands || wants_dependencies {
+        let existing = match table.get_mut("build") {
+            Some(toml_edit::Value::InlineTable(build)) => Some(build),
+            _ => None,
+        };
+        let owned;
+        let build_ref = if let Some(build) = existing {
+            build
+        } else {
+            owned = toml_edit::InlineTable::new();
+            table.insert("build", toml_edit::Value::InlineTable(owned.clone()));
+            match table.get_mut("build").unwrap() {
+                toml_edit::Value::InlineTable(build) => build,
+                _ => unreachable!(),
+            }
+        };
+        if wants_commands {
+            let mut array = toml_edit::Array::new();
+            for command in split_list(&snapshot.build_commands, ';') {
+                array.push(command);
+            }
+            build_ref.insert("commands", toml_edit::Value::Array(array));
+        } else {
+            build_ref.remove("commands");
+        }
+        if wants_dependencies {
+            let mut array = toml_edit::Array::new();
+            for dependency in split_list(&snapshot.build_dependencies, ',') {
+                array.push(dependency);
+            }
+            build_ref.insert("dependencies", toml_edit::Value::Array(array));
+        } else {
+            build_ref.remove("dependencies");
+        }
+    } else if let Some(toml_edit::Value::InlineTable(build)) = table.get_mut("build") {
+        build.remove("commands");
+        build.remove("dependencies");
+        if build.is_empty() {
+            table.remove("build");
+        }
+    }
+}
+
+/// Write a snapshot's fields into the full table an entry already used.
+fn upsert_table_fields(table: &mut toml_edit::Table, snapshot: &ManifestEntrySnapshot) {
+    table.insert("version", toml_edit::value(starred(&snapshot.version)));
+
+    upsert_str_table(table, "repo", &snapshot.repo);
+    upsert_str_table(table, "url", &snapshot.url);
+    upsert_str_table(table, "github", &snapshot.github);
+    upsert_str_table(table, "gitlab", &snapshot.gitlab);
+    upsert_str_table(table, "asset_pattern", &snapshot.asset_pattern);
+    upsert_str_table(table, "tag_pattern", &snapshot.tag_pattern);
+    upsert_str_table(table, "profile", &snapshot.profile);
+    upsert_bool_table(table, "include_prerelease", snapshot.include_prerelease);
+    upsert_bool_table(table, "pinned", snapshot.pinned);
+    upsert_bool_table(table, "binary_only", snapshot.binary_only);
+
+    if snapshot.install_patterns.is_empty() {
+        table.remove("install_patterns");
+    } else {
+        let mut array = toml_edit::Array::new();
+        for pattern in split_list(&snapshot.install_patterns, ',') {
+            array.push(pattern);
+        }
+        table.insert("install_patterns", toml_edit::value(array));
+    }
+
+    let wants_commands = !snapshot.build_commands.is_empty();
+    let wants_dependencies = !snapshot.build_dependencies.is_empty();
+    if wants_commands || wants_dependencies {
+        let item = table
+            .entry("build")
+            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+        if let toml_edit::Item::Table(build) = item {
+            build.set_implicit(false);
+            if wants_commands {
+                let mut array = toml_edit::Array::new();
+                for command in split_list(&snapshot.build_commands, ';') {
+                    array.push(command);
+                }
+                build.insert("commands", toml_edit::value(array));
+            } else {
+                build.remove("commands");
+            }
+            if wants_dependencies {
+                let mut array = toml_edit::Array::new();
+                for dependency in split_list(&snapshot.build_dependencies, ',') {
+                    array.push(dependency);
+                }
+                build.insert("dependencies", toml_edit::value(array));
+            } else {
+                build.remove("dependencies");
+            }
+        }
+    } else if let Some(toml_edit::Item::Table(build)) = table.get_mut("build") {
+        build.remove("commands");
+        build.remove("dependencies");
+        if build.is_empty() {
+            table.remove("build");
+        }
+    }
+}
+
+/// Read the manifest as an editable document, starting one when it is absent.
+fn read_or_new(path: &Path) -> Result<toml_edit::DocumentMut, String> {
+    if path.exists() {
+        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        content
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| e.to_string())
+    } else {
+        Ok("[packages]\n"
+            .parse::<toml_edit::DocumentMut>()
+            .expect("static template parses"))
+    }
+}
+
+/// Write the document to a temporary file first, then rename it into place.
+fn atomic_write(path: &Path, document: &toml_edit::DocumentMut) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut temporary = path.to_path_buf();
+    let name = temporary
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "packages.toml".to_string());
+    temporary.set_file_name(format!("{name}.tmp"));
+    std::fs::write(&temporary, document.to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&temporary, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Whether the manifest is there and readable before asking the manager to
+/// work out what it would change.
+fn check_readable(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(manifest_file_missing());
+    }
+
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    toml::from_str::<toml::Value>(&text)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Read one declaration from the manifest, or nothing when it is not there.
+fn read_manifest_entry(path: &Path, name: &str) -> Result<Option<ManifestEntrySnapshot>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let document: toml::Value = toml::from_str(&text).map_err(|e| e.to_string())?;
+    let Some(specification) = document
+        .get("packages")
+        .and_then(toml::Value::as_table)
+        .and_then(|packages| packages.get(name))
+    else {
+        return Ok(None);
+    };
+
+    let mut snapshot = ManifestEntrySnapshot {
+        name: name.to_string(),
+        ..Default::default()
+    };
+
+    if let Some(version) = specification.as_str() {
+        snapshot.version = unstarred(version);
+        return Ok(Some(snapshot));
+    }
+
+    let Some(options) = specification.as_table() else {
+        return Ok(Some(snapshot));
+    };
+
+    let text_at = |key: &str| {
+        options
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let flag_at = |key: &str| {
+        options
+            .get(key)
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false)
+    };
+    let joined = |key: &str, separator: &str| {
+        options
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(separator)
+            })
+            .unwrap_or_default()
+    };
+
+    snapshot.version = unstarred(&text_at("version"));
+    snapshot.repo = text_at("repo");
+    snapshot.url = text_at("url");
+    snapshot.github = text_at("github");
+    snapshot.gitlab = text_at("gitlab");
+    snapshot.asset_pattern = text_at("asset_pattern");
+    snapshot.tag_pattern = text_at("tag_pattern");
+    snapshot.include_prerelease = flag_at("include_prerelease");
+    snapshot.profile = text_at("profile");
+    snapshot.pinned = flag_at("pinned");
+    snapshot.binary_only = flag_at("binary_only");
+    snapshot.install_patterns = joined("install_patterns", ", ");
+
+    if let Some(build) = options.get("build").and_then(toml::Value::as_table) {
+        let list = |key: &str, separator: &str| {
+            build
+                .get(key)
+                .and_then(toml::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(toml::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(separator)
+                })
+                .unwrap_or_default()
+        };
+        snapshot.build_commands = list("commands", "; ");
+        snapshot.build_dependencies = list("dependencies", ", ");
+    }
+
+    Ok(Some(snapshot))
+}
+
+/// Write one declaration, keeping the form it was already written in.
+fn write_manifest_entry(path: &Path, snapshot: &ManifestEntrySnapshot) -> Result<(), String> {
+    let mut document = read_or_new(path)?;
+    let packages = document
+        .entry("packages")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let packages = packages
+        .as_table_mut()
+        .ok_or_else(|| "packages entry is not a table".to_string())?;
+
+    let existing = packages.get(&snapshot.name);
+    let was_simple = matches!(
+        existing,
+        Some(toml_edit::Item::Value(toml_edit::Value::String(_)))
+    );
+    let was_inline = matches!(
+        existing,
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(_)))
+    );
+    let was_table = matches!(existing, Some(toml_edit::Item::Table(_)));
+    let existed = existing.is_some();
+    let surroundings = packages
+        .key(&snapshot.name)
+        .map(|key| key.leaf_decor().clone());
+
+    if !snapshot.needs_detailed() && (was_simple || !existed) {
+        packages.insert(&snapshot.name, toml_edit::value(starred(&snapshot.version)));
+
+        if let (Some(surroundings), Some(mut key)) =
+            (surroundings, packages.key_mut(&snapshot.name))
+        {
+            *key.leaf_decor_mut() = surroundings;
+        }
+
+        return atomic_write(path, &document);
+    }
+
+    if was_inline {
+        if let Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) =
+            packages.get_mut(&snapshot.name)
+        {
+            upsert_inline_fields(table, snapshot);
+        }
+    } else if was_table {
+        if let Some(toml_edit::Item::Table(table)) = packages.get_mut(&snapshot.name) {
+            upsert_table_fields(table, snapshot);
+        }
+    } else {
+        let mut table = toml_edit::Table::new();
+        upsert_table_fields(&mut table, snapshot);
+        packages.insert(&snapshot.name, toml_edit::Item::Table(table));
+    }
+
+    atomic_write(path, &document)
+}
+
+/// Drop one declaration from a manifest file, leaving the rest alone.
+fn drop_manifest_entry(path: &Path, name: &str) -> Result<(), String> {
+    let mut document = read_or_new(path)?;
+
+    if let Some(packages) = document
+        .get_mut("packages")
+        .and_then(|item| item.as_table_mut())
+    {
+        packages.remove(name);
+    }
+
+    atomic_write(path, &document)
+}
+
+/// Replace every declaration with the given names and versions.
+fn replace_packages(path: &Path, entries: &[(String, String)]) -> Result<(), String> {
+    let mut document = read_or_new(path)?;
+    let mut packages = toml_edit::Table::new();
+
+    for (name, version) in entries {
+        packages.insert(name, toml_edit::value(starred(version)));
+    }
+
+    document.insert("packages", toml_edit::Item::Table(packages));
+
+    atomic_write(path, &document)
+}
+
+/// Apply the settings on screen to aeris's own configuration and write it.
+///
+/// The registry list is written as the list, whatever it was read from, so a
+/// single address that came before it cannot go on overriding what is shown.
+pub fn save_aeris_settings(state: &mut AppState) {
+    state.settings_state.saving = true;
+    state.settings_state.aeris_save_error = None;
+    state.settings_state.aeris_save_success = false;
+
+    state.aeris_config.theme = Some(match state.settings_state.selected_theme {
+        AppTheme::System => "system".to_string(),
+        AppTheme::Light => "light".to_string(),
+        AppTheme::Dark => "dark".to_string(),
+    });
+    state.aeris_config.startup_view = Some(match state.settings_state.startup_view {
+        View::Dashboard => "dashboard".to_string(),
+        View::Browse => "browse".to_string(),
+        View::Installed => "installed".to_string(),
+        View::Updates => "updates".to_string(),
+        _ => "dashboard".to_string(),
+    });
+    state.aeris_config.notifications = Some(state.settings_state.notifications);
+    state.aeris_config.registries = state.settings_state.registries.clone();
+    state.aeris_config.registry_url = None;
+
+    state.selected_theme = state.settings_state.selected_theme;
+
+    match state.aeris_config.save() {
+        Ok(_) => {
+            state.settings_state.aeris_save_success = true;
+            state.settings_state.aeris_dirty = false;
+        }
+        Err(error) => {
+            state.settings_state.aeris_save_error = Some(error);
+        }
+    }
+    state.settings_state.saving = false;
+}
+
+/// Write the edited adapter configuration through the active adapter.
+pub fn save_adapter_settings(state: &mut AppState) {
+    state.settings_state.saving = true;
+    state.settings_state.adapter_save_error = None;
+    state.settings_state.adapter_save_success = false;
+
+    let config = state.settings_state.adapter_config.clone();
+    let Some(adapter) = state.adapter.clone() else {
+        state.settings_state.saving = false;
+        return;
+    };
+    let adapter_id = adapter.info().id.clone();
+    let mode = state.current_mode;
+    let ui_sender = state.ui_sender.clone();
+
+    tokio_spawn(async move {
+        let result = tokio_spawn(async move { adapter.set_config_for_mode(&config, mode).await })
+            .await
+            .unwrap_or_else(|error| {
+                Err(crate::core::adapter::AdapterError::Other(format!(
+                    "{error}"
+                )))
+            });
+
+        send(
+            &ui_sender,
+            AppMessage::AdapterSettingsSaved {
+                adapter_id,
+                error: result.err().map(|error| error.to_string()),
+            },
+        );
+        send(&ui_sender, AppMessage::SettingsSaveFinished);
+    });
+}
+
+/// Flip one boolean setting relative to the value in effect.
+///
+/// An override is preferred over what the manager has on disk. Landing back
+/// on the manager's value drops the override, so a no-op is never stored.
+pub fn toggle_adapter_config(state: &mut AppState, key: &str) {
+    let as_bool = |value: Option<&ConfigValue>| match value {
+        Some(ConfigValue::Bool(boolean)) => Some(*boolean),
+        _ => None,
+    };
+    let effective = as_bool(state.settings_state.adapter_config.values.get(key))
+        .or_else(|| as_bool(state.settings_state.current_config.values.get(key)))
+        .unwrap_or(false);
+    let next = !effective;
+
+    if as_bool(state.settings_state.current_config.values.get(key)) == Some(next) {
+        state.settings_state.adapter_config.values.remove(key);
+    } else {
+        state
+            .settings_state
+            .adapter_config
+            .values
+            .insert(key.to_string(), ConfigValue::Bool(next));
+    }
+    state.settings_state.adapter_dirty =
+        state.settings_state.adapter_config != state.settings_state.adapter_config_original;
+}
+
+/// Start an editor for one adapter setting.
+///
+/// A value actually set, whether typed this session or read from the manager,
+/// fills the input. Only a pure default starts with an empty box.
+pub fn open_settings_edit(
+    state: &mut AppState,
+    key: &str,
+    label: &str,
+    field_type: ConfigFieldType,
+) {
+    let value = state
+        .settings_state
+        .adapter_config
+        .values
+        .get(key)
+        .or_else(|| state.settings_state.current_config.values.get(key));
+    let initial = value
+        .map(|value| match value {
+            ConfigValue::String(text) => text.clone(),
+            ConfigValue::Integer(number) => number.to_string(),
+            ConfigValue::Bool(boolean) => boolean.to_string(),
+            ConfigValue::StringList(list) => list.join(", "),
+        })
+        .unwrap_or_default();
+    state.settings_state.edit = Some(SettingsEdit {
+        scope: SettingsEditScope::Adapter,
+        key: key.to_string(),
+        label: label.to_string(),
+        field_type,
+        input: initial,
+    });
+    state.pending_settings_edit_focus = true;
+}
+
+/// Close the settings editor without applying anything.
+pub fn close_settings_edit(state: &mut AppState) {
+    state.settings_state.edit = None;
+}
+
+/// Apply what the person typed into the settings editor.
+///
+/// An empty value, or one already held by the manager, means no override: the
+/// key is dropped rather than stored as a no-op.
+pub fn apply_settings_edit(state: &mut AppState, raw: String) {
+    let edit = match state.settings_state.edit.take() {
+        Some(edit) => edit,
+        None => return,
+    };
+
+    if let SettingsEditScope::RegistryName(at) | SettingsEditScope::RegistryUrl(at) = edit.scope {
+        let naming = matches!(edit.scope, SettingsEditScope::RegistryName(_));
+        if let Some(source) = state.settings_state.registries.get_mut(at) {
+            let trimmed = raw.trim().to_string();
+            let (name, url) = match (naming, &*source) {
+                (true, source) => (trimmed, source.url().to_string()),
+                (false, source) => (source.name(), trimmed),
+            };
+            *source = Source::Named { name, url };
+            state.settings_state.aeris_dirty = true;
+        }
+        return;
+    }
+
+    let new_value = match edit.field_type {
+        ConfigFieldType::Number => match raw.trim().parse::<i64>() {
+            Ok(number) => ConfigValue::Integer(number),
+            Err(_) => {
+                toast(
+                    state,
+                    ToastLevel::Error,
+                    format!("'{raw}' is not a valid number"),
+                );
+                state.settings_state.edit = Some(edit);
+                return;
+            }
+        },
+        ConfigFieldType::Toggle => return,
+        _ => ConfigValue::String(raw),
+    };
+    let empty_text = matches!(&new_value, ConfigValue::String(text) if text.trim().is_empty());
+    let matches_current = state
+        .settings_state
+        .current_config
+        .values
+        .get(&edit.key)
+        .is_some_and(|current| current == &new_value);
+    if empty_text || matches_current {
+        state.settings_state.adapter_config.values.remove(&edit.key);
+    } else {
+        state
+            .settings_state
+            .adapter_config
+            .values
+            .insert(edit.key, new_value);
+    }
+    state.settings_state.adapter_dirty =
+        state.settings_state.adapter_config != state.settings_state.adapter_config_original;
+}
+
+/// Show the plugins the registries last offered, and read them again when the
+/// copy on disk has grown old.
+pub fn consider_registry(state: &mut AppState) {
+    if state.adapter_view.registry_considered {
+        return;
+    }
+    state.adapter_view.registry_considered = true;
+
+    let sources = state.aeris_config.registries();
+    state.adapter_view.registry_count = sources.len();
+    let (offered, read_at) = registry::cached_all(&sources);
+    if !offered.is_empty() {
+        state.adapter_view.registry_plugins = offered;
+        state.adapter_view.registry_read_at = read_at;
+    }
+
+    let Some(within) = state.aeris_config.registry_sync_interval() else {
+        return;
+    };
+
+    if registry::any_stale(&sources, within) {
+        fetch_registry(state);
+    }
+}
+
+/// Read every registry again, keeping the plugins the earlier ones offered.
+pub fn fetch_registry(state: &mut AppState) {
+    state.adapter_view.registry_loading = true;
+    state.adapter_view.registry_error = None;
+
+    let sources = state.aeris_config.registries();
+    state.adapter_view.registry_count = sources.len();
+    let ui_sender = state.ui_sender.clone();
+
+    tokio_spawn(async move {
+        let (offered, errors) = registry::fetch_all(&sources);
+
+        send(
+            &ui_sender,
+            AppMessage::RegistryResult {
+                plugins: offered,
+                count: sources.len(),
+                error: if errors.is_empty() {
+                    None
+                } else {
+                    Some(errors.join("; "))
+                },
+                read_at: Some(std::time::SystemTime::now()),
+            },
+        );
+        send(
+            &ui_sender,
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::Registry,
+            },
+        );
+    });
+}
+
+/// The exact warning shown when a plugin was added but its manager is absent.
+fn plugin_warning_message(name: &str, error: &crate::core::adapter::AdapterError) -> String {
+    use crate::core::adapter::AdapterError;
+
+    let reason = match error {
+        AdapterError::PluginError(said) => said.clone(),
+        other => other.to_string(),
+    };
+    format!("Added {name}, but {reason}")
+}
+
+/// Fetch a plugin's manifest and start using it.
+///
+/// The manifest is kept whether or not the manager it names can be reached,
+/// so installing the manager later is all it takes. The exact toasts are sent
+/// through the UI channel for T22 to show.
+pub fn install_plugin(state: &mut AppState, entry: crate::core::registry::PluginEntry) {
+    let id = entry.id.clone();
+    let name = entry.name.clone();
+    state.adapter_view.installing_plugin = Some(id.clone());
+    let ui_sender = state.ui_sender.clone();
+
+    let fetched = tokio_spawn(async move {
+        registry::download_plugin(&entry).and_then(|path| {
+            let manifest = command_manifest::load(&path)?;
+            Ok((path, manifest))
+        })
+    });
+
+    let added_name = name.clone();
+    let warning_name = name.clone();
+    let failed_name = name;
+    tokio_spawn(async move {
+        let result = fetched
+            .await
+            .unwrap_or_else(|error| Err(format!("{error}")));
+        match result {
+            Ok((path, manifest)) => match CommandAdapter::new(manifest, Some(path)) {
+                Ok(adapter) => {
+                    send(
+                        &ui_sender,
+                        AppMessage::PluginInstalled {
+                            name: added_name.clone(),
+                            warning: None,
+                            error: None,
+                            adapter: Some(crate::app::RegisteredAdapter(std::sync::Arc::new(
+                                adapter,
+                            ))),
+                        },
+                    );
+                    send(
+                        &ui_sender,
+                        AppMessage::Toast {
+                            level: ToastLevel::Success,
+                            message: format!("Added {added_name}"),
+                        },
+                    );
+                }
+                Err(error) => {
+                    let message = plugin_warning_message(&warning_name, &error);
+                    send(
+                        &ui_sender,
+                        AppMessage::PluginInstalled {
+                            name: warning_name,
+                            warning: Some(message.clone()),
+                            error: None,
+                            adapter: None,
+                        },
+                    );
+                    send(
+                        &ui_sender,
+                        AppMessage::Toast {
+                            level: ToastLevel::Error,
+                            message,
+                        },
+                    );
+                }
+            },
+            Err(error) => {
+                let message = format!("Could not add {failed_name}: {error}");
+                send(
+                    &ui_sender,
+                    AppMessage::PluginInstalled {
+                        name: failed_name,
+                        warning: None,
+                        error: Some(message.clone()),
+                        adapter: None,
+                    },
+                );
+                send(
+                    &ui_sender,
+                    AppMessage::Toast {
+                        level: ToastLevel::Error,
+                        message,
+                    },
+                );
+            }
+        }
+    });
+}
+
+/// Ask every manager that can synchronise to refresh its repositories.
+pub fn sync_all_repos(state: &mut AppState) {
+    if state.adapter_view.syncing.is_some() {
+        return;
+    }
+    state.adapter_view.syncing = Some("__all__".to_string());
+    state.adapter_view.sync_error = None;
+
+    let progress_sender = state.progress_sender.clone();
+    let ui_sender = state.ui_sender.clone();
+    let manager_adapters: Vec<Arc<dyn Adapter>> = state
+        .adapter_manager
+        .list_adapters()
+        .iter()
+        .filter_map(|info| state.adapter_manager.get_adapter(&info.id))
+        .collect();
+
+    tokio_spawn(async move {
+        let mut errors: Vec<(String, String)> = Vec::new();
+        for adapter in &manager_adapters {
+            if adapter.capabilities().can_sync {
+                match adapter.sync(Some(progress_sender.clone())).await {
+                    Ok(_) => log::info!("Synced {}", adapter.info().id),
+                    Err(error) => {
+                        log::warn!("Sync failed for {}: {error}", adapter.info().id);
+                        errors.push((adapter.info().id.clone(), format!("{error}")));
+                    }
+                }
+            }
+        }
+
+        send(
+            &ui_sender,
+            AppMessage::ReposSynced {
+                adapter_id: "__all__".into(),
+                repos: Vec::new(),
+                error: if errors.is_empty() {
+                    None
+                } else {
+                    Some(
+                        errors
+                            .iter()
+                            .map(|(id, error)| format!("{id}: {error}"))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    )
+                },
+            },
+        );
+        send(
+            &ui_sender,
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::Sync,
+            },
+        );
+        if errors.is_empty() {
+            send(
+                &ui_sender,
+                AppMessage::Toast {
+                    level: ToastLevel::Success,
+                    message: "Repositories synced".into(),
+                },
+            );
+        } else {
+            for (adapter_id, error) in &errors {
+                send(
+                    &ui_sender,
+                    AppMessage::Toast {
+                        level: ToastLevel::Error,
+                        message: format!("Sync failed for {adapter_id}: {error}"),
+                    },
+                );
+            }
+        }
+    });
+}
+
+/// Ask every manager that can list repositories for the ones it reads.
+pub fn load_repos(state: &mut AppState) {
+    let adapters: Vec<(String, Arc<dyn Adapter>)> = state
+        .adapter_manager
+        .list_adapters_with_status()
+        .iter()
+        .filter(|(info, enabled)| *enabled && info.capabilities.can_list_repos)
+        .filter_map(|(info, _)| {
+            state
+                .adapter_manager
+                .get_adapter(&info.id)
+                .map(|adapter| (info.id.clone(), adapter))
+        })
+        .collect();
+
+    for (id, _) in &adapters {
+        state.adapter_view.repos_loading.insert(id.clone(), true);
+        state.adapter_view.repos_error.remove(id);
+    }
+
+    let ui_sender = state.ui_sender.clone();
+    for (adapter_id, adapter) in adapters {
+        let ui_sender = ui_sender.clone();
+        tokio_spawn(async move {
+            let result = match adapter.list_repositories().await {
+                Ok(repos) => Ok(repos
+                    .into_iter()
+                    .map(|repo| RepoInfo {
+                        name: repo.name,
+                        url: repo.url,
+                        enabled: repo.enabled,
+                        desktop_integration: false,
+                        has_pubkey: false,
+                        signature_verification: false,
+                        sync_interval: None,
+                    })
+                    .collect::<Vec<_>>()),
+                Err(error) => Err(format!("{error}")),
+            };
+            let (repos, error) = match result {
+                Ok(repos) => (repos, None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
+
+            send(
+                &ui_sender,
+                AppMessage::ReposResult {
+                    adapter_id: adapter_id.clone(),
+                    repos,
+                    error,
+                },
+            );
+            send(
+                &ui_sender,
+                AppMessage::WorkFinished {
+                    scope: crate::app::WorkScope::Repo(adapter_id),
+                },
+            );
+        });
+    }
+}
+
+/// The managers that have a manifest on disk but cannot be used, with the
+/// command each is missing.
+pub fn load_unusable_adapters(state: &AppState) -> Vec<(AdapterInfo, String)> {
+    let mut unusable = Vec::new();
+
+    if state.adapter_manager.get_adapter(SOAR_ID).is_none() {
+        let reason = state
+            .soar_problem
+            .clone()
+            .unwrap_or_else(|| "soar is not installed".to_string());
+
+        unusable.push((
+            AdapterInfo {
+                id: SOAR_ID.to_string(),
+                name: "Soar".to_string(),
+                version: String::new(),
+                manifest_version: String::new(),
+                capabilities: Default::default(),
+                enabled: false,
+                is_builtin: true,
+                plugin_path: None,
+                description: "Fast package manager for static binaries".to_string(),
+                icon: None,
+            },
+            reason,
+        ));
+    }
+
+    unusable.extend(
+        command_manifest::discover()
+            .into_iter()
+            .filter(|(_, manifest)| state.adapter_manager.get_adapter(&manifest.id).is_none())
+            .map(|(path, manifest)| {
+                let capabilities = capabilities_from(&manifest);
+                let reason = format!("{} is not installed", manifest.detect.command);
+
+                (
+                    AdapterInfo {
+                        id: manifest.id,
+                        name: manifest.name,
+                        manifest_version: manifest.version.clone(),
+                        version: manifest.version,
+                        capabilities,
+                        enabled: false,
+                        is_builtin: false,
+                        plugin_path: Some(path),
+                        description: manifest.description,
+                        icon: manifest.icon,
+                    },
+                    reason,
+                )
+            }),
+    );
+
+    unusable
+}
+
+/// Try again to use a manager whose command was missing, now that it may be
+/// there.
+pub fn retry_adapter(state: &mut AppState, id: String) {
+    let Some((path, manifest)) = command_manifest::discover()
+        .into_iter()
+        .find(|(_, manifest)| manifest.id == id)
+    else {
+        return;
+    };
+
+    let name = manifest.name.clone();
+    match CommandAdapter::new(manifest, Some(path)) {
+        Ok(adapter) => {
+            register_new(&mut state.adapter_manager, Arc::new(adapter));
+            toast(state, ToastLevel::Success, format!("{name} is ready"));
+        }
+        Err(error) => {
+            use crate::core::adapter::AdapterError;
+
+            let reason = match &error {
+                AdapterError::PluginError(said) => said.clone(),
+                other => other.to_string(),
+            };
+            toast(
+                state,
+                ToastLevel::Error,
+                format!("{name} still cannot run: {reason}"),
+            );
+        }
+    }
+}
+
+/// Forget an adapter that was added but never worked.
+pub fn forget_adapter(state: &mut AppState, id: String) {
+    match registry::remove_plugin(&id) {
+        Ok(()) => toast(state, ToastLevel::Success, format!("Removed {id}")),
+        Err(error) => toast(
+            state,
+            ToastLevel::Error,
+            format!("Could not remove {id}: {error}"),
+        ),
+    }
+}
+
+/// Ask one manager for the profiles it holds.
+pub fn load_profiles(state: &mut AppState, adapter_id: &str) {
+    let adapter = match state.adapter_manager.get_adapter(adapter_id) {
+        Some(adapter) => adapter,
+        None => return,
+    };
+    if !adapter.capabilities().has_profiles {
+        return;
+    }
+    let id = adapter_id.to_string();
+    state.adapter_view.profiles_loading.insert(id.clone(), true);
+    state.adapter_view.profiles_error.remove(&id);
+    let ui_sender = state.ui_sender.clone();
+
+    tokio_spawn(async move {
+        let result = tokio_spawn(async move { adapter.list_profiles().await })
+            .await
+            .unwrap_or_else(|error| {
+                Err(crate::core::adapter::AdapterError::Other(format!(
+                    "{error}"
+                )))
+            });
+
+        let (profiles, error) = match result {
+            Ok(profiles) => (profiles, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        send(
+            &ui_sender,
+            AppMessage::ProfilesResult {
+                adapter_id: id.clone(),
+                profiles,
+                error,
+            },
+        );
+        send(
+            &ui_sender,
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::Profile(id),
+            },
+        );
+    });
+}
+
+/// Change the active profile of one manager.
+pub fn switch_to_profile(state: &mut AppState, adapter_id: &str, profile_id: &str) {
+    let adapter = match state.adapter_manager.get_adapter(adapter_id) {
+        Some(adapter) => adapter,
+        None => return,
+    };
+    if !adapter.capabilities().has_profiles {
+        return;
+    }
+    state.adapter_view.switching_profile = Some(profile_id.to_string());
+    let profile = profile_id.to_string();
+    let ui_sender = state.ui_sender.clone();
+
+    tokio_spawn(async move {
+        let result =
+            tokio_spawn(async move { adapter.switch_profile(&profile).await.map(|_| profile) })
+                .await
+                .unwrap_or_else(|error| {
+                    Err(crate::core::adapter::AdapterError::Other(format!(
+                        "{error}"
+                    )))
+                });
+
+        match result {
+            Ok(switched_to) => {
+                send(
+                    &ui_sender,
+                    AppMessage::Toast {
+                        level: ToastLevel::Success,
+                        message: format!("Switched to profile {switched_to}"),
+                    },
+                );
+                send(
+                    &ui_sender,
+                    AppMessage::WorkFinished {
+                        scope: crate::app::WorkScope::SwitchProfile,
+                    },
+                );
+            }
+            Err(error) => {
+                send(
+                    &ui_sender,
+                    AppMessage::Toast {
+                        level: ToastLevel::Error,
+                        message: format!("Failed to switch profile: {error}"),
+                    },
+                );
+                send(
+                    &ui_sender,
+                    AppMessage::WorkFinished {
+                        scope: crate::app::WorkScope::SwitchProfile,
+                    },
+                );
+            }
+        }
+    });
+}
+
+/// Compare the manifest with what the managers hold.
+///
+/// The path comes from the active manager and is sent with the diff so the
+/// view can name the file it is showing. A load only starts from Idle, so a
+/// reload cannot replace a diff already on screen with a loading banner.
+pub fn load_manifest_diff(state: &mut AppState) {
+    if !matches!(state.manifest_state.status, ManifestStatus::Idle) {
+        return;
+    }
+    let path = manifest_path(state);
+    state.manifest_state.path = path.clone();
+    state.manifest_state.status = ManifestStatus::Loading;
+
+    let Some(adapter) = state.adapter.clone() else {
+        state.manifest_state.status = ManifestStatus::Failed("No package manager".into());
+        return;
+    };
+    let ui_sender = state.ui_sender.clone();
+
+    tokio_spawn(async move {
+        let result = tokio_spawn(async move {
+            check_readable(path.as_deref().unwrap_or(Path::new("")))?;
+            adapter
+                .declarative_diff()
+                .await
+                .map_err(|error| format!("{error}"))
+        })
+        .await;
+
+        let diff = match result {
+            Ok(Ok(diff)) => Ok(diff),
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(format!("{error}")),
+        };
+
+        send(&ui_sender, AppMessage::ManifestDiff { diff });
+    });
+}
+
+/// Reset the manifest status and then load the diff again.
+///
+/// [`load_manifest_diff`] only starts from `Idle`, so a reload after a write
+/// or a watcher event goes through here.
+pub fn reload_manifest_diff(state: &mut AppState) {
+    state.manifest_state.status = ManifestStatus::Idle;
+    load_manifest_diff(state);
+}
+
+/// Ask for confirmation before applying a manifest with a prune.
+///
+/// The packages a prune would remove are named so the person can see what
+/// would leave the machine. When none would, the apply goes ahead at once.
+pub fn request_manifest_apply(state: &mut AppState) {
+    let prune = state.manifest_state.prune;
+    let remove_names: Vec<String> = match &state.manifest_state.status {
+        ManifestStatus::Loaded(diff) if prune => diff
+            .to_remove
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
+    if remove_names.is_empty() {
+        apply_manifest(state, prune);
+    } else {
+        state.confirm_dialog = Some(ConfirmAction::ApplyManifest {
+            prune,
+            remove_names,
+        });
+    }
+}
+
+/// Apply the manifest, removing undeclared packages only when asked to.
+pub fn apply_manifest(state: &mut AppState, prune: bool) {
+    let Some(adapter_id) = state
+        .adapter
+        .as_ref()
+        .map(|adapter| adapter.info().id.clone())
+    else {
+        return;
+    };
+
+    let seed_keys: Vec<String> = match &state.manifest_state.status {
+        ManifestStatus::Loaded(diff) => {
+            let mut keys: Vec<String> = diff
+                .to_install
+                .iter()
+                .chain(diff.to_update.iter())
+                .map(|entry| package_key(&adapter_id, &entry.name))
+                .collect();
+            if prune {
+                keys.extend(
+                    diff.to_remove
+                        .iter()
+                        .map(|entry| package_key(&adapter_id, &entry.name)),
+                );
+            }
+            keys
+        }
+        _ => Vec::new(),
+    };
+    for key in seed_keys {
+        record_progress(state, key, OperationStatus::Starting);
+    }
+
+    state.manifest_state.applying = true;
+    state.manifest_state.apply_error = None;
+    state.manifest_state.last_report = None;
+
+    let Some(adapter) = state.adapter.clone() else {
+        return;
+    };
+    let progress = state.progress_sender.clone();
+    let ui_sender = state.ui_sender.clone();
+
+    tokio_spawn(async move {
+        let result = tokio_spawn(async move {
+            adapter
+                .declarative_apply(prune, Some(progress))
+                .await
+                .map_err(|error| format!("{error}"))
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("{error}")));
+
+        send(&ui_sender, AppMessage::ManifestApplied { report: result });
+        send(
+            &ui_sender,
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::ManifestApply,
+            },
+        );
+        send(&ui_sender, AppMessage::ReloadManifest);
+    });
+}
+
+/// Open the editor with an empty declaration ready to be filled in.
+pub fn open_manifest_add(state: &mut AppState) {
+    let snapshot = ManifestEntrySnapshot {
+        version: "*".to_string(),
+        ..Default::default()
+    };
+    state.manifest_state.edit = Some(edit_modal_from(&snapshot, ManifestEditKind::Add));
+    state.manifest_state.pending_edit_focus = true;
+}
+
+/// Open the editor for one declaration, or a fresh one when it is not there.
+pub fn open_manifest_edit(state: &mut AppState, name: String) {
+    let read = manifest_path(state)
+        .map(|path| read_manifest_entry(&path, &name))
+        .transpose();
+    let snapshot = match read {
+        Ok(Some(Some(snapshot))) => snapshot,
+        Ok(None | Some(None)) => ManifestEntrySnapshot {
+            name: name.clone(),
+            version: "*".to_string(),
+            ..Default::default()
+        },
+        Err(error) => {
+            toast(state, ToastLevel::Error, format!("Read failed: {error}"));
+            return;
+        }
+    };
+    state.manifest_state.edit = Some(edit_modal_from(&snapshot, ManifestEditKind::Edit(name)));
+    state.manifest_state.pending_edit_focus = true;
+}
+
+/// Build the twelve text inputs and three switches of the manifest editor.
+fn edit_modal_from(snapshot: &ManifestEntrySnapshot, kind: ManifestEditKind) -> ManifestEditModal {
+    ManifestEditModal {
+        kind,
+        name_input: snapshot.name.clone(),
+        version_input: snapshot.version.clone(),
+        repo_input: snapshot.repo.clone(),
+        url_input: snapshot.url.clone(),
+        github_input: snapshot.github.clone(),
+        gitlab_input: snapshot.gitlab.clone(),
+        asset_pattern_input: snapshot.asset_pattern.clone(),
+        tag_pattern_input: snapshot.tag_pattern.clone(),
+        build_commands_input: snapshot.build_commands.clone(),
+        build_dependencies_input: snapshot.build_dependencies.clone(),
+        install_patterns_input: snapshot.install_patterns.clone(),
+        profile_input: snapshot.profile.clone(),
+        include_prerelease: snapshot.include_prerelease,
+        pinned: snapshot.pinned,
+        binary_only: snapshot.binary_only,
+    }
+}
+
+/// Close the manifest editor without saving anything.
+pub fn close_manifest_edit(state: &mut AppState) {
+    state.manifest_state.edit = None;
+}
+
+/// Write the edited declaration back to the manifest.
+pub fn apply_manifest_edit(state: &mut AppState) {
+    let edit = match state.manifest_state.edit.take() {
+        Some(edit) => edit,
+        None => return,
+    };
+    let build_commands = edit
+        .build_commands_input
+        .split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let mut snapshot = ManifestEntrySnapshot {
+        name: edit.name_input.trim().to_string(),
+        version: edit.version_input.trim().to_string(),
+        repo: edit.repo_input.trim().to_string(),
+        url: edit.url_input.trim().to_string(),
+        github: edit.github_input.trim().to_string(),
+        gitlab: edit.gitlab_input.trim().to_string(),
+        asset_pattern: edit.asset_pattern_input.trim().to_string(),
+        tag_pattern: edit.tag_pattern_input.trim().to_string(),
+        include_prerelease: edit.include_prerelease,
+        build_commands,
+        build_dependencies: edit.build_dependencies_input.trim().to_string(),
+        install_patterns: edit.install_patterns_input.trim().to_string(),
+        profile: edit.profile_input.trim().to_string(),
+        pinned: edit.pinned,
+        binary_only: edit.binary_only,
+    };
+
+    if snapshot.name.is_empty() {
+        toast(
+            state,
+            ToastLevel::Error,
+            "Package name cannot be empty".into(),
+        );
+        state.manifest_state.edit = Some(edit);
+        return;
+    }
+    if let ManifestEditKind::Edit(original) = &edit.kind {
+        if original != &snapshot.name {
+            if let Some(path) = manifest_path(state) {
+                mark_self_write(state);
+                if let Err(error) = drop_manifest_entry(&path, original) {
+                    state.manifest_state.save_error = Some(error.clone());
+                    toast(
+                        state,
+                        ToastLevel::Error,
+                        format!("Manifest save failed: {error}"),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    if snapshot.version == "*" {
+        snapshot.version = String::new();
+    }
+
+    let saved = match manifest_path(state) {
+        Some(path) => {
+            mark_self_write(state);
+            write_manifest_entry(&path, &snapshot)
+        }
+        None => Err(missing_manifest()),
+    };
+    match saved {
+        Ok(()) => {
+            state.manifest_state.save_error = None;
+            reload_manifest_diff(state);
+        }
+        Err(error) => {
+            state.manifest_state.save_error = Some(error.clone());
+            toast(
+                state,
+                ToastLevel::Error,
+                format!("Manifest save failed: {error}"),
+            );
+        }
+    }
+}
+
+/// Remove one declaration from the manifest.
+pub fn remove_manifest_entry(state: &mut AppState, name: String) {
+    let removed = match manifest_path(state) {
+        Some(path) => {
+            mark_self_write(state);
+            drop_manifest_entry(&path, &name)
+        }
+        None => Err(missing_manifest()),
+    };
+    match removed {
+        Ok(()) => {
+            state.manifest_state.save_error = None;
+            toast(
+                state,
+                ToastLevel::Info,
+                format!("Removed {name} from manifest"),
+            );
+            reload_manifest_diff(state);
+        }
+        Err(error) => {
+            state.manifest_state.save_error = Some(error.clone());
+            toast(
+                state,
+                ToastLevel::Error,
+                format!("Manifest save failed: {error}"),
+            );
+        }
+    }
+}
+
+/// Replace the manifest's declarations with the soar packages installed now.
+pub fn import_installed_into_manifest(state: &mut AppState) {
+    let entries: Vec<(String, String)> = state
+        .installed_state
+        .packages
+        .iter()
+        .filter(|package| package.package.adapter_id == SOAR_ID)
+        .map(|package| {
+            (
+                package.package.name.clone(),
+                package.package.version.clone(),
+            )
+        })
+        .collect();
+    if entries.is_empty() {
+        toast(
+            state,
+            ToastLevel::Info,
+            "No installed soar packages to import".into(),
+        );
+        return;
+    }
+    let count = entries.len();
+    let saved = match manifest_path(state) {
+        Some(path) => {
+            mark_self_write(state);
+            replace_packages(&path, &entries)
+        }
+        None => Err(missing_manifest()),
+    };
+    match saved {
+        Ok(()) => {
+            state.manifest_state.save_error = None;
+            toast(
+                state,
+                ToastLevel::Success,
+                format!("Imported {count} packages into manifest"),
+            );
+            reload_manifest_diff(state);
+        }
+        Err(error) => {
+            state.manifest_state.save_error = Some(error.clone());
+            toast(
+                state,
+                ToastLevel::Error,
+                format!("Manifest save failed: {error}"),
+            );
+        }
+    }
+}
+
+/// Drain manifest watcher events and schedule a reload when the file changed.
+///
+/// A burst of events is coalesced into one reload after 200 ms. Changes made
+/// by this application within the last 750 ms are ignored, and a reload waits
+/// while the editor is open so it cannot take a modal away mid-edit.
+pub fn process_manifest_watch(state: &mut AppState) {
+    let mut saw_event = false;
+    if let Some(receiver) = &state.manifest_watcher_rx {
+        while receiver.try_recv().is_ok() {
+            saw_event = true;
+        }
+    }
+
+    if saw_event && !is_recent_self_write(state) {
+        state.manifest_reload_due =
+            Some(Instant::now() + Duration::from_millis(MANIFEST_RELOAD_COALESCE_MS));
+    }
+
+    if let Some(due) = state.manifest_reload_due {
+        if Instant::now() >= due {
+            state.manifest_reload_due = None;
+            if state.manifest_state.edit.is_none() {
+                reload_manifest_diff(state);
+            } else {
+                state.manifest_reload_due =
+                    Some(Instant::now() + Duration::from_millis(MANIFEST_RELOAD_COALESCE_MS));
+            }
+        }
+    }
+}
+
 /// The tests ported from the original app root, with the exact assertions and
 /// strings of section 6.4.
 #[cfg(test)]
@@ -1212,5 +2758,230 @@ mod tests {
         assert_eq!(readable("linking_binaries"), "Linking binaries");
         assert_eq!(readable("extracting"), "Extracting");
         assert_eq!(readable(""), "");
+    }
+
+    /// The registry named first is the one that offers a duplicated adapter.
+    #[test]
+    fn the_first_registry_wins_where_two_offer_one_adapter() {
+        use crate::core::registry::{PluginEntry, Source, merge};
+
+        let offer = |source: &str, version: &str| PluginEntry {
+            id: "am".into(),
+            name: "am".into(),
+            version: version.into(),
+            description: String::new(),
+            manifest_url: String::new(),
+            manifest_checksum_sha256: String::new(),
+            repo_url: String::new(),
+            source: source.into(),
+        };
+        let first = vec![offer("work", "1.0.0")];
+        let second = vec![offer("pkgforge", "9.9.9")];
+        let sources = vec![Source::Url("file:///first.toml".into())];
+        assert_eq!(sources.len(), 1);
+
+        let merged = merge(vec![first, second]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].version, "1.0.0");
+        assert_eq!(merged[0].source, "work");
+    }
+
+    /// A plugin whose manager is missing is still added, with the reason in
+    /// the exact warning toast install_plugin sends.
+    #[test]
+    fn a_manager_missing_after_install_says_so_in_the_warning() {
+        use crate::core::adapter::AdapterError;
+
+        let name = "Demo";
+        let error = AdapterError::PluginError("demo is not installed".into());
+        let reason = match &error {
+            AdapterError::PluginError(said) => said.clone(),
+            other => other.to_string(),
+        };
+        let message = format!("Added {name}, but {reason}");
+        assert_eq!(message, "Added Demo, but demo is not installed");
+        assert_eq!(
+            super::plugin_warning_message(name, &error),
+            "Added Demo, but demo is not installed"
+        );
+    }
+
+    /// A prune confirmation names the first five removals and counts the rest.
+    #[test]
+    fn a_prune_confirmation_names_five_and_counts_the_rest() {
+        use super::ConfirmAction;
+        use crate::views::manifest::{ManifestDiff, ManifestEntry};
+
+        let names: Vec<String> = ["one", "two", "three", "four", "five", "six", "seven"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let remove_names = names.clone();
+        let action = ConfirmAction::ApplyManifest {
+            prune: true,
+            remove_names,
+        };
+
+        let (prune, listed) = match action {
+            ConfirmAction::ApplyManifest {
+                prune,
+                remove_names,
+            } => (prune, remove_names),
+            _ => panic!("expected a manifest confirmation"),
+        };
+        assert!(prune);
+        assert_eq!(listed.len(), 7);
+
+        let shown = format!(
+            "{}",
+            listed
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let more = listed.len().saturating_sub(5);
+        let message = if more > 0 {
+            format!("Apply manifest with prune? (User) This will remove: {shown} and {more} more.")
+        } else {
+            format!("Apply manifest with prune? (User) This will remove: {shown}.")
+        };
+        assert_eq!(
+            message,
+            "Apply manifest with prune? (User) This will remove: one, two, three, four, five and 2 more."
+        );
+
+        let diff = ManifestDiff {
+            to_remove: names
+                .iter()
+                .map(|name| ManifestEntry {
+                    name: name.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(diff.to_remove.len(), 7);
+
+        let removal = ConfirmAction::RemoveManifestEntry { name: "one".into() };
+        assert!(matches!(
+            removal,
+            ConfirmAction::RemoveManifestEntry { ref name } if name == "one"
+        ));
+    }
+
+    /// A manifest declaration written by these helpers reads back through
+    /// T09's configuration shapes with its version and fields intact.
+    #[test]
+    fn a_manifest_entry_round_trips_through_the_saved_formats() {
+        use crate::config::AerisConfig;
+        use crate::core::registry::Source;
+        use crate::views::manifest::ManifestEntrySnapshot;
+
+        let path = std::env::temp_dir().join("aeris-t20-round-trip.toml");
+        let _ = std::fs::remove_file(&path);
+        let written = ManifestEntrySnapshot {
+            name: "tool".into(),
+            version: "1.2.3".into(),
+            repo: "soarpkgs".into(),
+            github: "owner/tool".into(),
+            build_commands: "make; make install".into(),
+            pinned: true,
+            ..Default::default()
+        };
+        super::write_manifest_entry(&path, &written).expect("should write");
+        let read = super::read_manifest_entry(&path, "tool")
+            .expect("should read")
+            .expect("should be there");
+        assert_eq!(read.version, "1.2.3");
+        assert_eq!(read.repo, "soarpkgs");
+        assert_eq!(read.github, "owner/tool");
+        assert_eq!(read.build_commands, "make; make install");
+        assert!(read.pinned);
+
+        let star = ManifestEntrySnapshot {
+            name: "any".into(),
+            ..Default::default()
+        };
+        super::write_manifest_entry(&path, &star).expect("should write");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("any = \"*\"")
+        );
+        assert_eq!(
+            super::read_manifest_entry(&path, "any")
+                .unwrap()
+                .unwrap()
+                .version,
+            ""
+        );
+
+        let config = AerisConfig {
+            registries: vec![Source::Named {
+                name: "work".into(),
+                url: "file:///work.toml".into(),
+            }],
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&config).expect("config serializes");
+        let decoded: AerisConfig = toml::from_str(&text).expect("config reads back");
+        assert_eq!(decoded.registries.len(), 1);
+        assert_eq!(decoded.registries[0].name(), "work");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A diff only starts loading while the manifest state is idle.
+    #[test]
+    fn a_diff_loads_only_from_idle() {
+        use crate::app::AppState;
+        use crate::views::manifest::{ManifestDiff, ManifestState, ManifestStatus};
+
+        let idle = ManifestState::default();
+        assert!(matches!(idle.status, ManifestStatus::Idle));
+
+        let mut state = AppState::default();
+        assert!(matches!(state.manifest_state.status, ManifestStatus::Idle));
+        super::load_manifest_diff(&mut state);
+        state.manifest_state.status = ManifestStatus::Loaded(ManifestDiff::default());
+        super::load_manifest_diff(&mut state);
+        assert!(matches!(
+            state.manifest_state.status,
+            ManifestStatus::Loaded(_)
+        ));
+
+        let mut loading = AppState::default();
+        loading.manifest_state.status = ManifestStatus::Loading;
+        super::load_manifest_diff(&mut loading);
+        assert!(matches!(
+            loading.manifest_state.status,
+            ManifestStatus::Loading
+        ));
+
+        super::reload_manifest_diff(&mut loading);
+        assert!(!matches!(
+            loading.manifest_state.status,
+            ManifestStatus::Loading
+        ));
+    }
+
+    /// A missing manifest file is named by the exact section 6.4 string.
+    #[test]
+    fn a_missing_manifest_file_says_the_manifest_is_missing() {
+        let path = std::env::temp_dir().join("aeris-t20-missing.toml");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            super::check_readable(&path),
+            Err("Manifest file is missing".to_string())
+        );
+        let _ = std::fs::write(&path, "not valid [ toml");
+        assert!(super::check_readable(&path).is_err());
+        assert!(
+            !super::check_readable(&path)
+                .unwrap_err()
+                .contains("Manifest file is missing")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

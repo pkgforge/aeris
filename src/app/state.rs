@@ -512,6 +512,21 @@ impl Default for AppState {
 
 /// A transition a worker asks the UI thread to apply.
 ///
+/// An adapter carried across the UI channel for registration.
+pub struct RegisteredAdapter(pub std::sync::Arc<dyn crate::core::adapter::Adapter>);
+
+impl Clone for RegisteredAdapter {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl std::fmt::Debug for RegisteredAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RegisteredAdapter")
+    }
+}
+
 /// Progress events carry the same payloads the adapters report. Results carry
 /// a version so a reply from an older request can be discarded.
 #[derive(Debug)]
@@ -713,6 +728,8 @@ pub enum AppMessage {
         warning: Option<String>,
         /// The reason the install failed, when it did.
         error: Option<String>,
+        /// The constructed adapter, which T22 registers with `register_new`.
+        adapter: Option<RegisteredAdapter>,
     },
     /// The result of removing one registry plugin.
     PluginRemoved {
@@ -725,6 +742,13 @@ pub enum AppMessage {
     AerisSettingsSaved {
         /// The reason the save failed, when it did.
         error: Option<String>,
+    },
+    /// A settings save ended, so the saving flag can be cleared.
+    SettingsSaveFinished,
+    /// A worker finished, so the in-flight flag for its view can be cleared.
+    WorkFinished {
+        /// Which view's in-flight flag should be cleared.
+        scope: crate::app::WorkScope,
     },
     /// The result of saving one adapter's settings.
     AdapterSettingsSaved {
@@ -1028,7 +1052,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 35 AppMessage variants can be constructed with its payload.
+    /// Every one of the 42 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1191,12 +1215,32 @@ mod tests {
                 name: "demo".into(),
                 warning: None,
                 error: None,
+                adapter: None,
             },
             AppMessage::PluginRemoved {
                 name: "demo".into(),
                 error: None,
             },
             AppMessage::AerisSettingsSaved { error: None },
+            AppMessage::SettingsSaveFinished,
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::Registry,
+            },
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::Repo("soar".into()),
+            },
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::Sync,
+            },
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::Profile("soar".into()),
+            },
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::SwitchProfile,
+            },
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::ManifestApply,
+            },
             AppMessage::AdapterSettingsSaved {
                 adapter_id: "soar".into(),
                 error: None,
@@ -1230,7 +1274,7 @@ mod tests {
                 reason: None,
             },
         ];
-        assert_eq!(messages.len(), 35);
+        assert_eq!(messages.len(), 42);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));

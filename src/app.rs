@@ -20,10 +20,10 @@ pub use actions::{
     searchable_adapter_ids, searching_adapters, subsequence_score, toggle_manager, update_outcome,
     version_of, wholesale_outcome,
 };
-pub use message::{ConfirmAction, RepoInfo};
+pub use message::{ConfirmAction, RepoInfo, WorkScope};
 pub use state::{
     AdapterViewState, AppMessage, AppState, BrowseState, InstalledState, ManagerLimit, Question,
-    RegistryTest, SettingsEdit, SettingsEditScope, SettingsState, UpdatesState,
+    RegisteredAdapter, RegistryTest, SettingsEdit, SettingsEditScope, SettingsState, UpdatesState,
 };
 
 /// The name shown in the window and the title bar.
