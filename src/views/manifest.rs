@@ -132,7 +132,7 @@ impl Default for ManifestStatus {
 }
 
 /// Whether the edit form adds a new entry or changes an existing one.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ManifestEditKind {
     /// A new package declaration.
     Add,
@@ -144,6 +144,7 @@ pub enum ManifestEditKind {
 ///
 /// The twelve input fields are plain strings bound to signals by the editor
 /// rendering; the three remaining fields are plain boolean flags.
+#[derive(Clone)]
 pub struct ManifestEditModal {
     /// Whether the form adds or edits an entry.
     pub kind: ManifestEditKind,

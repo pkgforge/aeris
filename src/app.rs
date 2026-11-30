@@ -32,7 +32,7 @@ pub use state::{
 };
 
 use smudge::core::channel::UiSender;
-use smudge::core::reactive::{RwSignal, Set};
+use smudge::core::reactive::{Get, RwSignal, Set};
 
 use crate::adapters::command::{CommandAdapter, DESCRIBE_ARGS};
 use crate::core::adapter::{Adapter, AdapterError, ProgressEvent, progress_key};
@@ -43,22 +43,529 @@ use crate::views::manifest::{
     ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot, ManifestStatus,
 };
 
-/// Builds the window's root element: the shell with its overlays mounted.
+/// A compact, cloneable mirror of one package used by reactive progress views.
+#[derive(Debug, Clone)]
+pub struct PackageLine {
+    /// The package name shown in the progress row.
+    pub name: String,
+    /// The status label shown beside the name.
+    pub status: String,
+}
+
+/// A compact, cloneable snapshot of the active operation's label.
+#[derive(Debug, Clone)]
+pub struct OperationLine {
+    /// The verb naming what is being done.
+    pub operation: String,
+    /// The status of that work.
+    pub status: String,
+}
+
+/// A compact, cloneable snapshot of one batch's progress.
+#[derive(Debug, Clone)]
+pub struct BatchLine {
+    /// The manager running the batch.
+    pub adapter_id: String,
+    /// How many packages are done.
+    pub completed: u32,
+    /// How many packages the batch holds.
+    pub total: u32,
+    /// How many completed packages failed.
+    pub failed: u32,
+}
+
+/// A compact, cloneable snapshot of one transient message.
+#[derive(Debug, Clone)]
+pub struct ToastLine {
+    /// The identifier used to remove this message.
+    pub id: u64,
+    /// The severity the message is shown with.
+    pub level: ToastLevel,
+    /// The words shown to the person.
+    pub message: String,
+}
+
+/// A compact, cloneable snapshot of the question a manager is waiting on.
+#[derive(Debug, Clone)]
+pub struct QuestionLine {
+    /// The manager asking the question.
+    pub adapter_id: String,
+    /// The package the question is about.
+    pub package_id: String,
+    /// The question as the manager wrote it.
+    pub asked: String,
+}
+
+/// A compact, cloneable snapshot of the run picker's offered binaries.
+#[derive(Debug, Clone, Default)]
+pub struct PickerLine {
+    /// The name of the package with several binaries.
+    pub package_name: String,
+    /// The unique key of that package.
+    pub package_key: String,
+    /// The executable paths offered to the person.
+    pub binaries: Vec<PathBuf>,
+}
+
+/// A compact, cloneable snapshot of one open settings editor.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsEditLine {
+    /// The label shown above the input.
+    pub label: String,
+    /// The text the editor holds.
+    pub input: String,
+}
+
+/// The signal mirrors the shell and overlays bind to.
 ///
-/// The shell owns the navigation rail, header and the seven pages. The
-/// overlays draw above it in the order [`overlays::overlay_order`] records,
-/// and the theme's background color fills the space behind both. Nothing
-/// here changes the state; every control sends an [`AppMessage`] through the
-/// sender the state carries.
-pub fn view(state: &AppState) -> impl smudge::core::element::IntoElement {
+/// Smudge builds the element tree once. Only a write to one of these signals
+/// wakes the bindings that read it, so every value that can change after the
+/// build has a mirror here. [`AppState`] remains the source of truth; the
+/// channel handler writes both after each message and the cleanup timer
+/// writes both after each tick.
+#[derive(Clone)]
+pub struct UiSignals {
+    /// The destination currently shown.
+    pub current_view: RwSignal<View>,
+    /// The theme the person chose.
+    pub selected_theme: RwSignal<AppTheme>,
+    /// The scope currently shown.
+    pub current_mode: RwSignal<PackageMode>,
+    /// The manager-wide flag that reveals the Manifest destination.
+    pub manifest_visible: RwSignal<bool>,
+    /// The manager-wide flag that reveals the scope switch.
+    pub mode_toggle_visible: RwSignal<bool>,
+    /// The label of the work in flight, when there is any.
+    pub active_operation: RwSignal<Option<OperationLine>>,
+    /// The adapter, counts and failures of the current batch.
+    pub batch_progress: RwSignal<Option<BatchLine>>,
+    /// The names and statuses shown beside progress rows.
+    pub package_progress: RwSignal<Vec<PackageLine>>,
+    /// The transient messages waiting to be shown.
+    pub toasts: RwSignal<Vec<ToastLine>>,
+    /// Whether the toast layer is open.
+    pub toasts_open: RwSignal<bool>,
+    /// The manager question waiting for an answer.
+    pub question: RwSignal<Option<QuestionLine>>,
+    /// Whether the question dialog is open.
+    pub question_open: RwSignal<bool>,
+    /// The action held back for confirmation, as its exact prompt.
+    pub confirm_message: RwSignal<Option<String>>,
+    /// Whether the confirmation dialog is open.
+    pub confirm_open: RwSignal<bool>,
+    /// The binaries offered when one package has several.
+    pub run_picker: RwSignal<Option<PickerLine>>,
+    /// Whether the run picker is open.
+    pub run_picker_open: RwSignal<bool>,
+    /// The settings editor, when one is open.
+    pub settings_edit: RwSignal<Option<SettingsEditLine>>,
+    /// Whether the settings editor is open.
+    pub settings_edit_open: RwSignal<bool>,
+    /// The manifest editor, when one is open.
+    pub manifest_edit: RwSignal<Option<ManifestEditModal>>,
+    /// Whether the manifest editor is open.
+    pub manifest_edit_open: RwSignal<bool>,
+    /// The unique keys selected in Browse.
+    pub browse_selection: RwSignal<Vec<String>>,
+    /// The unique keys selected in Installed.
+    pub installed_selection: RwSignal<Vec<String>>,
+    /// Whether a Browse package's detail panel is open.
+    pub browse_detail_open: RwSignal<bool>,
+    /// The packages and counts the shell reports from Browse.
+    pub browse_results: RwSignal<Vec<PackageLine>>,
+    /// The packages and counts the shell reports from Installed.
+    pub installed_packages: RwSignal<Vec<PackageLine>>,
+    /// The updates the shell reports.
+    pub updates: RwSignal<Vec<PackageLine>>,
+    /// Whether a search is in flight.
+    pub browse_loading: RwSignal<bool>,
+    /// Whether an installed load is in flight.
+    pub installed_loading: RwSignal<bool>,
+    /// Whether an update check is in flight.
+    pub updates_loading: RwSignal<bool>,
+    /// The text typed into the answer field, shared with the state.
+    pub answer_input: RwSignal<String>,
+    /// The reason the last manifest apply failed.
+    pub manifest_status: RwSignal<String>,
+    /// Last published question-open flag, set by `sync`.
+    published_question_open: std::cell::Cell<bool>,
+    /// Last published confirm-open flag, set by `sync`.
+    published_confirm_open: std::cell::Cell<bool>,
+    /// Last published run-picker-open flag, set by `sync`.
+    published_run_picker_open: std::cell::Cell<bool>,
+    /// Last published settings-edit-open flag, set by `sync`.
+    published_settings_edit_open: std::cell::Cell<bool>,
+    /// Last published manifest-edit-open flag, set by `sync`.
+    published_manifest_edit_open: std::cell::Cell<bool>,
+}
+
+impl UiSignals {
+    /// Creates mirrors from the state the window starts with.
+    ///
+    /// The signals belong to the build closure's owner, so they live as long
+    /// as the window's element tree. Every mirror is written once here so a
+    /// binding reads the startup value before the first message arrives.
+    pub fn from_state(state: &AppState) -> Self {
+        Self {
+            current_view: RwSignal::new(state.current_view),
+            selected_theme: RwSignal::new(state.selected_theme),
+            current_mode: RwSignal::new(state.current_mode),
+            manifest_visible: RwSignal::new(shell::manifest_visible(state)),
+            mode_toggle_visible: RwSignal::new(shell::mode_toggle_visible(state)),
+            active_operation: RwSignal::new(operation_line(state)),
+            batch_progress: RwSignal::new(batch_line(state)),
+            package_progress: RwSignal::new(package_lines(state)),
+            toasts: RwSignal::new(toast_lines(state)),
+            toasts_open: RwSignal::new(!state.toasts.is_empty()),
+            question: RwSignal::new(question_line(state)),
+            question_open: RwSignal::new(state.question.is_some()),
+            confirm_message: RwSignal::new(confirm_line(state)),
+            confirm_open: RwSignal::new(state.confirm_dialog.is_some()),
+            run_picker: RwSignal::new(picker_line(state)),
+            run_picker_open: RwSignal::new(state.run_picker.is_some()),
+            settings_edit: RwSignal::new(settings_line(state)),
+            settings_edit_open: RwSignal::new(state.settings_state.edit.is_some()),
+            manifest_edit: RwSignal::new(state.manifest_state.edit.clone()),
+            manifest_edit_open: RwSignal::new(state.manifest_state.edit.is_some()),
+            browse_selection: RwSignal::new(sorted_keys(&state.browse_state.selected)),
+            installed_selection: RwSignal::new(sorted_keys(&state.installed_state.selected)),
+            browse_detail_open: RwSignal::new(state.browse_state.selected_package.is_some()),
+            browse_results: RwSignal::new(browse_lines(state)),
+            installed_packages: RwSignal::new(installed_lines(state)),
+            updates: RwSignal::new(update_lines(state)),
+            browse_loading: RwSignal::new(state.browse_state.loading),
+            installed_loading: RwSignal::new(state.installed_state.loading),
+            updates_loading: RwSignal::new(state.updates_state.loading),
+            answer_input: state.answer_input.clone(),
+            manifest_status: RwSignal::new(manifest_status_line(&state.manifest_state.status)),
+            published_question_open: std::cell::Cell::new(state.question.is_some()),
+            published_confirm_open: std::cell::Cell::new(state.confirm_dialog.is_some()),
+            published_run_picker_open: std::cell::Cell::new(state.run_picker.is_some()),
+            published_settings_edit_open: std::cell::Cell::new(state.settings_state.edit.is_some()),
+            published_manifest_edit_open: std::cell::Cell::new(state.manifest_state.edit.is_some()),
+        }
+    }
+
+    /// Writes every mirror from the current state after a message or a tick.
+    ///
+    /// A write wakes only the bindings that read that particular mirror, so
+    /// a message that changes one field repaints one part of the tree.
+    pub fn sync(&self, state: &AppState) {
+        self.current_view.set(state.current_view);
+        self.selected_theme.set(state.selected_theme);
+        self.current_mode.set(state.current_mode);
+        self.manifest_visible.set(shell::manifest_visible(state));
+        self.mode_toggle_visible
+            .set(shell::mode_toggle_visible(state));
+        self.active_operation.set(operation_line(state));
+        self.batch_progress.set(batch_line(state));
+        self.package_progress.set(package_lines(state));
+        self.toasts.set(toast_lines(state));
+        self.toasts_open.set(!state.toasts.is_empty());
+        self.question.set(question_line(state));
+        self.published_question_open.set(state.question.is_some());
+        self.question_open.set(state.question.is_some());
+        self.confirm_message.set(confirm_line(state));
+        self.published_confirm_open
+            .set(state.confirm_dialog.is_some());
+        self.confirm_open.set(state.confirm_dialog.is_some());
+        self.run_picker.set(picker_line(state));
+        self.published_run_picker_open
+            .set(state.run_picker.is_some());
+        self.run_picker_open.set(state.run_picker.is_some());
+        self.settings_edit.set(settings_line(state));
+        self.published_settings_edit_open
+            .set(state.settings_state.edit.is_some());
+        self.settings_edit_open
+            .set(state.settings_state.edit.is_some());
+        self.manifest_edit.set(state.manifest_state.edit.clone());
+        self.published_manifest_edit_open
+            .set(state.manifest_state.edit.is_some());
+        self.manifest_edit_open
+            .set(state.manifest_state.edit.is_some());
+        self.browse_selection
+            .set(sorted_keys(&state.browse_state.selected));
+        self.installed_selection
+            .set(sorted_keys(&state.installed_state.selected));
+        self.browse_detail_open
+            .set(state.browse_state.selected_package.is_some());
+        self.browse_results.set(browse_lines(state));
+        self.installed_packages.set(installed_lines(state));
+        self.updates.set(update_lines(state));
+        self.browse_loading.set(state.browse_state.loading);
+        self.installed_loading.set(state.installed_state.loading);
+        self.updates_loading.set(state.updates_state.loading);
+        self.manifest_status
+            .set(manifest_status_line(&state.manifest_state.status));
+    }
+
+    /// Applies the dismissals an overlay made by writing its open flag false.
+    ///
+    /// Smudge consumes Escape inside an open overlay and writes the overlay's
+    /// `open` signal without sending a message. Reconciling here turns that
+    /// write into the same message the root key handler would have sent, so
+    /// the closed flag survives the next mirror sync.
+    pub fn reconcile(&self, state: &mut AppState) {
+        if state.question.is_some()
+            && self.published_question_open.get()
+            && !self.question_open.get()
+        {
+            apply(
+                state,
+                AppMessage::QuestionAnswer {
+                    answer: String::new(),
+                },
+            );
+        }
+        if state.confirm_dialog.is_some()
+            && self.published_confirm_open.get()
+            && !self.confirm_open.get()
+        {
+            apply(state, AppMessage::ConfirmAnswer { accepted: false });
+        }
+        if state.run_picker.is_some()
+            && self.published_run_picker_open.get()
+            && !self.run_picker_open.get()
+        {
+            apply(
+                state,
+                AppMessage::DismissEscape {
+                    item: EscapeTarget::RunPicker,
+                },
+            );
+        }
+        if state.settings_state.edit.is_some()
+            && self.published_settings_edit_open.get()
+            && !self.settings_edit_open.get()
+        {
+            apply(
+                state,
+                AppMessage::DismissEscape {
+                    item: EscapeTarget::SettingsEdit,
+                },
+            );
+        }
+        if state.manifest_state.edit.is_some()
+            && self.published_manifest_edit_open.get()
+            && !self.manifest_edit_open.get()
+        {
+            apply(
+                state,
+                AppMessage::DismissEscape {
+                    item: EscapeTarget::ManifestEdit,
+                },
+            );
+        }
+    }
+}
+
+/// Drains the progress channel and the manifest watcher at the 100 ms cadence.
+///
+/// Smudge drains the `UiSender` queue itself each frame, but the Tokio
+/// progress channel and the watcher's standard channel are owned by the
+/// application and need this pump. Every progress event is applied through
+/// the same message pump as a worker result, and a watcher notification is
+/// handed to the coalescing reload handler.
+pub fn drain_sources(state: &mut AppState) {
+    let events: Vec<ProgressEvent> = match state.progress_receiver.as_mut() {
+        Some(receiver) => {
+            let mut events = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                events.push(event);
+            }
+            events
+        }
+        None => Vec::new(),
+    };
+    for event in events {
+        apply(state, AppMessage::Progress(event));
+    }
+    actions::process_manifest_watch(state);
+}
+
+/// Builds the window's root element from the shared state and its mirrors.
+///
+/// The state is shared so the channel handler and the cleanup timer can both
+/// reach it. Rendering borrows it only to read the fixed configuration; the
+/// values that change are read from `signals` inside reactive bindings.
+pub fn view_with_signals(
+    state: &AppState,
+    signals: UiSignals,
+) -> impl smudge::core::element::IntoElement + use<> {
     use smudge::prelude::*;
 
     smudge::core::widget::panel()
         .width(pct(100.0))
         .height(pct(100.0))
         .background(ColorToken("bg"))
-        .child(shell::view(state))
-        .child(overlays::view(state))
+        .child(shell::view(state, &signals))
+        .child(overlays::view(state, &signals))
+}
+
+/// The root element for a state whose mirrors can be built on the spot.
+///
+/// Tests and headless harnesses use this path; the window uses
+/// [`view_with_signals`] with mirrors that outlive a single build.
+pub fn view(state: &AppState) -> impl smudge::core::element::IntoElement + use<> {
+    let signals = UiSignals::from_state(state);
+    view_with_signals(state, signals)
+}
+
+/// Formats the label the header shows for the work in flight.
+fn operation_line(state: &AppState) -> Option<OperationLine> {
+    state
+        .active_operation
+        .as_ref()
+        .map(|operation| OperationLine {
+            operation: operation.operation_type.to_string(),
+            status: operation.status.label(),
+        })
+}
+
+/// Formats the label the header shows for a batch in flight.
+fn batch_line(state: &AppState) -> Option<BatchLine> {
+    state
+        .batch_progress
+        .as_ref()
+        .map(|(adapter_id, completed, total, failed)| BatchLine {
+            adapter_id: adapter_id.clone(),
+            completed: *completed,
+            total: *total,
+            failed: *failed,
+        })
+}
+
+/// Copies the progress rows a view card draws into a cloneable form.
+fn package_lines(state: &AppState) -> Vec<PackageLine> {
+    let mut lines: Vec<PackageLine> = state
+        .package_progress
+        .iter()
+        .map(|(key, status)| PackageLine {
+            name: readable(key),
+            status: status.label(),
+        })
+        .collect();
+    lines.sort_by(|left, right| left.name.cmp(&right.name));
+    lines
+}
+
+/// Copies the transient messages into a cloneable form for the toast layer.
+fn toast_lines(state: &AppState) -> Vec<ToastLine> {
+    state
+        .toasts
+        .iter()
+        .map(|toast| ToastLine {
+            id: toast.id,
+            level: toast.level,
+            message: toast.message.clone(),
+        })
+        .collect()
+}
+
+/// Copies the waiting question into a cloneable form for its dialog.
+fn question_line(state: &AppState) -> Option<QuestionLine> {
+    state.question.as_ref().map(|question| QuestionLine {
+        adapter_id: question.adapter_id.clone(),
+        package_id: question.package_id.clone(),
+        asked: question.asked.clone(),
+    })
+}
+
+/// Writes the exact prompt the confirmation dialog shows, when one is open.
+fn confirm_line(state: &AppState) -> Option<String> {
+    state
+        .confirm_dialog
+        .as_ref()
+        .map(|action| overlays::confirm_message(action, state.current_mode))
+}
+
+/// Copies the run picker's data into a cloneable form for its overlay.
+fn picker_line(state: &AppState) -> Option<PickerLine> {
+    state.run_picker.as_ref().map(|picker| PickerLine {
+        package_name: picker.package_name.clone(),
+        package_key: picker.package_key.clone(),
+        binaries: picker.binaries.clone(),
+    })
+}
+
+/// Copies the open settings editor into a cloneable form for its modal.
+fn settings_line(state: &AppState) -> Option<SettingsEditLine> {
+    state
+        .settings_state
+        .edit
+        .as_ref()
+        .map(|edit| SettingsEditLine {
+            label: edit.label.clone(),
+            input: edit.input.clone(),
+        })
+}
+
+/// Lists selected keys in a stable order so bindings rerun only on a change.
+fn sorted_keys(selected: &HashSet<String>) -> Vec<String> {
+    let mut keys: Vec<String> = selected.iter().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// Copies browse results into a cloneable form for reactive view cards.
+fn browse_lines(state: &AppState) -> Vec<PackageLine> {
+    state
+        .browse_state
+        .search_results
+        .iter()
+        .map(|package| PackageLine {
+            name: package.name.clone(),
+            status: if package.installed {
+                "Installed".to_string()
+            } else if package.update_available {
+                "Update available".to_string()
+            } else {
+                "Available".to_string()
+            },
+        })
+        .collect()
+}
+
+/// Copies the installed packages into a cloneable form for reactive cards.
+fn installed_lines(state: &AppState) -> Vec<PackageLine> {
+    state
+        .installed_state
+        .packages
+        .iter()
+        .map(|package| PackageLine {
+            name: package.package.name.clone(),
+            status: if package.is_healthy {
+                "Healthy".to_string()
+            } else {
+                "Unhealthy".to_string()
+            },
+        })
+        .collect()
+}
+
+/// Writes the manifest status as the short banner text a view can show.
+fn manifest_status_line(status: &ManifestStatus) -> String {
+    match status {
+        ManifestStatus::Idle => "Idle".to_string(),
+        ManifestStatus::Loading => "Loading".to_string(),
+        ManifestStatus::FileMissing => "Manifest file missing".to_string(),
+        ManifestStatus::ParseError(error) => format!("Parse error: {error}"),
+        ManifestStatus::Loaded(_) => "Loaded".to_string(),
+        ManifestStatus::Failed(error) => format!("Failed: {error}"),
+    }
+}
+
+/// Copies the available updates into a cloneable form for reactive cards.
+fn update_lines(state: &AppState) -> Vec<PackageLine> {
+    state
+        .updates_state
+        .updates
+        .iter()
+        .map(|update| PackageLine {
+            name: update.package.name.clone(),
+            status: update.new_version.clone(),
+        })
+        .collect()
 }
 
 /// The name shown in the window and the title bar.
@@ -3150,5 +3657,168 @@ mod tests {
     fn root_view_mounts_shell_and_overlays() {
         let state = AppState::default();
         let _ = view(&state);
+    }
+
+    /// The mirrors follow the state after each message and each tick.
+    #[test]
+    fn signals_mirror_navigation_overlay_and_toast_changes() {
+        let mut state = AppState::default();
+        let signals = UiSignals::from_state(&state);
+
+        apply(&mut state, AppMessage::SetView { view: View::Browse });
+        signals.sync(&state);
+        assert_eq!(signals.current_view.get(), View::Browse);
+
+        apply(&mut state, AppMessage::ConfirmAnswer { accepted: false });
+        state.confirm_dialog = Some(ConfirmAction::UpdateAll(PackageMode::User));
+        signals.sync(&state);
+        assert!(signals.confirm_open.get());
+        assert_eq!(
+            signals.confirm_message.get().as_deref(),
+            Some("Update all packages? (User)")
+        );
+
+        state.toasts.push(Toast {
+            id: 1,
+            level: ToastLevel::Info,
+            message: "hello".into(),
+            created_at: Instant::now() - TOAST_DURATION - Duration::from_millis(1),
+            duration: TOAST_DURATION,
+        });
+        signals.sync(&state);
+        assert!(signals.toasts_open.get());
+        assert_eq!(signals.toasts.get().len(), 1);
+        assert_eq!(signals.toasts.get()[0].message, "hello");
+
+        tick(&mut state);
+        signals.sync(&state);
+        assert!(!signals.toasts_open.get());
+    }
+
+    /// A detail selection and a batch progress are mirrored for the views.
+    #[test]
+    fn signals_mirror_selection_and_batch_progress() {
+        let mut state = AppState::default();
+        let signals = UiSignals::from_state(&state);
+
+        state.browse_state.selected.insert("soar:demo".into());
+        state.installed_state.selected.insert("soar:other".into());
+        state.batch_progress = Some(("soar".into(), 1, 2, 0));
+        signals.sync(&state);
+
+        assert_eq!(
+            signals.browse_selection.get(),
+            vec!["soar:demo".to_string()]
+        );
+        assert_eq!(
+            signals.installed_selection.get(),
+            vec!["soar:other".to_string()]
+        );
+        let batch = signals.batch_progress.get().unwrap();
+        assert_eq!(batch.adapter_id, "soar");
+        assert_eq!((batch.completed, batch.total, batch.failed), (1, 2, 0));
+    }
+
+    /// The Tokio progress receiver is drained through the message pump.
+    #[test]
+    fn drain_sources_applies_queued_progress_events() {
+        use crate::core::adapter::ProgressEvent;
+
+        let mut state = AppState::default();
+        state.progress_sender.send(ProgressEvent::Status {
+            adapter_id: "soar".into(),
+            package_id: "demo".into(),
+            message: "a line".into(),
+        });
+        assert!(state.output_log.is_empty());
+
+        drain_sources(&mut state);
+
+        let lines = &state.output_log["soar:demo"];
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0], "a line");
+    }
+
+    /// The answer mirror is the state's signal, so typed text is not erased.
+    #[test]
+    /// A fresh open is never mistaken for an Escape dismissal.
+    #[test]
+    fn fresh_overlay_open_survives_reconcile() {
+        let mut state = AppState::default();
+        let signals = UiSignals::from_state(&state);
+        state.question = Some(Question {
+            adapter_id: "soar".into(),
+            package_id: "pkg".into(),
+            asked: "Continue?".into(),
+            answer: std::sync::mpsc::channel().0,
+        });
+        signals.reconcile(&mut state);
+        assert!(state.question.is_some());
+        signals.sync(&state);
+        signals.question_open.set(false);
+        signals.reconcile(&mut state);
+        assert!(state.question.is_none());
+    }
+
+    fn answer_input_is_a_shared_handle() {
+        let mut state = AppState::default();
+        let signals = UiSignals::from_state(&state);
+
+        signals.answer_input.set("yes".into());
+        signals.sync(&state);
+        assert_eq!(signals.answer_input.get(), "yes");
+        assert_eq!(state.answer_input.get(), "yes");
+
+        apply(
+            &mut state,
+            AppMessage::ProgressAsked {
+                adapter_id: "soar".into(),
+                package_id: "demo".into(),
+                question: "Continue?".into(),
+                answer: std::sync::mpsc::channel().0,
+            },
+        );
+        signals.sync(&state);
+        assert_eq!(signals.answer_input.get(), "");
+    }
+
+    /// A question applied just before a tick is not mistaken for an Escape.
+    #[test]
+    fn reconcile_leaves_a_freshly_synced_question_open() {
+        let mut state = AppState::default();
+        let signals = UiSignals::from_state(&state);
+
+        apply(
+            &mut state,
+            AppMessage::ProgressAsked {
+                adapter_id: "soar".into(),
+                package_id: "demo".into(),
+                question: "Continue?".into(),
+                answer: std::sync::mpsc::channel().0,
+            },
+        );
+        signals.sync(&state);
+        signals.reconcile(&mut state);
+
+        assert!(state.question.is_some());
+        assert!(signals.question_open.get());
+    }
+
+    /// An overlay-written open flag is reconciled into a state dismissal.
+    #[test]
+    fn reconcile_turns_an_overlay_escape_into_a_state_dismissal() {
+        let mut state = AppState::default();
+        let signals = UiSignals::from_state(&state);
+
+        state.confirm_dialog = Some(ConfirmAction::UpdateAll(PackageMode::User));
+        signals.sync(&state);
+        assert!(signals.confirm_open.get());
+
+        signals.confirm_open.set(false);
+        signals.reconcile(&mut state);
+        signals.sync(&state);
+
+        assert!(state.confirm_dialog.is_none());
+        assert!(!signals.confirm_open.get());
     }
 }

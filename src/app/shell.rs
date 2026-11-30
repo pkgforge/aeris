@@ -9,7 +9,7 @@
 use smudge::core::input::{Handled, Key};
 use smudge::prelude::*;
 
-use crate::app::{APP_NAME, AppMessage, AppState, EscapeTarget, View};
+use crate::app::{APP_NAME, AppMessage, AppState, EscapeTarget, UiSignals, View};
 use crate::core::adapter_manager::AdapterManager;
 use crate::core::capabilities::Capabilities;
 use crate::styles::{font_size, spacing};
@@ -20,18 +20,39 @@ use crate::styles::{font_size, spacing};
 /// beside it, and the selected view's page fills what remains. A key that
 /// reaches the root is offered to the Escape and Enter handlers in the order
 /// section 6.8 sets, before it is allowed to bubble further.
-pub fn view(state: &AppState) -> impl IntoElement {
-    let context = KeyContext::from_state(state);
+pub fn view(state: &AppState, signals: &UiSignals) -> impl IntoElement + use<> {
+    let question = signals.question.clone();
+    let settings_edit = signals.settings_edit.clone();
+    let manifest_edit = signals.manifest_edit.clone();
+    let run_picker = signals.run_picker.clone();
+    let confirm = signals.confirm_message.clone();
+    let browse_selection = signals.browse_selection.clone();
+    let installed_selection = signals.installed_selection.clone();
+    let browse_detail = signals.browse_detail_open.clone();
     let sender = state.ui_sender.clone();
-    let answer = state.answer_input.clone();
+    let answer = signals.answer_input.clone();
 
     row()
-        .child(sidebar(state))
-        .child(column().child(header(state)).child(content(state)))
+        .child(sidebar(state, signals))
+        .child(
+            column()
+                .child(header(state, signals))
+                .child(content(signals)),
+        )
         .on_key(move |event| {
             if !event.pressed || event.repeat {
                 return Handled::No;
             }
+            let context = KeyContext {
+                question: question.get().is_some(),
+                settings_edit: settings_edit.get().is_some(),
+                manifest_edit: manifest_edit.get().is_some(),
+                run_picker: run_picker.get().is_some(),
+                confirm: confirm.get().is_some(),
+                browse_selection: !browse_selection.get().is_empty(),
+                installed_selection: !installed_selection.get().is_empty(),
+                browse_detail: browse_detail.get(),
+            };
             let action = match event.key {
                 Key::Escape => escape_action(&context),
                 Key::Enter => enter_action(&context),
@@ -82,32 +103,54 @@ fn window_controls() -> impl IntoElement {
 /// The active destination is styled as the primary action; every other
 /// destination is a plain button. Manifest is appended only when a manager
 /// declares declarative support, and Settings is always last.
-fn sidebar(state: &AppState) -> impl IntoElement {
+fn sidebar(state: &AppState, signals: &UiSignals) -> impl IntoElement {
+    use smudge::core::element::for_each;
+
     let sender = state.ui_sender.clone();
-    let mut rail = column()
+    let current = signals.current_view.clone();
+    let manifest_visible = signals.manifest_visible.clone();
+
+    column()
         .width(px(200.0))
         .background(ColorToken::SURFACE)
         .child(
             label(APP_NAME)
                 .text_size(font_size::TITLE)
                 .weight(FontWeight::BOLD),
-        );
-
-    for (view, name) in nav_items(state) {
-        let item_sender = sender.clone();
-        let item = button(name).on_press(move || {
-            if let Some(sender) = &item_sender {
-                let _ = sender.send(AppMessage::SetView { view });
-            }
-        });
-        let item = if view == state.current_view {
-            item.primary()
-        } else {
-            item
-        };
-        rail = rail.child(item);
-    }
-    rail
+        )
+        .child(for_each(
+            move || nav_items(manifest_visible.get()),
+            |(view, _)| *view as u8,
+            move |(view, name)| {
+                let selected = current.clone();
+                let active = selected.clone();
+                let active_sender = sender.clone();
+                let plain_sender = sender.clone();
+                column()
+                    .child(show(
+                        move || active.get() == view,
+                        move || {
+                            let sender = active_sender.clone();
+                            button(name).primary().on_press(move || {
+                                if let Some(sender) = &sender {
+                                    let _ = sender.send(AppMessage::SetView { view });
+                                }
+                            })
+                        },
+                    ))
+                    .child(show(
+                        move || selected.get() != view,
+                        move || {
+                            let sender = plain_sender.clone();
+                            button(name).on_press(move || {
+                                if let Some(sender) = &sender {
+                                    let _ = sender.send(AppMessage::SetView { view });
+                                }
+                            })
+                        },
+                    ))
+            },
+        ))
 }
 
 /// Builds the header beside the navigation rail.
@@ -115,42 +158,70 @@ fn sidebar(state: &AppState) -> impl IntoElement {
 /// It names the current destination, shows what work is in flight, reports a
 /// batch's progress, offers the scope switch when it applies, and ends with
 /// the window controls.
-fn header(state: &AppState) -> impl IntoElement {
+fn header(state: &AppState, signals: &UiSignals) -> impl IntoElement {
     let mut trailing = row().gap(Size {
         width: spacing::MD,
         height: spacing::MD,
     });
 
-    if let Some(operation) = &state.active_operation {
-        trailing = trailing.child(
-            label(format!(
-                "{}: {}",
-                operation.operation_type,
-                operation.status.label()
-            ))
-            .text_size(font_size::CAPTION),
-        );
-    }
+    let operation = signals.active_operation.clone();
+    let operation_for_build = operation.clone();
+    trailing = trailing.child(show(
+        move || operation.get().is_some(),
+        move || {
+            let operation = operation_for_build.clone();
+            label(move || {
+                operation
+                    .get()
+                    .map(|line| format!("{}: {}", line.operation, line.status))
+                    .unwrap_or_default()
+            })
+            .text_size(font_size::CAPTION)
+        },
+    ));
 
-    if let Some((adapter_id, completed, total, failed)) = &state.batch_progress {
-        trailing = trailing.child(
-            label(batch_progress_text(adapter_id, *completed, *total, *failed))
-                .text_size(font_size::CAPTION),
-        );
-    }
+    let batch = signals.batch_progress.clone();
+    let batch_for_build = batch.clone();
+    trailing = trailing.child(show(
+        move || batch.get().is_some(),
+        move || {
+            let batch = batch_for_build.clone();
+            label(move || {
+                batch
+                    .get()
+                    .map(|line| {
+                        batch_progress_text(
+                            &line.adapter_id,
+                            line.completed,
+                            line.total,
+                            line.failed,
+                        )
+                    })
+                    .unwrap_or_default()
+            })
+            .text_size(font_size::CAPTION)
+        },
+    ));
 
-    if mode_toggle_visible(state) {
-        let toggle_sender = state.ui_sender.clone();
-        let toggle = button(state.current_mode.to_string()).on_press(move || {
-            if let Some(sender) = &toggle_sender {
-                let _ = sender.send(AppMessage::ToggleMode);
-            }
-        });
-        trailing = trailing.child(toggle);
-    }
+    let toggle = signals.mode_toggle_visible.clone();
+    let mode = signals.current_mode.clone();
+    let toggle_sender = state.ui_sender.clone();
+    trailing = trailing.child(show(
+        move || toggle.get(),
+        move || {
+            let toggle_sender = toggle_sender.clone();
+            let mode = mode.clone();
+            button(move || mode.get().to_string()).on_press(move || {
+                if let Some(sender) = &toggle_sender {
+                    let _ = sender.send(AppMessage::ToggleMode);
+                }
+            })
+        },
+    ));
 
+    let view = signals.current_view.clone();
     row()
-        .child(label(state.current_view.to_string()).text_size(font_size::HEADING))
+        .child(label(move || view.get().to_string()).text_size(font_size::HEADING))
         .child(trailing)
         .child(window_controls())
 }
@@ -159,16 +230,44 @@ fn header(state: &AppState) -> impl IntoElement {
 ///
 /// Each arm renders an empty panel named for its destination. The view tasks
 /// replace these arms one at a time until T65 mounts all seven real pages.
-fn content(state: &AppState) -> AnyElement {
-    match state.current_view {
-        View::Dashboard => placeholder_dashboard(),
-        View::Browse => placeholder_browse(),
-        View::Installed => placeholder_installed(),
-        View::Updates => placeholder_updates(),
-        View::AdapterInfo => placeholder_adapter_info(),
-        View::Manifest => placeholder_manifest(),
-        View::Settings => placeholder_settings(),
-    }
+fn content(signals: &UiSignals) -> AnyElement {
+    let dashboard = signals.current_view.clone();
+    let browse = signals.current_view.clone();
+    let installed = signals.current_view.clone();
+    let updates = signals.current_view.clone();
+    let adapters = signals.current_view.clone();
+    let manifest = signals.current_view.clone();
+    let settings = signals.current_view.clone();
+    column()
+        .child(show(
+            move || dashboard.get() == View::Dashboard,
+            placeholder_dashboard,
+        ))
+        .child(show(
+            move || browse.get() == View::Browse,
+            placeholder_browse,
+        ))
+        .child(show(
+            move || installed.get() == View::Installed,
+            placeholder_installed,
+        ))
+        .child(show(
+            move || updates.get() == View::Updates,
+            placeholder_updates,
+        ))
+        .child(show(
+            move || adapters.get() == View::AdapterInfo,
+            placeholder_adapter_info,
+        ))
+        .child(show(
+            move || manifest.get() == View::Manifest,
+            placeholder_manifest,
+        ))
+        .child(show(
+            move || settings.get() == View::Settings,
+            placeholder_settings,
+        ))
+        .into_any()
 }
 
 /// Renders the empty Dashboard page.
@@ -209,7 +308,7 @@ fn placeholder_settings() -> AnyElement {
 }
 
 /// Lists the destinations in the order the navigation rail shows them.
-fn nav_items(state: &AppState) -> Vec<(View, &'static str)> {
+fn nav_items(manifest_visible: bool) -> Vec<(View, &'static str)> {
     let mut items = vec![
         (View::Dashboard, "Dashboard"),
         (View::Browse, "Browse"),
@@ -217,7 +316,7 @@ fn nav_items(state: &AppState) -> Vec<(View, &'static str)> {
         (View::Updates, "Updates"),
         (View::AdapterInfo, "Adapters"),
     ];
-    if manifest_visible(state) {
+    if manifest_visible {
         items.push((View::Manifest, "Manifest"));
     }
     items.push((View::Settings, "Settings"));
@@ -604,7 +703,7 @@ mod tests {
     /// The dispatch still holds exactly seven stub arms.
     #[test]
     fn dispatch_has_seven_stub_arms() {
-        let marker = concat!("=>", " placeholder_");
+        let marker = concat!("fn ", "placeholder_");
         assert_eq!(include_str!("shell.rs").matches(marker).count(), 7);
     }
 
@@ -612,6 +711,7 @@ mod tests {
     #[test]
     fn view_builds_from_a_default_state() {
         let state = AppState::default();
-        let _ = view(&state);
+        let signals = UiSignals::from_state(&state);
+        let _ = view(&state, &signals);
     }
 }

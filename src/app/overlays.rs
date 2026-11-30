@@ -12,7 +12,7 @@ use smudge::core::element::{Layer, Placement};
 use smudge::core::reactive::RwSignal;
 use smudge::prelude::*;
 
-use crate::app::{AppMessage, AppState, ConfirmAction, EscapeTarget, ToastLevel};
+use crate::app::{AppMessage, AppState, ConfirmAction, EscapeTarget, ToastLevel, UiSignals};
 use crate::core::privilege::PackageMode;
 use crate::styles::{font_size, radius, spacing};
 use crate::theme::current_theme;
@@ -110,13 +110,13 @@ fn toast_colors(level: ToastLevel, theme: crate::app::AppTheme) -> (Color, Color
 /// The toasts draw in their own layer so a dialog cannot hide them. Each
 /// dialog below is mounted only while its state is present, so a closed
 /// overlay costs nothing.
-pub fn view(state: &AppState) -> impl IntoElement {
-    let toasts = toast_layer(state, state.selected_theme);
-    let question = question_dialog(state);
-    let confirm = confirm_dialog(state);
-    let picker = run_picker(state);
-    let settings_edit = settings_edit_modal(state);
-    let manifest_edit = manifest_edit_modal(state);
+pub fn view(state: &AppState, signals: &UiSignals) -> impl IntoElement + use<> {
+    let toasts = toast_layer(signals);
+    let question = question_dialog(state, signals);
+    let confirm = confirm_dialog(state, signals);
+    let picker = run_picker(state, signals);
+    let settings_edit = settings_edit_modal(state, signals);
+    let manifest_edit = manifest_edit_modal(state, signals);
 
     column()
         .child(toasts)
@@ -128,27 +128,38 @@ pub fn view(state: &AppState) -> impl IntoElement {
 }
 
 /// Builds the bottom-right, custom toast overlay.
-fn toast_layer(state: &AppState, theme: crate::app::AppTheme) -> impl IntoElement {
-    let open = RwSignal::new(!state.toasts.is_empty());
-    let cards: Vec<(u64, String, ToastLevel)> = state
-        .toasts
-        .iter()
-        .map(|toast| (toast.id, toast.message.clone(), toast.level))
-        .collect();
+fn toast_layer(signals: &UiSignals) -> impl IntoElement {
+    use smudge::core::element::for_each;
+
+    let open = signals.toasts_open.clone();
+    let cards = signals.toasts.clone();
+    let theme_signal = signals.selected_theme.clone();
     panel().overlay_in(Layer::Toast, open, Placement::BottomRight, move || {
-        let mut stack = column().margin(px(TOAST_MARGIN)).gap(Size {
-            width: TOAST_GAP,
-            height: TOAST_GAP,
-        });
-        for (_, message, level) in &cards {
-            stack = stack.child(toast_card(message, *level, theme));
-        }
-        stack
+        let cards = cards.clone();
+        let theme_signal = theme_signal.clone();
+        column()
+            .margin(px(TOAST_MARGIN))
+            .gap(Size {
+                width: TOAST_GAP,
+                height: TOAST_GAP,
+            })
+            .child(for_each(
+                move || cards.get(),
+                |card| card.id,
+                move |card| {
+                    let theme = theme_signal.get();
+                    toast_card(&card.message, card.level, theme)
+                },
+            ))
     })
 }
 
 /// Builds one toast with the level's tinted background and border.
-fn toast_card(message: &str, level: ToastLevel, theme: crate::app::AppTheme) -> impl IntoElement {
+fn toast_card(
+    message: &str,
+    level: ToastLevel,
+    theme: crate::app::AppTheme,
+) -> impl IntoElement + use<> {
     let (background, border) = toast_colors(level, theme);
     column()
         .max_width(px(TOAST_MAX_WIDTH))
@@ -168,17 +179,15 @@ fn toast_card(message: &str, level: ToastLevel, theme: crate::app::AppTheme) -> 
 }
 
 /// Builds the dialog a manager's question opens.
-fn question_dialog(state: &AppState) -> AnyElement {
-    let Some(question) = state.question.as_ref() else {
-        return panel().into_any();
-    };
-    let open = RwSignal::new(true);
-    let asked = question.asked.clone();
+fn question_dialog(state: &AppState, signals: &UiSignals) -> AnyElement {
+    let open = signals.question_open.clone();
+    let question = signals.question.clone();
     let sender = state.ui_sender.clone();
-    let answer_signal = state.answer_input.clone();
+    let answer_signal = signals.answer_input.clone();
 
     panel()
         .overlay_in(Layer::Dialog, open, Placement::Cover, move || {
+            let asked = question.get().map(|line| line.asked).unwrap_or_default();
             let give_up_sender = sender.clone();
             let give_up = button("Give up").on_press(move || {
                 if let Some(sender) = &give_up_sender {
@@ -240,16 +249,14 @@ fn question_dialog(state: &AppState) -> AnyElement {
 }
 
 /// Builds the confirmation dialog holding back a machine-changing action.
-fn confirm_dialog(state: &AppState) -> AnyElement {
-    let Some(action) = state.confirm_dialog.as_ref() else {
-        return panel().into_any();
-    };
-    let open = RwSignal::new(true);
-    let message = confirm_message(action, state.current_mode);
+fn confirm_dialog(state: &AppState, signals: &UiSignals) -> AnyElement {
+    let open = signals.confirm_open.clone();
+    let message = signals.confirm_message.clone();
     let sender = state.ui_sender.clone();
 
     panel()
         .overlay_in(Layer::Dialog, open, Placement::Cover, move || {
+            let message = message.get().unwrap_or_default();
             let cancel_sender = sender.clone();
             let cancel = button("Cancel").on_press(move || {
                 if let Some(sender) = &cancel_sender {
@@ -347,19 +354,18 @@ pub fn confirm_message(action: &ConfirmAction, current_mode: PackageMode) -> Str
 }
 
 /// Builds the picker shown when a package exposes several runnable binaries.
-fn run_picker(state: &AppState) -> AnyElement {
-    let Some(picker) = state.run_picker.as_ref() else {
-        return panel().into_any();
-    };
-    let open = RwSignal::new(true);
-    let name = picker.package_name.clone();
-    let key = picker.package_key.clone();
-    let binaries = picker.binaries.clone();
-    let count = binaries.len();
+fn run_picker(state: &AppState, signals: &UiSignals) -> AnyElement {
+    let open = signals.run_picker_open.clone();
+    let picker_signal = signals.run_picker.clone();
     let sender = state.ui_sender.clone();
 
     panel()
         .overlay_in(Layer::Dialog, open, Placement::Cover, move || {
+            let picker = picker_signal.get().unwrap_or_default();
+            let name = picker.package_name;
+            let key = picker.package_key;
+            let binaries = picker.binaries;
+            let count = binaries.len();
             let mut list = column().gap(Size {
                 width: spacing::XS,
                 height: spacing::XS,
@@ -408,17 +414,16 @@ fn run_picker(state: &AppState) -> AnyElement {
 }
 
 /// Builds the editor for one setting of the active adapter or a registry.
-fn settings_edit_modal(state: &AppState) -> AnyElement {
-    let Some(edit) = state.settings_state.edit.as_ref() else {
-        return panel().into_any();
-    };
-    let open = RwSignal::new(true);
-    let title = format!("Edit {}", edit.label);
-    let input = RwSignal::new(edit.input.clone());
+fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
+    let open = signals.settings_edit_open.clone();
+    let edit_signal = signals.settings_edit.clone();
     let sender = state.ui_sender.clone();
 
     panel()
         .overlay_in(Layer::Dialog, open, Placement::Cover, move || {
+            let edit = edit_signal.get().unwrap_or_default();
+            let title = format!("Edit {}", edit.label);
+            let input = RwSignal::new(edit.input);
             let save_sender = sender.clone();
             let save_input = input.clone();
             let save = button("Save").on_press(move || {
@@ -448,45 +453,46 @@ fn settings_edit_modal(state: &AppState) -> AnyElement {
 }
 
 /// Builds the twelve-field, three-flag editor for one manifest declaration.
-fn manifest_edit_modal(state: &AppState) -> AnyElement {
-    let Some(edit) = state.manifest_state.edit.as_ref() else {
-        return panel().into_any();
-    };
-    let open = RwSignal::new(true);
-    let title = match &edit.kind {
-        ManifestEditKind::Add => "Add package to manifest".to_string(),
-        ManifestEditKind::Edit(name) => format!("Edit {name}"),
-    };
+fn manifest_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
+    let open = signals.manifest_edit_open.clone();
+    let edit_signal = signals.manifest_edit.clone();
     let sender = state.ui_sender.clone();
-
-    let field_specs: [(&str, String); 12] = [
-        ("Name", edit.name_input.clone()),
-        ("Version", edit.version_input.clone()),
-        ("Repository", edit.repo_input.clone()),
-        ("Download URL", edit.url_input.clone()),
-        ("GitHub repository", edit.github_input.clone()),
-        ("GitLab repository", edit.gitlab_input.clone()),
-        ("Asset pattern", edit.asset_pattern_input.clone()),
-        ("Tag pattern", edit.tag_pattern_input.clone()),
-        ("Build commands", edit.build_commands_input.clone()),
-        ("Build dependencies", edit.build_dependencies_input.clone()),
-        ("Install patterns", edit.install_patterns_input.clone()),
-        ("Profile", edit.profile_input.clone()),
-    ];
-    let flag_specs: [(&str, bool); 3] = [
-        ("Include prereleases", edit.include_prerelease),
-        ("Pinned", edit.pinned),
-        ("Binary only", edit.binary_only),
-    ];
-    let flag_signals: [RwSignal<bool>; 3] =
-        std::array::from_fn(|index| RwSignal::new(flag_specs[index].1));
-    let editing = match &edit.kind {
-        ManifestEditKind::Add => None,
-        ManifestEditKind::Edit(name) => Some(name.clone()),
-    };
 
     panel()
         .overlay_in(Layer::Dialog, open, Placement::Cover, move || {
+            let Some(edit) = edit_signal.get() else {
+                return panel();
+            };
+            let title = match &edit.kind {
+                ManifestEditKind::Add => "Add package to manifest".to_string(),
+                ManifestEditKind::Edit(name) => format!("Edit {name}"),
+            };
+            let field_specs: [(&str, String); 12] = [
+                ("Name", edit.name_input.clone()),
+                ("Version", edit.version_input.clone()),
+                ("Repository", edit.repo_input.clone()),
+                ("Download URL", edit.url_input.clone()),
+                ("GitHub repository", edit.github_input.clone()),
+                ("GitLab repository", edit.gitlab_input.clone()),
+                ("Asset pattern", edit.asset_pattern_input.clone()),
+                ("Tag pattern", edit.tag_pattern_input.clone()),
+                ("Build commands", edit.build_commands_input.clone()),
+                ("Build dependencies", edit.build_dependencies_input.clone()),
+                ("Install patterns", edit.install_patterns_input.clone()),
+                ("Profile", edit.profile_input.clone()),
+            ];
+            let flag_specs: [(&str, bool); 3] = [
+                ("Include prereleases", edit.include_prerelease),
+                ("Pinned", edit.pinned),
+                ("Binary only", edit.binary_only),
+            ];
+            let flag_signals: [RwSignal<bool>; 3] =
+                std::array::from_fn(|index| RwSignal::new(flag_specs[index].1));
+            let editing = match &edit.kind {
+                ManifestEditKind::Add => None,
+                ManifestEditKind::Edit(name) => Some(name.clone()),
+            };
+
             let mut inputs = Vec::new();
             let mut body = column().gap(Size {
                 width: spacing::SM,
@@ -783,6 +789,7 @@ mod tests {
     #[test]
     fn view_builds_from_an_empty_state() {
         let state = AppState::default();
-        let _ = view(&state);
+        let signals = UiSignals::from_state(&state);
+        let _ = view(&state, &signals);
     }
 }
