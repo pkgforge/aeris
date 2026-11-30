@@ -57,17 +57,23 @@ mod tests {
         }
     }
 
-    /// Exercises the uninitialized panic, then initialization and spawning,
-    /// then the double-init panic, in that order, through the public API.
+    /// Exercises initialization, spawning and the double-init panic through
+    /// the public API. The uninitialized panic is order-dependent: other
+    /// tests may initialize the global runtime first, so it is checked only
+    /// when this test owns the first initialization.
     #[test]
     fn runtime_public_api_sequence() {
-        let uninitialized = match std::panic::catch_unwind(|| tokio_spawn(async {})) {
-            Ok(_) => panic!("spawning before init should panic"),
-            Err(payload) => payload,
-        };
-        assert!(panic_message(uninitialized.as_ref()).contains("Tokio runtime not initialized"));
-
-        init();
+        let was_initialized = TOKIO_RUNTIME.get().is_some();
+        if !was_initialized {
+            let uninitialized = match std::panic::catch_unwind(|| tokio_spawn(async {})) {
+                Ok(_) => panic!("spawning before init should panic"),
+                Err(payload) => payload,
+            };
+            assert!(
+                panic_message(uninitialized.as_ref()).contains("Tokio runtime not initialized")
+            );
+            init();
+        }
 
         let task = tokio_spawn(async { 6 * 7 });
         let value = TOKIO_RUNTIME

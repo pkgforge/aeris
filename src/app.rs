@@ -22,8 +22,19 @@ pub use actions::{
 };
 pub use message::{ConfirmAction, RepoInfo, WorkScope};
 pub use state::{
-    AdapterViewState, AppMessage, AppState, BrowseState, InstalledState, ManagerLimit, Question,
-    RegisteredAdapter, RegistryTest, SettingsEdit, SettingsEditScope, SettingsState, UpdatesState,
+    AdapterViewState, AppMessage, AppState, BrowseState, InstalledState, ManagerLimit,
+    OUTPUT_LOG_LINES, Question, RegisteredAdapter, RegistryTest, SettingsEdit, SettingsEditScope,
+    SettingsState, TOAST_DURATION, UpdatesState,
+};
+
+use smudge::core::channel::UiSender;
+use smudge::core::reactive::Set;
+
+use crate::core::adapter::{Adapter, ProgressEvent, progress_key};
+use crate::core::package::{InstalledPackage, Package, failure_among};
+use crate::runtime::tokio_spawn;
+use crate::views::manifest::{
+    ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot, ManifestStatus,
 };
 
 /// The name shown in the window and the title bar.
@@ -224,6 +235,1085 @@ pub struct RunningProcess {
     pub label: String,
     /// The child process handle, kept so it can be killed and reaped.
     pub child: std::process::Child,
+}
+
+/// Apply one message to the state, without calling an adapter or waiting.
+///
+/// Every transition a worker reports lands here. Progress events write
+/// statuses and output lines; versioned replies are accepted only while they
+/// still answer the current request; operation completions clear their flags.
+/// Nothing here touches a manager, blocks or awaits: the handlers already
+/// did the work and this only records what they said.
+///
+/// Two outcomes have a single writer to avoid showing the same thing twice.
+/// The plugin install's toasts are sent by `install_plugin` as `Toast`
+/// messages, so this arm only registers the adapter and clears the in-flight
+/// flag. A manifest apply's diff reload belongs to the explicit
+/// `ReloadManifest` message sent after `ManifestApplied`, so recording the
+/// apply result here does not start a second diff load.
+pub fn apply(state: &mut AppState, message: AppMessage) {
+    match message {
+        AppMessage::ProgressDownload {
+            adapter_id,
+            package_id,
+            current_bytes,
+            total_bytes,
+        } => {
+            let key = crate::core::adapter::progress_key(&adapter_id, &package_id);
+            record_progress(
+                state,
+                key,
+                OperationStatus::Downloading {
+                    current: current_bytes,
+                    total: total_bytes,
+                },
+            );
+        }
+        AppMessage::ProgressPhase {
+            adapter_id,
+            package_id,
+            phase,
+            ..
+        } => {
+            let key = crate::core::adapter::progress_key(&adapter_id, &package_id);
+            record_progress(state, key, OperationStatus::Working(readable(&phase)));
+        }
+        AppMessage::ProgressStatus {
+            adapter_id,
+            package_id,
+            message,
+        } => {
+            let key = crate::core::adapter::progress_key(&adapter_id, &package_id);
+            append_output(state, &key, message);
+        }
+        AppMessage::ProgressAsked {
+            adapter_id,
+            package_id,
+            question,
+            answer,
+        } => {
+            state.answer_input.set(String::new());
+            state.question = Some(Question {
+                adapter_id,
+                package_id,
+                asked: question,
+                answer,
+            });
+        }
+        AppMessage::ProgressCompleted {
+            adapter_id,
+            package_id,
+        } => {
+            let key = crate::core::adapter::progress_key(&adapter_id, &package_id);
+            record_progress(state, key, OperationStatus::Completed);
+        }
+        AppMessage::ProgressFailed {
+            adapter_id,
+            package_id,
+            error,
+        } => {
+            let key = crate::core::adapter::progress_key(&adapter_id, &package_id);
+            record_progress(state, key, OperationStatus::Failed(error));
+        }
+        AppMessage::ProgressBatch {
+            adapter_id,
+            completed,
+            total,
+            failed,
+        } => {
+            state.batch_progress = if completed >= total && total > 0 {
+                None
+            } else {
+                Some((adapter_id, completed, total, failed))
+            };
+        }
+        AppMessage::Progress(event) => apply_progress(state, event),
+        AppMessage::SearchResults {
+            version,
+            packages,
+            error,
+        } => {
+            if version != state.browse_state.search_debounce_version {
+                return;
+            }
+            state.browse_state.search_results = packages;
+            state.browse_state.loading = false;
+            state.browse_state.has_searched = true;
+            state.browse_state.error = error;
+            state.browse_state.result_version += 1;
+            state.browse_list = state.browse_state.search_results.clone();
+            state.browse_list_version = state.browse_state.result_version;
+        }
+        AppMessage::InstalledList {
+            version,
+            packages,
+            held,
+            updatable_adapters,
+            error,
+        } => {
+            if version != state.installed_state.result_version {
+                return;
+            }
+            state.installed_state.packages = packages;
+            state.installed_state.held = held;
+            state.installed_state.updatable_adapters = updatable_adapters;
+            state.installed_state.loading = false;
+            state.installed_state.loaded = true;
+            state.installed_state.error = error;
+            state.installed_state.result_version += 1;
+            state.installed_list = state.installed_state.packages.clone();
+            state.installed_list_version = state.installed_state.result_version;
+        }
+        AppMessage::UpdatesList {
+            version,
+            updates,
+            limits,
+            error,
+        } => {
+            if version != state.updates_state.result_version {
+                return;
+            }
+            state.updates_state.updates = updates;
+            state.updates_state.limits = limits;
+            state.updates_state.loading = false;
+            state.updates_state.checked = true;
+            state.updates_state.error = error;
+            state.updates_state.result_version += 1;
+            state.updates_list = state.updates_state.updates.clone();
+            state.updates_list_version = state.updates_state.result_version;
+        }
+        AppMessage::PackageDetail {
+            request_id,
+            package,
+            detail,
+        } => {
+            let _ = package;
+            if request_id != state.browse_state.detail_request_id {
+                return;
+            }
+            state.browse_state.detail_loading = false;
+            match detail {
+                Ok(detail) => {
+                    state.browse_state.selected_detail = Some(detail);
+                    state.browse_state.detail_error = None;
+                }
+                Err(error) => {
+                    state.browse_state.selected_detail = None;
+                    state.browse_state.detail_error = Some(error);
+                }
+            }
+            state.browse_state.result_version += 1;
+        }
+        AppMessage::RegistryResult {
+            plugins,
+            count,
+            error,
+            read_at,
+        } => {
+            state.adapter_view.registry_plugins = plugins;
+            state.adapter_view.registry_count = count;
+            state.adapter_view.registry_error = error;
+            state.adapter_view.registry_read_at = read_at;
+            state.adapter_view.registry_loading = false;
+        }
+        AppMessage::ReposResult {
+            adapter_id,
+            repos,
+            error,
+        } => {
+            match error {
+                Some(error) => {
+                    state
+                        .adapter_view
+                        .repos_error
+                        .insert(adapter_id.clone(), error);
+                }
+                None => {
+                    state.adapter_view.repos_error.remove(&adapter_id);
+                    state
+                        .adapter_view
+                        .repos_by_adapter
+                        .insert(adapter_id.clone(), repos);
+                }
+            }
+            state
+                .adapter_view
+                .repos_loading
+                .insert(adapter_id.clone(), false);
+            state.adapter_view.repos_loaded.insert(adapter_id, true);
+            state.adapter_view.repos_version += 1;
+        }
+        AppMessage::ReposList { repos, error } => {
+            state.adapter_view.repos_by_adapter = repos;
+            state.adapter_view.registry_error = error;
+            state.adapter_view.repos_version += 1;
+        }
+        AppMessage::ProfilesResult {
+            adapter_id,
+            profiles,
+            error,
+        } => {
+            match error {
+                Some(error) => {
+                    state
+                        .adapter_view
+                        .profiles_error
+                        .insert(adapter_id.clone(), error);
+                }
+                None => {
+                    state.adapter_view.profiles_error.remove(&adapter_id);
+                    state
+                        .adapter_view
+                        .profiles_by_adapter
+                        .insert(adapter_id.clone(), profiles);
+                }
+            }
+            state
+                .adapter_view
+                .profiles_loading
+                .insert(adapter_id, false);
+        }
+        AppMessage::ProfilesList { profiles, error } => {
+            state.adapter_view.profiles_by_adapter = profiles;
+            state.adapter_view.registry_error = error;
+        }
+        AppMessage::ReposSynced {
+            adapter_id,
+            repos,
+            error,
+        } => {
+            state.adapter_view.sync_error = error;
+            if !repos.is_empty() {
+                let summarized: Vec<RepoInfo> = repos
+                    .into_iter()
+                    .map(|repo| RepoInfo {
+                        name: repo.name,
+                        url: repo.url,
+                        enabled: repo.enabled,
+                        desktop_integration: false,
+                        has_pubkey: false,
+                        signature_verification: false,
+                        sync_interval: None,
+                    })
+                    .collect();
+                state
+                    .adapter_view
+                    .repos_by_adapter
+                    .insert(adapter_id, summarized);
+            }
+        }
+        AppMessage::ManifestDiff { diff } => {
+            state.manifest_state.status = match diff {
+                Ok(diff) => ManifestStatus::Loaded(diff),
+                Err(error) => ManifestStatus::Failed(error),
+            };
+        }
+        AppMessage::ManifestApplied { report } => {
+            state.manifest_state.applying = false;
+            match report {
+                Ok(report) => {
+                    let finished = format!(
+                        "Manifest applied: {} installed, {} updated, {} removed",
+                        report.installed, report.updated, report.removed
+                    );
+                    let (level, message) = if report.failed > 0 {
+                        (
+                            ToastLevel::Error,
+                            format!("{finished}, {} failed", report.failed),
+                        )
+                    } else {
+                        (ToastLevel::Success, finished)
+                    };
+                    state.manifest_state.last_report = Some(report);
+                    state.manifest_state.apply_error = None;
+                    add_toast(state, level, message);
+                }
+                Err(error) => {
+                    state.manifest_state.apply_error = Some(error.clone());
+                    add_toast(
+                        state,
+                        ToastLevel::Error,
+                        format!("Manifest apply failed: {error}"),
+                    );
+                }
+            }
+            state.installed_state.loaded = false;
+            state.updates_state.checked = false;
+        }
+        AppMessage::ManifestEdit { kind, fields } => {
+            let name = fields.get("name").cloned().unwrap_or_default();
+            let snapshot = ManifestEntrySnapshot {
+                name: if name.is_empty() {
+                    match &kind {
+                        ManifestEditKind::Edit(name) => name.clone(),
+                        ManifestEditKind::Add => String::new(),
+                    }
+                } else {
+                    name
+                },
+                version: fields.get("version").cloned().unwrap_or_default(),
+                repo: fields.get("repo").cloned().unwrap_or_default(),
+                url: fields.get("url").cloned().unwrap_or_default(),
+                github: fields.get("github").cloned().unwrap_or_default(),
+                gitlab: fields.get("gitlab").cloned().unwrap_or_default(),
+                asset_pattern: fields.get("asset_pattern").cloned().unwrap_or_default(),
+                tag_pattern: fields.get("tag_pattern").cloned().unwrap_or_default(),
+                include_prerelease: fields.contains_key("include_prerelease"),
+                build_commands: fields.get("build_commands").cloned().unwrap_or_default(),
+                build_dependencies: fields
+                    .get("build_dependencies")
+                    .cloned()
+                    .unwrap_or_default(),
+                install_patterns: fields.get("install_patterns").cloned().unwrap_or_default(),
+                profile: fields.get("profile").cloned().unwrap_or_default(),
+                pinned: fields.contains_key("pinned"),
+                binary_only: fields.contains_key("binary_only"),
+            };
+            state.manifest_state.edit = Some(ManifestEditModal {
+                kind,
+                name_input: snapshot.name.clone(),
+                version_input: snapshot.version,
+                repo_input: snapshot.repo,
+                url_input: snapshot.url,
+                github_input: snapshot.github,
+                gitlab_input: snapshot.gitlab,
+                asset_pattern_input: snapshot.asset_pattern,
+                tag_pattern_input: snapshot.tag_pattern,
+                build_commands_input: snapshot.build_commands,
+                build_dependencies_input: snapshot.build_dependencies,
+                install_patterns_input: snapshot.install_patterns,
+                profile_input: snapshot.profile,
+                include_prerelease: snapshot.include_prerelease,
+                pinned: snapshot.pinned,
+                binary_only: snapshot.binary_only,
+            });
+            state.manifest_state.pending_edit_focus = true;
+        }
+        AppMessage::RegistryTestResult { url, result } => {
+            let outcome = match result {
+                Ok(count) => RegistryTest::Offered(count),
+                Err(error) => {
+                    let prefix = format!("{url}: ");
+                    RegistryTest::Failed(error.strip_prefix(&prefix).unwrap_or(&error).to_string())
+                }
+            };
+            state.settings_state.registry_tests.insert(url, outcome);
+        }
+        AppMessage::PluginInstalled {
+            name,
+            warning,
+            error,
+            adapter,
+        } => {
+            let _ = (name, warning, error);
+            state.adapter_view.installing_plugin = None;
+            if let Some(adapter) = adapter {
+                register_new(&mut state.adapter_manager, adapter.0);
+            }
+        }
+        AppMessage::PluginRemoved { name, error } => {
+            state.adapter_view.removing_plugin = None;
+            match error {
+                Some(error) => add_toast(
+                    state,
+                    ToastLevel::Error,
+                    format!("Could not remove {name}: {error}"),
+                ),
+                None => add_toast(state, ToastLevel::Success, format!("Removed {name}")),
+            }
+        }
+        AppMessage::AerisSettingsSaved { error } => {
+            state.settings_state.saving = false;
+            match error {
+                Some(error) => {
+                    state.settings_state.aeris_save_error = Some(error);
+                    state.settings_state.aeris_save_success = false;
+                }
+                None => {
+                    state.settings_state.aeris_save_error = None;
+                    state.settings_state.aeris_save_success = true;
+                    state.settings_state.aeris_dirty = false;
+                }
+            }
+        }
+        AppMessage::SettingsSaveFinished => {
+            state.settings_state.saving = false;
+        }
+        AppMessage::WorkFinished { scope } => match scope {
+            WorkScope::Registry => state.adapter_view.registry_loading = false,
+            WorkScope::Repo(id) => {
+                state.adapter_view.repos_loading.insert(id, false);
+            }
+            WorkScope::Sync => {
+                state.adapter_view.syncing = None;
+                state.adapter_view.repos_version += 1;
+            }
+            WorkScope::Profile(id) => {
+                state.adapter_view.profiles_loading.insert(id, false);
+            }
+            WorkScope::SwitchProfile => state.adapter_view.switching_profile = None,
+            WorkScope::ManifestApply => state.manifest_state.applying = false,
+        },
+        AppMessage::AdapterSettingsSaved { adapter_id, error } => {
+            let _ = adapter_id;
+            match error {
+                Some(error) => {
+                    state.settings_state.adapter_save_error = Some(error);
+                    state.settings_state.adapter_save_success = false;
+                }
+                None => {
+                    state.settings_state.adapter_save_error = None;
+                    state.settings_state.adapter_save_success = true;
+                    state.settings_state.adapter_dirty = false;
+                }
+            }
+        }
+        AppMessage::OperationFinished {
+            kind,
+            key,
+            package,
+            status,
+            toast,
+            reload_installed,
+        } => {
+            match kind {
+                actions::OperationKind::Install => state.browse_state.installing = None,
+                actions::OperationKind::Remove => state.installed_state.removing = None,
+                actions::OperationKind::Update => {
+                    state.updates_state.updating = None;
+                    state.installed_state.updating = None;
+                }
+                actions::OperationKind::UpdateEverything => state.updates_state.updating = None,
+            }
+            if matches!(status, OperationStatus::Completed)
+                && matches!(
+                    kind,
+                    actions::OperationKind::Install | actions::OperationKind::Remove
+                )
+                && let Some((adapter_id, package_id)) = package
+            {
+                let installed = matches!(kind, actions::OperationKind::Install);
+                actions::mark_installed(state, &adapter_id, &package_id, installed);
+            }
+            actions::clear_progress(state, &key);
+            if let Some((level, message)) = toast {
+                add_toast(state, level, message);
+            }
+            match kind {
+                actions::OperationKind::Install => state.browse_state.result_version += 1,
+                actions::OperationKind::Remove => state.installed_state.result_version += 1,
+                actions::OperationKind::Update | actions::OperationKind::UpdateEverything => {
+                    state.updates_state.result_version += 1;
+                    state.installed_state.result_version += 1;
+                }
+            }
+            if reload_installed {
+                actions::load_installed(state);
+            }
+        }
+        AppMessage::RunPaths {
+            package_name,
+            package_key,
+            install_path,
+            paths,
+        } => actions::apply_run_paths(state, package_name, package_key, install_path, paths),
+        AppMessage::Launched { label, error } => match error {
+            Some(error) => add_toast(
+                state,
+                ToastLevel::Error,
+                format!("Failed to run {label}: {error}"),
+            ),
+            None => add_toast(state, ToastLevel::Info, format!("Launched {label}")),
+        },
+        AppMessage::Toast { level, message } => add_toast(state, level, message),
+        AppMessage::RemoveToast { id } => state.toasts.retain(|toast| toast.id != id),
+        AppMessage::ConfirmAnswer { accepted } => {
+            let action = state.confirm_dialog.take();
+            if accepted && let Some(action) = action {
+                apply_confirmed(state, action);
+            }
+        }
+        AppMessage::QuestionAnswer { answer } => {
+            let question = state.question.take();
+            state.answer_input.set(String::new());
+            if let Some(question) = question
+                && question.answer.send(answer.trim().to_string()).is_err()
+            {
+                add_toast(
+                    state,
+                    ToastLevel::Error,
+                    "The manager stopped waiting for an answer".into(),
+                );
+            }
+        }
+        AppMessage::ManifestChanged => actions::process_manifest_watch(state),
+        AppMessage::ReloadManifest => actions::reload_manifest_diff(state),
+        AppMessage::AdapterAvailability {
+            adapter_id,
+            available,
+            reason,
+        } => {
+            state
+                .adapter_manager
+                .set_adapter_enabled(&adapter_id, available);
+            if !available {
+                state.soar_problem = reason;
+            }
+        }
+    }
+    expire_toasts(state);
+}
+
+/// Drop what the render loop no longer needs: children that exited and
+/// messages whose five seconds are over.
+///
+/// The root calls this each render in the source. Keeping it beside `apply`
+/// lets the shell and the message pump call the same cleanup without either
+/// of them reaching into the state's fields.
+pub fn tick(state: &mut AppState) {
+    actions::reap_running(state);
+    expire_toasts(state);
+}
+
+/// Map a raw progress event, used when a worker did not need a named variant.
+fn apply_progress(state: &mut AppState, event: ProgressEvent) {
+    match event {
+        ProgressEvent::Download {
+            adapter_id,
+            package_id,
+            current_bytes,
+            total_bytes,
+        } => apply(
+            state,
+            AppMessage::ProgressDownload {
+                adapter_id,
+                package_id,
+                current_bytes,
+                total_bytes,
+            },
+        ),
+        ProgressEvent::Phase {
+            adapter_id,
+            package_id,
+            phase,
+            progress_percent,
+        } => apply(
+            state,
+            AppMessage::ProgressPhase {
+                adapter_id,
+                package_id,
+                phase,
+                progress_percent,
+            },
+        ),
+        ProgressEvent::Status {
+            adapter_id,
+            package_id,
+            message,
+        } => apply(
+            state,
+            AppMessage::ProgressStatus {
+                adapter_id,
+                package_id,
+                message,
+            },
+        ),
+        ProgressEvent::Asked {
+            adapter_id,
+            package_id,
+            question,
+            answer,
+        } => apply(
+            state,
+            AppMessage::ProgressAsked {
+                adapter_id,
+                package_id,
+                question,
+                answer,
+            },
+        ),
+        ProgressEvent::Completed {
+            adapter_id,
+            package_id,
+        } => apply(
+            state,
+            AppMessage::ProgressCompleted {
+                adapter_id,
+                package_id,
+            },
+        ),
+        ProgressEvent::Failed {
+            adapter_id,
+            package_id,
+            error,
+        } => apply(
+            state,
+            AppMessage::ProgressFailed {
+                adapter_id,
+                package_id,
+                error,
+            },
+        ),
+        ProgressEvent::BatchProgress {
+            adapter_id,
+            completed,
+            total,
+            failed,
+        } => apply(
+            state,
+            AppMessage::ProgressBatch {
+                adapter_id,
+                completed,
+                total,
+                failed,
+            },
+        ),
+    }
+}
+
+/// Run the action a person accepted.
+///
+/// Single-package and manifest actions go straight to the T19/T20 handlers.
+/// The four batch actions are the ones the source handles as one grouped
+/// operation per manager: they set a shared in-flight flag, ask each manager
+/// once with all its packages, then report one result for the whole batch.
+/// Their completion is delivered back through `AppMessage` so no worker
+/// writes the state directly.
+fn apply_confirmed(state: &mut AppState, action: ConfirmAction) {
+    match action {
+        ConfirmAction::Install(package, mode) => actions::install_package(state, package, mode),
+        ConfirmAction::Update(package, mode) => actions::update_package(state, package, mode),
+        ConfirmAction::UpdateAll(_mode) => update_all(state),
+        ConfirmAction::UpdateEverythingIn {
+            adapter_id,
+            adapter_name,
+            mode,
+        } => actions::update_everything_in(state, adapter_id, adapter_name, mode),
+        ConfirmAction::BatchInstall { .. } => install_selected(state),
+        ConfirmAction::BatchUpdate { .. } => update_selected(state),
+        ConfirmAction::RemoveInstalled {
+            pkg,
+            unique_key,
+            mode,
+        } => actions::remove_installed_package(state, pkg, unique_key, mode),
+        ConfirmAction::BatchRemoveInstalled { .. } => remove_selected(state),
+        ConfirmAction::ApplyManifest { prune, .. } => actions::apply_manifest(state, prune),
+        ConfirmAction::RemoveManifestEntry { name } => actions::remove_manifest_entry(state, name),
+        ConfirmAction::ImportInstalledManifest => actions::import_installed_into_manifest(state),
+    }
+}
+
+/// Put a message on the UI channel, ignoring a channel that has gone away.
+fn post(sender: &Option<UiSender<AppMessage>>, message: AppMessage) {
+    if let Some(sender) = sender {
+        let _ = sender.send(message);
+    }
+}
+
+/// The managers that can take a grouped batch, in the order they registered.
+fn batch_adapters(state: &AppState) -> Vec<std::sync::Arc<dyn Adapter>> {
+    state
+        .adapter_manager
+        .list_adapters()
+        .iter()
+        .filter_map(|info| state.adapter_manager.get_adapter(&info.id))
+        .collect()
+}
+
+/// Report a batch's outcome: one success line or one error line per failure,
+/// then one completion message per package to clear its progress and flag.
+fn report_batch(
+    sender: &Option<UiSender<AppMessage>>,
+    packages: &[Package],
+    errors: Vec<String>,
+    success: String,
+    kind: actions::OperationKind,
+    reload_installed: bool,
+) {
+    let succeeded = errors.is_empty();
+    if succeeded {
+        post(
+            sender,
+            AppMessage::Toast {
+                level: ToastLevel::Success,
+                message: success,
+            },
+        );
+    } else {
+        for error in errors {
+            post(
+                sender,
+                AppMessage::Toast {
+                    level: ToastLevel::Error,
+                    message: error,
+                },
+            );
+        }
+    }
+    for (index, package) in packages.iter().enumerate() {
+        post(
+            sender,
+            AppMessage::OperationFinished {
+                kind,
+                key: progress_key(&package.adapter_id, &package.id),
+                package: if succeeded {
+                    Some((package.adapter_id.clone(), package.id.clone()))
+                } else {
+                    None
+                },
+                status: if succeeded {
+                    OperationStatus::Completed
+                } else {
+                    OperationStatus::Failed(String::new())
+                },
+                toast: None,
+                reload_installed: reload_installed && index == 0,
+            },
+        );
+    }
+}
+
+/// Update every package reported as available, in one grouped request to
+/// each manager that owns any of them.
+fn update_all(state: &mut AppState) {
+    if state.updates_state.updates.is_empty() {
+        return;
+    }
+    state.installed_state.loaded = false;
+    let packages: Vec<Package> = state
+        .updates_state
+        .updates
+        .iter()
+        .map(|update| update.package.clone())
+        .collect();
+    state.updates_state.updating = Some("__all__".into());
+
+    let mode = state.current_mode;
+    let sender = state.ui_sender.clone();
+    let progress = state.progress_sender.clone();
+    let adapters = batch_adapters(state);
+    let limits = state.updates_state.limits.clone();
+    let version = state.updates_state.result_version;
+    let count = packages.len();
+
+    tokio_spawn(async move {
+        let errors = grouped_update(&adapters, &packages, &progress, mode).await;
+        post(
+            &sender,
+            AppMessage::UpdatesList {
+                version,
+                updates: Vec::new(),
+                limits,
+                error: None,
+            },
+        );
+        report_batch(
+            &sender,
+            &packages,
+            errors
+                .iter()
+                .map(|error| format!("Failed to update: {error}"))
+                .collect(),
+            format!("Updated {count} packages"),
+            actions::OperationKind::UpdateEverything,
+            false,
+        );
+    });
+}
+
+/// Update the selected updates in one grouped request per manager.
+fn update_selected(state: &mut AppState) {
+    if state.updates_state.selected.is_empty() {
+        return;
+    }
+    state.installed_state.loaded = false;
+    let packages: Vec<Package> = state
+        .updates_state
+        .selected
+        .iter()
+        .filter_map(|key| {
+            state
+                .updates_state
+                .updates
+                .iter()
+                .find(|update| {
+                    crate::core::adapter::package_key(
+                        &update.package.adapter_id,
+                        &update.package.id,
+                    ) == *key
+                })
+                .map(|update| update.package.clone())
+        })
+        .collect();
+    if packages.is_empty() {
+        return;
+    }
+    state.updates_state.updating = Some("__batch__".into());
+    state.updates_state.selected.clear();
+    for package in &packages {
+        record_progress(
+            state,
+            progress_key(&package.adapter_id, &package.id),
+            OperationStatus::Starting,
+        );
+    }
+
+    let mode = state.current_mode;
+    let sender = state.ui_sender.clone();
+    let progress = state.progress_sender.clone();
+    let adapters = batch_adapters(state);
+    let count = packages.len();
+
+    tokio_spawn(async move {
+        let errors = grouped_update(&adapters, &packages, &progress, mode).await;
+        report_batch(
+            &sender,
+            &packages,
+            errors
+                .iter()
+                .map(|error| format!("Failed to update: {error}"))
+                .collect(),
+            format!("Updated {count} packages"),
+            actions::OperationKind::Update,
+            false,
+        );
+    });
+}
+
+/// Run one grouped update per manager that owns any of the packages.
+async fn grouped_update(
+    adapters: &[std::sync::Arc<dyn Adapter>],
+    packages: &[Package],
+    progress: &crate::core::adapter::ProgressSender,
+    mode: crate::core::privilege::PackageMode,
+) -> Vec<String> {
+    let mut by_adapter: std::collections::HashMap<String, Vec<Package>> =
+        std::collections::HashMap::new();
+    for package in packages {
+        by_adapter
+            .entry(package.adapter_id.clone())
+            .or_default()
+            .push(package.clone());
+    }
+    let mut errors = Vec::new();
+    for (adapter_id, group) in by_adapter {
+        let Some(adapter) = adapters
+            .iter()
+            .find(|adapter| adapter.info().id == adapter_id)
+        else {
+            continue;
+        };
+        match adapter.update(&group, Some(progress.clone()), mode).await {
+            Ok(results) => {
+                if let Some(why) = failure_among(&results) {
+                    errors.push(why);
+                }
+            }
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    errors
+}
+
+/// Install the selected search results, skipping those already installed.
+fn install_selected(state: &mut AppState) {
+    if state.browse_state.selected.is_empty() {
+        return;
+    }
+    state.installed_state.loaded = false;
+    let packages: Vec<Package> = state
+        .browse_state
+        .selected
+        .iter()
+        .filter_map(|key| {
+            state
+                .browse_state
+                .search_results
+                .iter()
+                .find(|package| {
+                    crate::core::adapter::package_key(&package.adapter_id, &package.id) == *key
+                        && !package.installed
+                })
+                .cloned()
+        })
+        .collect();
+    if packages.is_empty() {
+        return;
+    }
+    state.browse_state.installing = Some("__batch__".into());
+    state.browse_state.selected.clear();
+    for package in &packages {
+        record_progress(
+            state,
+            progress_key(&package.adapter_id, &package.id),
+            OperationStatus::Starting,
+        );
+    }
+
+    let mode = state.current_mode;
+    let sender = state.ui_sender.clone();
+    let progress = state.progress_sender.clone();
+    let adapters = batch_adapters(state);
+    let count = packages.len();
+
+    tokio_spawn(async move {
+        let mut by_adapter: std::collections::HashMap<String, Vec<Package>> =
+            std::collections::HashMap::new();
+        for package in &packages {
+            by_adapter
+                .entry(package.adapter_id.clone())
+                .or_default()
+                .push(package.clone());
+        }
+        let mut errors = Vec::new();
+        for (adapter_id, group) in by_adapter {
+            let Some(adapter) = adapters
+                .iter()
+                .find(|adapter| adapter.info().id == adapter_id)
+            else {
+                continue;
+            };
+            match adapter.install(&group, Some(progress.clone()), mode).await {
+                Ok(results) => {
+                    if let Some(why) = failure_among(&results) {
+                        errors.push(why);
+                    }
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        report_batch(
+            &sender,
+            &packages,
+            if errors.is_empty() {
+                Vec::new()
+            } else {
+                vec![format!("Install failed. {}", errors.join("; "))]
+            },
+            format!("Installed {count} packages"),
+            actions::OperationKind::Install,
+            false,
+        );
+    });
+}
+
+/// Remove the selected installed packages in one grouped request per manager.
+fn remove_selected(state: &mut AppState) {
+    if state.installed_state.selected.is_empty() {
+        return;
+    }
+    let packages: Vec<Package> = state
+        .installed_state
+        .packages
+        .iter()
+        .filter(|package| {
+            state
+                .installed_state
+                .selected
+                .contains(&package.unique_key())
+        })
+        .map(|installed| installed.package.clone())
+        .collect();
+    if packages.is_empty() {
+        return;
+    }
+    state.installed_state.removing = Some("__batch__".into());
+    state.installed_state.selected.clear();
+    for package in &packages {
+        record_progress(
+            state,
+            progress_key(&package.adapter_id, &package.id),
+            OperationStatus::Starting,
+        );
+    }
+
+    let mode = state.current_mode;
+    let sender = state.ui_sender.clone();
+    let progress = state.progress_sender.clone();
+    let adapters = batch_adapters(state);
+    let count = packages.len();
+
+    tokio_spawn(async move {
+        let mut by_adapter: std::collections::HashMap<String, Vec<Package>> =
+            std::collections::HashMap::new();
+        for package in &packages {
+            by_adapter
+                .entry(package.adapter_id.clone())
+                .or_default()
+                .push(package.clone());
+        }
+        let mut errors = Vec::new();
+        for (adapter_id, group) in by_adapter {
+            let Some(adapter) = adapters
+                .iter()
+                .find(|adapter| adapter.info().id == adapter_id)
+            else {
+                continue;
+            };
+            if let Err(error) = adapter.remove(&group, Some(progress.clone()), mode).await {
+                errors.push(error.to_string());
+            }
+        }
+        report_batch(
+            &sender,
+            &packages,
+            errors
+                .iter()
+                .map(|error| format!("Failed to remove: {error}"))
+                .collect(),
+            format!("Removed {count} packages"),
+            actions::OperationKind::Remove,
+            true,
+        );
+    });
+}
+
+/// Remember a status everywhere a view shows the progress of one operation.
+fn record_progress(state: &mut AppState, key: String, status: OperationStatus) {
+    state
+        .browse_state
+        .package_progress
+        .insert(key.clone(), status.clone());
+    state
+        .installed_state
+        .package_progress
+        .insert(key.clone(), status.clone());
+    state.updates_state.package_progress.insert(key, status);
+}
+
+/// Append one line to an operation's output, keeping the newest 500 lines.
+fn append_output(state: &mut AppState, key: &str, line: String) {
+    let lines = state.output_log.entry(key.to_string()).or_default();
+    if lines.len() == OUTPUT_LOG_LINES {
+        lines.pop_front();
+    }
+    lines.push_back(line);
+}
+
+/// Show a message for five seconds by recording when it was created.
+fn add_toast(state: &mut AppState, level: ToastLevel, message: String) {
+    let id = state.next_toast_id;
+    state.next_toast_id += 1;
+    state.toasts.push(Toast {
+        id,
+        level,
+        message,
+        created_at: std::time::Instant::now(),
+        duration: TOAST_DURATION,
+    });
+}
+
+/// Drop toasts whose five seconds have passed.
+fn expire_toasts(state: &mut AppState) {
+    state
+        .toasts
+        .retain(|toast| toast.created_at.elapsed() < toast.duration);
+}
+
+/// Reload the manifest diff from an Idle state, as the watchers do.
+fn reload_manifest_diff(state: &mut AppState) {
+    state.manifest_state.status = ManifestStatus::Idle;
+    actions::reload_manifest_diff(state);
 }
 
 #[cfg(test)]
@@ -483,5 +1573,968 @@ mod tests {
         assert_eq!(APP_ID, "aeris");
         assert_eq!(SOAR_ID, "soar");
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    /// A toast lives for five seconds: the constant and the applied record
+    /// agree, and an expired toast is dropped on the next message.
+    #[test]
+    fn a_toast_expires_after_five_seconds() {
+        assert_eq!(TOAST_DURATION, Duration::from_secs(5));
+        let mut state = AppState::default();
+        apply(
+            &mut state,
+            AppMessage::Toast {
+                level: ToastLevel::Info,
+                message: "hello".into(),
+            },
+        );
+        assert_eq!(state.toasts.len(), 1);
+        assert_eq!(state.toasts[0].duration, TOAST_DURATION);
+        state.toasts[0].created_at = Instant::now() - Duration::from_secs(6);
+        apply(
+            &mut state,
+            AppMessage::Toast {
+                level: ToastLevel::Info,
+                message: "again".into(),
+            },
+        );
+        assert_eq!(state.toasts.len(), 1);
+        assert_eq!(state.toasts[0].message, "again");
+    }
+
+    /// The output log holds the newest 500 lines, one for each status event.
+    #[test]
+    fn output_log_is_capped_at_five_hundred_lines() {
+        assert_eq!(OUTPUT_LOG_LINES, 500);
+        let mut state = AppState::default();
+        for i in 0..510 {
+            apply(
+                &mut state,
+                AppMessage::ProgressStatus {
+                    adapter_id: "soar".into(),
+                    package_id: "pkg".into(),
+                    message: format!("line {i}"),
+                },
+            );
+        }
+        let lines = &state.output_log["soar:pkg"];
+        assert_eq!(lines.len(), 500);
+        assert_eq!(lines.front().unwrap(), "line 10");
+        assert_eq!(lines.back().unwrap(), "line 509");
+    }
+
+    /// Every `AppMessage` variant is applied to a state with observable
+    /// effects. This drives each of the 38 variants, including all seven
+    /// progress events, all six work scopes and the version guards.
+    #[test]
+    fn apply_drives_every_transition() {
+        use crate::core::adapter::{AdapterError, AdapterInfo, Result as AdapterResult};
+        use crate::core::capabilities::Capabilities;
+        use crate::core::package::{InstalledPackage, Package, PackageDetail};
+        use crate::views::manifest::{ManifestApplyReport, ManifestDiff};
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+
+        fn package() -> Package {
+            Package {
+                id: "pkg".into(),
+                name: "pkg".into(),
+                version: "1.0".into(),
+                adapter_id: "soar".into(),
+                description: None,
+                size: None,
+                homepage: None,
+                license: None,
+                installed: false,
+                update_available: false,
+                category: None,
+                tags: Vec::new(),
+                icon_url: None,
+            }
+        }
+
+        fn installed() -> InstalledPackage {
+            InstalledPackage {
+                package: package(),
+                installed_at: "today".into(),
+                install_size: 10,
+                install_path: None,
+                pinned: false,
+                auto_installed: false,
+                is_healthy: true,
+                profile: None,
+            }
+        }
+
+        struct StubAdapter(AdapterInfo);
+
+        #[async_trait::async_trait]
+        impl crate::core::adapter::Adapter for StubAdapter {
+            fn info(&self) -> &AdapterInfo {
+                &self.0
+            }
+            fn capabilities(&self) -> &Capabilities {
+                &self.0.capabilities
+            }
+            async fn search(
+                &self,
+                _: &str,
+                _: Option<usize>,
+                _: PackageMode,
+            ) -> AdapterResult<Vec<Package>> {
+                Ok(Vec::new())
+            }
+            async fn install(
+                &self,
+                _: &[Package],
+                _: Option<crate::core::adapter::ProgressSender>,
+                _: PackageMode,
+            ) -> AdapterResult<Vec<crate::core::package::InstallResult>> {
+                Ok(Vec::new())
+            }
+            async fn remove(
+                &self,
+                _: &[Package],
+                _: Option<crate::core::adapter::ProgressSender>,
+                _: PackageMode,
+            ) -> AdapterResult<()> {
+                Ok(())
+            }
+            async fn update(
+                &self,
+                _: &[Package],
+                _: Option<crate::core::adapter::ProgressSender>,
+                _: PackageMode,
+            ) -> AdapterResult<Vec<crate::core::package::InstallResult>> {
+                Ok(Vec::new())
+            }
+            async fn list_installed(&self, _: PackageMode) -> AdapterResult<Vec<InstalledPackage>> {
+                Ok(Vec::new())
+            }
+            async fn list_updates(
+                &self,
+                _: PackageMode,
+            ) -> AdapterResult<Vec<crate::core::package::Update>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let mut state = AppState::default();
+
+        apply(
+            &mut state,
+            AppMessage::ProgressDownload {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                current_bytes: 50,
+                total_bytes: 100,
+            },
+        );
+        assert!(matches!(
+            state.browse_state.package_progress["soar:pkg"],
+            OperationStatus::Downloading {
+                current: 50,
+                total: 100
+            }
+        ));
+        apply(
+            &mut state,
+            AppMessage::ProgressPhase {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                phase: "install_package".into(),
+                progress_percent: 0.5,
+            },
+        );
+        assert_eq!(
+            state.installed_state.package_progress["soar:pkg"].label(),
+            "Install package"
+        );
+        apply(
+            &mut state,
+            AppMessage::ProgressStatus {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                message: "one line".into(),
+            },
+        );
+        assert_eq!(state.output_log["soar:pkg"].back().unwrap(), "one line");
+        let (tx, rx) = std::sync::mpsc::channel();
+        apply(
+            &mut state,
+            AppMessage::ProgressAsked {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                question: "Continue?".into(),
+                answer: tx,
+            },
+        );
+        assert_eq!(state.question.as_ref().unwrap().asked, "Continue?");
+        apply(
+            &mut state,
+            AppMessage::ProgressCompleted {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+            },
+        );
+        assert!(state.updates_state.package_progress["soar:pkg"].is_finished());
+        apply(
+            &mut state,
+            AppMessage::ProgressFailed {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                error: "bad".into(),
+            },
+        );
+        assert_eq!(
+            state.browse_state.package_progress["soar:pkg"].label(),
+            "Failed: bad"
+        );
+        apply(
+            &mut state,
+            AppMessage::ProgressBatch {
+                adapter_id: "soar".into(),
+                completed: 2,
+                total: 3,
+                failed: 0,
+            },
+        );
+        assert_eq!(state.batch_progress, Some(("soar".into(), 2, 3, 0)));
+        apply(
+            &mut state,
+            AppMessage::ProgressBatch {
+                adapter_id: "soar".into(),
+                completed: 3,
+                total: 3,
+                failed: 0,
+            },
+        );
+        assert_eq!(state.batch_progress, None);
+        apply(
+            &mut state,
+            AppMessage::Progress(ProgressEvent::Download {
+                adapter_id: "soar".into(),
+                package_id: "other".into(),
+                current_bytes: 1,
+                total_bytes: 2,
+            }),
+        );
+        assert!(matches!(
+            state.browse_state.package_progress["soar:other"],
+            OperationStatus::Downloading {
+                current: 1,
+                total: 2
+            }
+        ));
+
+        state.browse_state.search_debounce_version = 4;
+        apply(
+            &mut state,
+            AppMessage::SearchResults {
+                version: 3,
+                packages: vec![package()],
+                error: None,
+            },
+        );
+        assert!(state.browse_state.search_results.is_empty());
+        apply(
+            &mut state,
+            AppMessage::SearchResults {
+                version: 4,
+                packages: vec![package()],
+                error: None,
+            },
+        );
+        assert_eq!(state.browse_state.search_results.len(), 1);
+        assert!(!state.browse_state.loading);
+        assert!(state.browse_state.has_searched);
+        assert_eq!(state.browse_state.result_version, 1);
+        assert_eq!(state.browse_list.len(), 1);
+
+        state.installed_state.result_version = 2;
+        apply(
+            &mut state,
+            AppMessage::InstalledList {
+                version: 1,
+                packages: vec![installed()],
+                held: HashSet::from(["soar:pkg".into()]),
+                updatable_adapters: HashSet::from(["soar".into()]),
+                error: None,
+            },
+        );
+        assert!(state.installed_state.packages.is_empty());
+        apply(
+            &mut state,
+            AppMessage::InstalledList {
+                version: 2,
+                packages: vec![installed()],
+                held: HashSet::from(["soar:pkg".into()]),
+                updatable_adapters: HashSet::from(["soar".into()]),
+                error: None,
+            },
+        );
+        assert_eq!(state.installed_state.packages.len(), 1);
+        assert!(state.installed_state.held.contains("soar:pkg"));
+        assert!(state.installed_state.updatable_adapters.contains("soar"));
+        assert!(state.installed_state.loaded);
+        assert_eq!(state.installed_state.result_version, 3);
+        assert_eq!(state.installed_list.len(), 1);
+
+        state.updates_state.result_version = 5;
+        state.updates_state.loading = true;
+        apply(
+            &mut state,
+            AppMessage::UpdatesList {
+                version: 4,
+                updates: Vec::new(),
+                limits: Vec::new(),
+                error: None,
+            },
+        );
+        assert!(state.updates_state.loading);
+        apply(
+            &mut state,
+            AppMessage::UpdatesList {
+                version: 5,
+                updates: Vec::new(),
+                limits: vec![ManagerLimit {
+                    adapter_id: "soar".into(),
+                    adapter_name: "Soar".into(),
+                    said: "no updates".into(),
+                    can_update_all: true,
+                }],
+                error: None,
+            },
+        );
+        assert!(!state.updates_state.loading);
+        assert!(state.updates_state.checked);
+        assert_eq!(state.updates_state.limits.len(), 1);
+        assert_eq!(state.updates_state.result_version, 6);
+
+        state.browse_state.detail_request_id = 7;
+        apply(
+            &mut state,
+            AppMessage::PackageDetail {
+                request_id: 6,
+                package: package(),
+                detail: Ok(PackageDetail {
+                    package: package(),
+                    pkg_type: None,
+                    source: None,
+                    build_date: None,
+                    download_url: None,
+                    extra: Vec::new(),
+                }),
+            },
+        );
+        assert!(state.browse_state.selected_detail.is_none());
+        apply(
+            &mut state,
+            AppMessage::PackageDetail {
+                request_id: 7,
+                package: package(),
+                detail: Ok(PackageDetail {
+                    package: package(),
+                    pkg_type: None,
+                    source: None,
+                    build_date: None,
+                    download_url: None,
+                    extra: Vec::new(),
+                }),
+            },
+        );
+        assert!(state.browse_state.selected_detail.is_some());
+        assert!(!state.browse_state.detail_loading);
+        apply(
+            &mut state,
+            AppMessage::PackageDetail {
+                request_id: 7,
+                package: package(),
+                detail: Err("no detail".into()),
+            },
+        );
+        assert_eq!(
+            state.browse_state.detail_error.as_deref(),
+            Some("no detail")
+        );
+
+        state.adapter_view.registry_loading = true;
+        apply(
+            &mut state,
+            AppMessage::RegistryResult {
+                plugins: Vec::new(),
+                count: 2,
+                error: None,
+                read_at: Some(std::time::SystemTime::UNIX_EPOCH),
+            },
+        );
+        assert_eq!(state.adapter_view.registry_count, 2);
+        assert!(!state.adapter_view.registry_loading);
+
+        apply(
+            &mut state,
+            AppMessage::ReposResult {
+                adapter_id: "soar".into(),
+                repos: vec![RepoInfo {
+                    name: "main".into(),
+                    ..Default::default()
+                }],
+                error: None,
+            },
+        );
+        assert_eq!(state.adapter_view.repos_by_adapter["soar"].len(), 1);
+        assert!(!state.adapter_view.repos_loading["soar"]);
+        assert_eq!(state.adapter_view.repos_version, 1);
+        apply(
+            &mut state,
+            AppMessage::ReposResult {
+                adapter_id: "soar".into(),
+                repos: Vec::new(),
+                error: Some("offline".into()),
+            },
+        );
+        assert_eq!(state.adapter_view.repos_error["soar"].as_str(), "offline");
+        apply(
+            &mut state,
+            AppMessage::ReposList {
+                repos: HashMap::new(),
+                error: None,
+            },
+        );
+        assert!(state.adapter_view.repos_by_adapter.is_empty());
+
+        apply(
+            &mut state,
+            AppMessage::ProfilesResult {
+                adapter_id: "soar".into(),
+                profiles: Vec::new(),
+                error: None,
+            },
+        );
+        assert!(!state.adapter_view.profiles_loading["soar"]);
+        apply(
+            &mut state,
+            AppMessage::ProfilesResult {
+                adapter_id: "soar".into(),
+                profiles: Vec::new(),
+                error: Some("no profiles".into()),
+            },
+        );
+        assert_eq!(
+            state.adapter_view.profiles_error["soar"].as_str(),
+            "no profiles"
+        );
+        apply(
+            &mut state,
+            AppMessage::ProfilesList {
+                profiles: HashMap::new(),
+                error: None,
+            },
+        );
+        assert!(state.adapter_view.profiles_by_adapter.is_empty());
+
+        state.adapter_view.syncing = Some("__all__".into());
+        apply(
+            &mut state,
+            AppMessage::ReposSynced {
+                adapter_id: "__all__".into(),
+                repos: Vec::new(),
+                error: None,
+            },
+        );
+        assert!(state.adapter_view.sync_error.is_none());
+
+        apply(
+            &mut state,
+            AppMessage::ManifestDiff {
+                diff: Ok(ManifestDiff::default()),
+            },
+        );
+        assert!(matches!(
+            state.manifest_state.status,
+            ManifestStatus::Loaded(_)
+        ));
+        apply(
+            &mut state,
+            AppMessage::ManifestApplied {
+                report: Ok(ManifestApplyReport {
+                    installed: 1,
+                    updated: 2,
+                    removed: 3,
+                    failed: 0,
+                }),
+            },
+        );
+        assert!(!state.manifest_state.applying);
+        assert_eq!(state.manifest_state.last_report.unwrap().installed, 1);
+        assert_eq!(
+            state.toasts.last().unwrap().message,
+            "Manifest applied: 1 installed, 2 updated, 3 removed"
+        );
+        apply(
+            &mut state,
+            AppMessage::ManifestApplied {
+                report: Err("apply failed".into()),
+            },
+        );
+        assert_eq!(
+            state.manifest_state.apply_error.as_deref(),
+            Some("apply failed")
+        );
+
+        apply(
+            &mut state,
+            AppMessage::ManifestEdit {
+                kind: ManifestEditKind::Add,
+                fields: HashMap::from([("name".into(), "demo".into())]),
+            },
+        );
+        assert_eq!(
+            state.manifest_state.edit.as_ref().unwrap().name_input,
+            "demo"
+        );
+
+        apply(
+            &mut state,
+            AppMessage::RegistryTestResult {
+                url: "https://example.invalid/repo".into(),
+                result: Ok(3),
+            },
+        );
+        assert!(matches!(
+            state.settings_state.registry_tests["https://example.invalid/repo"],
+            RegistryTest::Offered(3)
+        ));
+
+        let toasts_before_plugin = state.toasts.len();
+        state.adapter_view.installing_plugin = Some("demo".into());
+        let info = AdapterInfo {
+            id: "demo".into(),
+            name: "Demo".into(),
+            version: "1.0".into(),
+            manifest_version: "1".into(),
+            capabilities: Capabilities::default(),
+            enabled: true,
+            is_builtin: false,
+            plugin_path: None,
+            description: String::new(),
+            icon: None,
+        };
+        apply(
+            &mut state,
+            AppMessage::PluginInstalled {
+                name: "demo".into(),
+                warning: None,
+                error: None,
+                adapter: Some(RegisteredAdapter(Arc::new(StubAdapter(info)))),
+            },
+        );
+        assert!(state.adapter_view.installing_plugin.is_none());
+        assert!(state.adapter_manager.get_adapter("demo").is_some());
+        assert_eq!(state.toasts.len(), toasts_before_plugin);
+        apply(
+            &mut state,
+            AppMessage::PluginInstalled {
+                name: "demo".into(),
+                warning: Some("Added demo, but too old".into()),
+                error: None,
+                adapter: None,
+            },
+        );
+        assert_eq!(state.toasts.len(), toasts_before_plugin);
+        apply(
+            &mut state,
+            AppMessage::PluginInstalled {
+                name: "demo".into(),
+                warning: None,
+                error: Some("Could not add demo: offline".into()),
+                adapter: None,
+            },
+        );
+        assert_eq!(state.toasts.len(), toasts_before_plugin);
+
+        state.adapter_view.removing_plugin = Some("demo".into());
+        apply(
+            &mut state,
+            AppMessage::PluginRemoved {
+                name: "demo".into(),
+                error: None,
+            },
+        );
+        assert!(state.adapter_view.removing_plugin.is_none());
+        assert_eq!(state.toasts.last().unwrap().message, "Removed demo");
+
+        state.settings_state.saving = true;
+        apply(
+            &mut state,
+            AppMessage::AerisSettingsSaved {
+                error: Some("bad config".into()),
+            },
+        );
+        assert!(!state.settings_state.saving);
+        assert_eq!(
+            state.settings_state.aeris_save_error.as_deref(),
+            Some("bad config")
+        );
+        state.settings_state.saving = true;
+        apply(&mut state, AppMessage::SettingsSaveFinished);
+        assert!(!state.settings_state.saving);
+
+        apply(
+            &mut state,
+            AppMessage::WorkFinished {
+                scope: WorkScope::Registry,
+            },
+        );
+        assert!(!state.adapter_view.registry_loading);
+        apply(
+            &mut state,
+            AppMessage::WorkFinished {
+                scope: WorkScope::Repo("soar".into()),
+            },
+        );
+        assert!(!state.adapter_view.repos_loading["soar"]);
+        let before = state.adapter_view.repos_version;
+        apply(
+            &mut state,
+            AppMessage::WorkFinished {
+                scope: WorkScope::Sync,
+            },
+        );
+        assert!(state.adapter_view.syncing.is_none());
+        assert_eq!(state.adapter_view.repos_version, before + 1);
+        apply(
+            &mut state,
+            AppMessage::WorkFinished {
+                scope: WorkScope::Profile("soar".into()),
+            },
+        );
+        assert!(!state.adapter_view.profiles_loading["soar"]);
+        apply(
+            &mut state,
+            AppMessage::WorkFinished {
+                scope: WorkScope::SwitchProfile,
+            },
+        );
+        assert!(state.adapter_view.switching_profile.is_none());
+        apply(
+            &mut state,
+            AppMessage::WorkFinished {
+                scope: WorkScope::ManifestApply,
+            },
+        );
+        assert!(!state.manifest_state.applying);
+
+        apply(
+            &mut state,
+            AppMessage::AdapterSettingsSaved {
+                adapter_id: "soar".into(),
+                error: Some("bad".into()),
+            },
+        );
+        assert_eq!(
+            state.settings_state.adapter_save_error.as_deref(),
+            Some("bad")
+        );
+
+        state.browse_state.search_results = vec![package()];
+        state.browse_state.installing = Some("soar:pkg".into());
+        state
+            .browse_state
+            .package_progress
+            .insert("soar:pkg".into(), OperationStatus::Starting);
+        let browse_version = state.browse_state.result_version;
+        apply(
+            &mut state,
+            AppMessage::OperationFinished {
+                kind: actions::OperationKind::Install,
+                key: "soar:pkg".into(),
+                package: Some(("soar".into(), "pkg".into())),
+                status: OperationStatus::Completed,
+                toast: Some((ToastLevel::Success, "Installed pkg".into())),
+                reload_installed: false,
+            },
+        );
+        assert!(state.browse_state.installing.is_none());
+        assert!(state.browse_state.search_results[0].installed);
+        assert!(!state.browse_state.package_progress.contains_key("soar:pkg"));
+        assert_eq!(state.toasts.last().unwrap().message, "Installed pkg");
+        assert_eq!(state.browse_state.result_version, browse_version + 1);
+
+        state.installed_state.removing = Some("soar@pkg@1.0".into());
+        apply(
+            &mut state,
+            AppMessage::OperationFinished {
+                kind: actions::OperationKind::Remove,
+                key: "soar:pkg".into(),
+                package: Some(("soar".into(), "pkg".into())),
+                status: OperationStatus::Completed,
+                toast: None,
+                reload_installed: false,
+            },
+        );
+        assert!(state.installed_state.removing.is_none());
+        assert!(!state.browse_state.search_results[0].installed);
+
+        state.updates_state.updating = Some("soar:pkg".into());
+        state.installed_state.updating = Some("soar:pkg".into());
+        apply(
+            &mut state,
+            AppMessage::OperationFinished {
+                kind: actions::OperationKind::Update,
+                key: "soar:pkg".into(),
+                package: None,
+                status: OperationStatus::Completed,
+                toast: None,
+                reload_installed: false,
+            },
+        );
+        assert!(state.updates_state.updating.is_none());
+        assert!(state.installed_state.updating.is_none());
+
+        state.updates_state.updating = Some("soar:".into());
+        apply(
+            &mut state,
+            AppMessage::OperationFinished {
+                kind: actions::OperationKind::UpdateEverything,
+                key: "soar:".into(),
+                package: None,
+                status: OperationStatus::Completed,
+                toast: None,
+                reload_installed: false,
+            },
+        );
+        assert!(state.updates_state.updating.is_none());
+
+        apply(
+            &mut state,
+            AppMessage::Launched {
+                label: "demo".into(),
+                error: None,
+            },
+        );
+        assert_eq!(state.toasts.last().unwrap().message, "Launched demo");
+        apply(
+            &mut state,
+            AppMessage::Launched {
+                label: "demo".into(),
+                error: Some("missing".into()),
+            },
+        );
+        assert_eq!(
+            state.toasts.last().unwrap().message,
+            "Failed to run demo: missing"
+        );
+
+        let toast_id = state.toasts.last().unwrap().id;
+        apply(&mut state, AppMessage::RemoveToast { id: toast_id });
+        assert!(!state.toasts.iter().any(|toast| toast.id == toast_id));
+
+        state.confirm_dialog = Some(ConfirmAction::Install(package(), PackageMode::User));
+        apply(&mut state, AppMessage::ConfirmAnswer { accepted: false });
+        assert!(state.confirm_dialog.is_none());
+
+        apply(
+            &mut state,
+            AppMessage::QuestionAnswer {
+                answer: "yes\n".into(),
+            },
+        );
+        assert_eq!(rx.recv().unwrap(), "yes");
+        assert!(state.question.is_none());
+
+        state.manifest_state.edit = None;
+        let (watch_tx, watch_rx) = std::sync::mpsc::channel();
+        watch_tx.send(()).unwrap();
+        state.manifest_watcher_rx = Some(watch_rx);
+        apply(&mut state, AppMessage::ManifestChanged);
+        assert!(state.manifest_reload_due.is_some());
+        state.manifest_reload_due = Some(Instant::now() - Duration::from_secs(1));
+        apply(&mut state, AppMessage::ManifestChanged);
+        assert!(state.manifest_reload_due.is_none());
+        apply(&mut state, AppMessage::ReloadManifest);
+        assert!(matches!(
+            state.manifest_state.status,
+            ManifestStatus::Idle | ManifestStatus::Failed(_) | ManifestStatus::Loading
+        ));
+
+        apply(
+            &mut state,
+            AppMessage::AdapterAvailability {
+                adapter_id: "soar".into(),
+                available: false,
+                reason: Some("soar is not installed".into()),
+            },
+        );
+        assert!(!state.adapter_manager.is_enabled("soar"));
+        assert_eq!(state.soar_problem.as_deref(), Some("soar is not installed"));
+
+        apply(
+            &mut state,
+            AppMessage::RunPaths {
+                package_name: "demo".into(),
+                package_key: "soar:demo@1.0".into(),
+                install_path: PathBuf::from("/tmp/demo"),
+                paths: Err(AdapterError::NotSupported),
+            },
+        );
+        assert_eq!(
+            state.toasts.last().unwrap().message,
+            "demo cannot be run: its manager did not say where it links commands"
+        );
+
+        apply(
+            &mut state,
+            AppMessage::Toast {
+                level: ToastLevel::Info,
+                message: "plain".into(),
+            },
+        );
+        assert_eq!(state.toasts.last().unwrap().message, "plain");
+    }
+
+    /// All eleven confirmations dispatch: single-package and manifest actions
+    /// reach their handlers, and the four batch actions set one shared flag
+    /// and clear their selection in a single grouped operation.
+    #[test]
+    fn every_confirmation_dispatches_to_its_handler() {
+        use crate::core::package::{Package, Update};
+        use crate::core::privilege::PackageMode;
+
+        let _ = crate::runtime::init();
+        let package = |id: &str| Package {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0".into(),
+            adapter_id: "soar".into(),
+            description: None,
+            size: None,
+            homepage: None,
+            license: None,
+            installed: false,
+            update_available: false,
+            category: None,
+            tags: Vec::new(),
+            icon_url: None,
+        };
+
+        let dispatch = |state: &mut AppState, action: ConfirmAction| {
+            state.confirm_dialog = Some(action);
+            apply(state, AppMessage::ConfirmAnswer { accepted: true });
+            assert!(state.confirm_dialog.is_none());
+        };
+
+        let mut state = AppState::default();
+        dispatch(
+            &mut state,
+            ConfirmAction::Install(package("one"), PackageMode::User),
+        );
+        assert_eq!(state.browse_state.installing.as_deref(), Some("soar:one"));
+
+        let mut state = AppState::default();
+        dispatch(
+            &mut state,
+            ConfirmAction::Update(package("two"), PackageMode::User),
+        );
+
+        let mut state = AppState::default();
+        state.updates_state.updates.push(Update {
+            package: package("three"),
+            current_version: "1.0".into(),
+            new_version: "2.0".into(),
+            download_size: None,
+            is_security: false,
+            changelog_url: None,
+        });
+        dispatch(&mut state, ConfirmAction::UpdateAll(PackageMode::User));
+        assert_eq!(state.updates_state.updating.as_deref(), Some("__all__"));
+
+        let mut state = AppState::default();
+        dispatch(
+            &mut state,
+            ConfirmAction::UpdateEverythingIn {
+                adapter_id: "soar".into(),
+                adapter_name: "Soar".into(),
+                mode: PackageMode::User,
+            },
+        );
+        assert!(state.updates_state.updating.is_none());
+
+        let mut state = AppState::default();
+        state.browse_state.search_results.push(package("four"));
+        state.browse_state.selected.insert("soar:four".into());
+        dispatch(&mut state, ConfirmAction::BatchInstall { count: 1 });
+        assert_eq!(state.browse_state.installing.as_deref(), Some("__batch__"));
+        assert!(state.browse_state.selected.is_empty());
+
+        let mut state = AppState::default();
+        state.updates_state.updates.push(Update {
+            package: package("five"),
+            current_version: "1.0".into(),
+            new_version: "2.0".into(),
+            download_size: None,
+            is_security: false,
+            changelog_url: None,
+        });
+        state.updates_state.selected.insert("soar:five".into());
+        dispatch(&mut state, ConfirmAction::BatchUpdate { count: 1 });
+        assert_eq!(state.updates_state.updating.as_deref(), Some("__batch__"));
+        assert!(state.updates_state.selected.is_empty());
+
+        let mut state = AppState::default();
+        dispatch(
+            &mut state,
+            ConfirmAction::RemoveInstalled {
+                pkg: package("six"),
+                unique_key: "soar:six@1.0".into(),
+                mode: PackageMode::User,
+            },
+        );
+        assert_eq!(
+            state.installed_state.removing.as_deref(),
+            Some("soar:six@1.0")
+        );
+
+        let mut state = AppState::default();
+        state
+            .installed_state
+            .packages
+            .push(crate::core::package::InstalledPackage {
+                package: package("seven"),
+                installed_at: "today".into(),
+                install_size: 0,
+                install_path: None,
+                pinned: false,
+                auto_installed: false,
+                is_healthy: true,
+                profile: None,
+            });
+        state
+            .installed_state
+            .selected
+            .insert("soar:seven@1.0".into());
+        dispatch(&mut state, ConfirmAction::BatchRemoveInstalled { count: 1 });
+        assert_eq!(state.installed_state.removing.as_deref(), Some("__batch__"));
+        assert!(state.installed_state.selected.is_empty());
+
+        let mut state = AppState::default();
+        dispatch(
+            &mut state,
+            ConfirmAction::ApplyManifest {
+                prune: false,
+                remove_names: Vec::new(),
+            },
+        );
+
+        let mut state = AppState::default();
+        dispatch(
+            &mut state,
+            ConfirmAction::RemoveManifestEntry {
+                name: "eight".into(),
+            },
+        );
+
+        let mut state = AppState::default();
+        dispatch(&mut state, ConfirmAction::ImportInstalledManifest);
     }
 }
