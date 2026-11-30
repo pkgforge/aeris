@@ -9,7 +9,9 @@ pub mod actions;
 mod message;
 pub mod state;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use crate::config::View;
@@ -28,10 +30,12 @@ pub use state::{
 };
 
 use smudge::core::channel::UiSender;
-use smudge::core::reactive::Set;
+use smudge::core::reactive::{RwSignal, Set};
 
-use crate::core::adapter::{Adapter, ProgressEvent, progress_key};
+use crate::adapters::command::{CommandAdapter, DESCRIBE_ARGS};
+use crate::core::adapter::{Adapter, AdapterError, ProgressEvent, progress_key};
 use crate::core::package::{InstalledPackage, Package, failure_among};
+use crate::core::privilege::PackageMode;
 use crate::runtime::tokio_spawn;
 use crate::views::manifest::{
     ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot, ManifestStatus,
@@ -50,6 +54,228 @@ pub const SOAR_ID: &str = "soar";
 
 /// The version built into this binary, from the package manifest.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+impl AppState {
+    /// Builds the application's starting state.
+    ///
+    /// The order follows startup: read the saved choices, probe soar unless
+    /// it was turned off, load and register every manifest without replacing
+    /// an id already taken, apply the disabled set, and pick the scope the
+    /// enabled managers can actually work in. Each step is recorded in the
+    /// state so the views can explain what was found. No adapter call is
+    /// awaited here: the probe runs the manager's describe command directly,
+    /// as the source did during construction.
+    pub fn new() -> Self {
+        let aeris_config = crate::config::AerisConfig::load();
+        let selected_theme = aeris_config.theme();
+        let startup_view = aeris_config.startup_view();
+        let mut state = Self::default();
+
+        state.aeris_config = aeris_config;
+        state.selected_theme = selected_theme;
+        state.current_view = startup_view;
+
+        let mut soar_problem = None;
+        let mut adapter = None;
+        if !state.aeris_config.is_adapter_disabled(SOAR_ID) {
+            match CommandAdapter::from_command(SOAR_ID, DESCRIBE_ARGS)
+                .map(CommandAdapter::as_builtin)
+            {
+                Ok(soar) => {
+                    log::info!("Driving soar {}", soar.info().version);
+                    state.paths = soar.file_paths().unwrap_or_else(|error| {
+                        log::warn!("soar did not say where its files are: {error}");
+                        HashMap::new()
+                    });
+                    let soar: Arc<dyn Adapter> = Arc::new(soar);
+                    state.adapter_manager.register(soar.clone());
+                    adapter = Some(soar);
+                }
+                Err(error) => {
+                    log::warn!("Soar is unavailable: {error}");
+                    soar_problem = Some(match &error {
+                        AdapterError::PluginError(said) => said.clone(),
+                        other => other.to_string(),
+                    });
+                }
+            }
+        }
+
+        for result in crate::adapters::command::load_all() {
+            match result {
+                Ok(manifest_adapter) => {
+                    log::info!("Loaded adapter: {}", manifest_adapter.info().id);
+                    register_new(
+                        &mut state.adapter_manager,
+                        Arc::new(manifest_adapter) as Arc<dyn Adapter>,
+                    );
+                }
+                Err(error) => log::warn!("Failed to load adapter: {error}"),
+            }
+        }
+
+        let disabled: HashSet<String> = state
+            .aeris_config
+            .disabled_adapters
+            .iter()
+            .cloned()
+            .collect();
+        state.adapter_manager.set_disabled(disabled);
+
+        let default_mode = select_default_mode(&state.adapter_manager);
+        state.current_mode = default_mode;
+        state.selected_install_mode = default_mode;
+        state.adapter = adapter;
+        state.soar_problem = soar_problem;
+
+        state.settings_state = settings_state(&state);
+        state.search_input = RwSignal::new(String::new());
+        state.answer_input = RwSignal::new(String::new());
+        state.browse_state.search_query = RwSignal::new(String::new());
+
+        let (manifest_watcher_rx, manifest_watcher) =
+            spawn_manifest_watcher(state.paths.get("packages_config").map(std::path::Path::new));
+        state.manifest_watcher_rx = manifest_watcher_rx;
+        state._manifest_watcher = manifest_watcher;
+
+        if smudge::core::reactive::Owner::current().is_some() {
+            state.ui_sender = Some(smudge::core::channel::channel(move |_message| {}));
+        }
+
+        state
+    }
+
+    /// Builds a state that sends worker results into the supplied UI channel.
+    ///
+    /// The build closure of the window owns the channel, so it can hand the
+    /// sending half here after creating it. Everything else is built by
+    /// [`AppState::new`].
+    pub fn with_ui_sender(sender: UiSender<AppMessage>) -> Self {
+        let mut state = Self::new();
+        state.ui_sender = Some(sender);
+        state
+    }
+}
+
+/// Fills the settings page from the saved choices and the active manager.
+fn settings_state(state: &AppState) -> SettingsState {
+    let Some(adapter) = state.adapter.as_ref() else {
+        return SettingsState::default();
+    };
+    let schema = adapter.config_schema();
+    let mut adapter_settings = HashMap::new();
+    if let Some(schema) = &schema {
+        for field in &schema.fields {
+            if field.aeris_managed
+                && let Some(value) = state
+                    .aeris_config
+                    .get_adapter_setting(&schema.adapter_id, &field.key)
+            {
+                adapter_settings.insert(field.key.clone(), value.to_string());
+            }
+        }
+    }
+
+    SettingsState {
+        selected_theme: state.selected_theme,
+        startup_view: state.current_view,
+        notifications: state.aeris_config.notifications.unwrap_or(true),
+        registries: state.aeris_config.registries(),
+        adapter_schema: schema,
+        current_config: adapter.initial_config().unwrap_or_default(),
+        adapter_settings,
+        ..SettingsState::default()
+    }
+}
+
+/// Chooses the scope the enabled managers can work in.
+///
+/// A manager that only works system wide has no user packages, so counting
+/// its packages under the user's name would be wrong. A manager turned off
+/// has no say at all. When nothing supports either scope, user is the
+/// starting choice as it is in the source.
+fn select_default_mode(manager: &crate::core::adapter_manager::AdapterManager) -> PackageMode {
+    let enabled = manager.enabled_adapters();
+    if enabled
+        .iter()
+        .any(|info| info.capabilities.supports_user_packages)
+    {
+        PackageMode::User
+    } else if enabled
+        .iter()
+        .any(|info| info.capabilities.supports_system_packages)
+    {
+        PackageMode::System
+    } else {
+        PackageMode::User
+    }
+}
+
+/// Watches the manifest's parent directory for changes to the manifest path.
+///
+/// The watcher is returned boxed so its concrete `notify` type never appears
+/// in the state's fields. A missing path, a directory that cannot be created
+/// and a watcher that cannot be installed all leave the state without a
+/// watcher rather than stopping startup.
+fn spawn_manifest_watcher(
+    path: Option<&std::path::Path>,
+) -> (
+    Option<std::sync::mpsc::Receiver<()>>,
+    Option<Box<dyn std::any::Any + Send>>,
+) {
+    use notify::{EventKind, RecursiveMode, Watcher};
+
+    let Some(path) = path else {
+        return (None, None);
+    };
+    let path = path.to_path_buf();
+    let Some(parent) = path.parent().map(std::path::Path::to_path_buf) else {
+        return (None, None);
+    };
+    if let Err(error) = std::fs::create_dir_all(&parent) {
+        log::warn!("manifest watcher: cannot create parent dir: {error}");
+        return (None, None);
+    }
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let target = path;
+    let watcher_result =
+        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
+            Ok(event) => {
+                let interesting = matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                );
+                if !interesting {
+                    return;
+                }
+                if event.paths.iter().any(|candidate| candidate == &target) {
+                    let _ = sender.send(());
+                }
+            }
+            Err(error) => log::warn!("manifest watcher error: {error}"),
+        });
+
+    let mut watcher = match watcher_result {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            log::warn!("manifest watcher: failed to create: {error}");
+            return (None, None);
+        }
+    };
+    if let Err(error) = watcher.watch(&parent, RecursiveMode::NonRecursive) {
+        log::warn!(
+            "manifest watcher: failed to watch {}: {error}",
+            parent.display()
+        );
+        return (None, None);
+    }
+
+    (
+        Some(receiver),
+        Some(Box::new(watcher) as Box<dyn std::any::Any + Send>),
+    )
+}
 
 impl std::fmt::Display for AppTheme {
     /// Writes the theme choice as a person would name it.
@@ -1321,8 +1547,148 @@ mod tests {
     //! The exact labels, defaults and payloads the interface relies on.
 
     use super::*;
+    use crate::core::adapter::AdapterInfo;
+    use crate::core::capabilities::Capabilities;
     use crate::core::package::Package;
     use crate::core::privilege::PackageMode;
+
+    /// An in-memory adapter carrying just an identity and its capabilities.
+    struct StubAdapter(AdapterInfo);
+
+    #[async_trait::async_trait]
+    impl Adapter for StubAdapter {
+        fn info(&self) -> &AdapterInfo {
+            &self.0
+        }
+        fn capabilities(&self) -> &Capabilities {
+            &self.0.capabilities
+        }
+        async fn search(
+            &self,
+            _: &str,
+            _: Option<usize>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<Package>> {
+            Ok(Vec::new())
+        }
+        async fn install(
+            &self,
+            _: &[Package],
+            _: Option<crate::core::adapter::ProgressSender>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<crate::core::package::InstallResult>> {
+            Ok(Vec::new())
+        }
+        async fn remove(
+            &self,
+            _: &[Package],
+            _: Option<crate::core::adapter::ProgressSender>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<()> {
+            Ok(())
+        }
+        async fn update(
+            &self,
+            _: &[Package],
+            _: Option<crate::core::adapter::ProgressSender>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<crate::core::package::InstallResult>> {
+            Ok(Vec::new())
+        }
+        async fn list_installed(
+            &self,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<crate::core::package::InstalledPackage>> {
+            Ok(Vec::new())
+        }
+        async fn list_updates(
+            &self,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<crate::core::package::Update>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Builds a stub identity with the requested scopes.
+    fn stub_info(id: &str, user: bool, system: bool) -> AdapterInfo {
+        let mut capabilities = Capabilities::default();
+        capabilities.supports_user_packages = user;
+        capabilities.supports_system_packages = system;
+        AdapterInfo {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0".into(),
+            manifest_version: "1".into(),
+            capabilities,
+            enabled: true,
+            is_builtin: false,
+            plugin_path: None,
+            description: String::new(),
+            icon: None,
+        }
+    }
+
+    /// Startup registers the builtin first and ignores a second id.
+    /// The constructor wires config and mode without a running app.
+    #[test]
+    fn constructor_new_loads_config_and_initializes_state() {
+        let state = AppState::new();
+        let config = crate::config::AerisConfig::load();
+        assert_eq!(state.selected_theme, config.theme());
+        assert_eq!(state.current_view, config.startup_view());
+        assert_eq!(state.current_mode, state.selected_install_mode);
+    }
+
+    fn constructor_registers_builtin_then_manifests_and_ignores_duplicates() {
+        let mut manager = crate::core::adapter_manager::AdapterManager::new();
+        let builtin: Arc<dyn Adapter> = Arc::new(StubAdapter(stub_info(SOAR_ID, true, false)));
+        assert!(register_new(&mut manager, builtin.clone()));
+        assert_eq!(manager.list_adapters()[0].id, SOAR_ID);
+        assert!(!manager.list_adapters()[0].is_builtin);
+
+        assert!(register_new(
+            &mut manager,
+            Arc::new(StubAdapter(stub_info("pacstall", false, true)))
+        ));
+        let ids = manager
+            .list_adapters()
+            .iter()
+            .map(|info| info.id.as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(ids, HashSet::from([SOAR_ID, "pacstall"]));
+
+        assert!(!register_new(
+            &mut manager,
+            Arc::new(StubAdapter(stub_info(SOAR_ID, false, true)))
+        ));
+        assert_eq!(manager.list_adapters().len(), 2);
+        let soar = manager
+            .list_adapters()
+            .into_iter()
+            .find(|info| info.id == SOAR_ID)
+            .expect("soar is registered first");
+        assert!(!soar.capabilities.supports_system_packages);
+    }
+
+    /// The default scope prefers user, then system, then user again.
+    #[test]
+    fn constructor_selects_default_mode_from_enabled_capabilities() {
+        let mut manager = crate::core::adapter_manager::AdapterManager::new();
+        assert_eq!(select_default_mode(&manager), PackageMode::User);
+
+        manager.register(Arc::new(StubAdapter(stub_info("apt", false, true))));
+        assert_eq!(select_default_mode(&manager), PackageMode::System);
+
+        manager.register(Arc::new(StubAdapter(stub_info("soar", true, false))));
+        assert_eq!(select_default_mode(&manager), PackageMode::User);
+
+        let disabled: HashSet<String> = HashSet::from(["soar".to_string()]);
+        manager.set_disabled(disabled);
+        assert_eq!(select_default_mode(&manager), PackageMode::System);
+
+        manager.set_disabled(HashSet::from(["apt".to_string()]));
+        assert_eq!(select_default_mode(&manager), PackageMode::User);
+    }
 
     /// A package with one distinguishing name, for the payload tests.
     fn package() -> Package {
