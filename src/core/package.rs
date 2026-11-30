@@ -2,10 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::adapter::{AdapterId, package_key};
+
 /// The identifier a manager gives a package.
 pub type PackageId = String;
-/// The identifier of a manager that owns a package.
-pub type AdapterId = String;
 
 /// A package as it appears in a search, a listing or a detail view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,8 +82,9 @@ impl InstalledPackage {
     /// Unique key for selection/tracking, distinguishing different installs of the same package.
     pub fn unique_key(&self) -> String {
         format!(
-            "{}:{}@{}",
-            self.package.adapter_id, self.package.id, self.package.version
+            "{}@{}",
+            package_key(&self.package.adapter_id, &self.package.id),
+            self.package.version
         )
     }
 }
