@@ -7,6 +7,7 @@
 
 pub mod actions;
 mod message;
+pub mod overlays;
 pub mod shell;
 pub mod state;
 
@@ -41,6 +42,24 @@ use crate::runtime::tokio_spawn;
 use crate::views::manifest::{
     ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot, ManifestStatus,
 };
+
+/// Builds the window's root element: the shell with its overlays mounted.
+///
+/// The shell owns the navigation rail, header and the seven pages. The
+/// overlays draw above it in the order [`overlays::overlay_order`] records,
+/// and the theme's background color fills the space behind both. Nothing
+/// here changes the state; every control sends an [`AppMessage`] through the
+/// sender the state carries.
+pub fn view(state: &AppState) -> impl smudge::core::element::IntoElement {
+    use smudge::prelude::*;
+
+    smudge::core::widget::panel()
+        .width(pct(100.0))
+        .height(pct(100.0))
+        .background(ColorToken("bg"))
+        .child(shell::view(state))
+        .child(overlays::view(state))
+}
 
 /// The name shown in the window and the title bar.
 pub const APP_NAME: &str = "Aeris";
@@ -1001,6 +1020,42 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                     "The manager stopped waiting for an answer".into(),
                 );
             }
+        }
+        AppMessage::ApplySettingsEdit { value } => actions::apply_settings_edit(state, value),
+        AppMessage::ApplyManifestEdit {
+            editing,
+            fields,
+            include_prerelease,
+            pinned,
+            binary_only,
+        } => {
+            let mut inputs = fields.into_iter();
+            let modal = ManifestEditModal {
+                kind: match editing {
+                    Some(name) => ManifestEditKind::Edit(name),
+                    None => ManifestEditKind::Add,
+                },
+                name_input: inputs.next().unwrap_or_default(),
+                version_input: inputs.next().unwrap_or_default(),
+                repo_input: inputs.next().unwrap_or_default(),
+                url_input: inputs.next().unwrap_or_default(),
+                github_input: inputs.next().unwrap_or_default(),
+                gitlab_input: inputs.next().unwrap_or_default(),
+                asset_pattern_input: inputs.next().unwrap_or_default(),
+                tag_pattern_input: inputs.next().unwrap_or_default(),
+                build_commands_input: inputs.next().unwrap_or_default(),
+                build_dependencies_input: inputs.next().unwrap_or_default(),
+                install_patterns_input: inputs.next().unwrap_or_default(),
+                profile_input: inputs.next().unwrap_or_default(),
+                include_prerelease,
+                pinned,
+                binary_only,
+            };
+            state.manifest_state.edit = Some(modal);
+            actions::apply_manifest_edit(state);
+        }
+        AppMessage::LaunchBinary { path, package_key } => {
+            actions::spawn_binary(state, &path, &package_key);
         }
         AppMessage::SetView { view } => state.current_view = view,
         AppMessage::ToggleMode => toggle_mode(state),
@@ -2033,7 +2088,7 @@ mod tests {
     }
 
     /// Every `AppMessage` variant is applied to a state with observable
-    /// effects. This drives each of the 38 variants, including all seven
+    /// effects. This drives each of the 41 variants, including all seven
     /// progress events, all six work scopes and the version guards.
     #[test]
     fn apply_drives_every_transition() {
@@ -2752,6 +2807,64 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), "yes");
         assert!(state.question.is_none());
 
+        state.settings_state.edit = Some(SettingsEdit {
+            scope: SettingsEditScope::Adapter,
+            key: "cache_dir".into(),
+            label: "Cache directory".into(),
+            field_type: crate::core::config::ConfigFieldType::Text,
+            input: "/tmp/old".into(),
+        });
+        apply(
+            &mut state,
+            AppMessage::ApplySettingsEdit {
+                value: "/tmp/new".into(),
+            },
+        );
+        assert!(state.settings_state.edit.is_none());
+        assert!(
+            state
+                .settings_state
+                .adapter_config
+                .values
+                .contains_key("cache_dir")
+        );
+
+        apply(
+            &mut state,
+            AppMessage::ApplyManifestEdit {
+                editing: None,
+                fields: std::array::from_fn(|index| {
+                    if index == 0 {
+                        "demo".to_string()
+                    } else {
+                        String::new()
+                    }
+                }),
+                include_prerelease: false,
+                pinned: false,
+                binary_only: false,
+            },
+        );
+        assert!(state.manifest_state.edit.is_none());
+        assert!(state.manifest_state.save_error.is_some());
+
+        let missing = std::path::PathBuf::from("/does/not/exist/aeris-t25-binary");
+        apply(
+            &mut state,
+            AppMessage::LaunchBinary {
+                path: missing.clone(),
+                package_key: "soar:demo@1.0".into(),
+            },
+        );
+        assert!(
+            state
+                .toasts
+                .last()
+                .unwrap()
+                .message
+                .starts_with(&format!("Failed to run {}: ", missing.display()))
+        );
+
         state.manifest_state.edit = None;
         let (watch_tx, watch_rx) = std::sync::mpsc::channel();
         watch_tx.send(()).unwrap();
@@ -3030,5 +3143,12 @@ mod tests {
             },
         );
         assert!(state.browse_state.selected_package.is_none());
+    }
+
+    /// The root view mounts the shell and the overlays in one element tree.
+    #[test]
+    fn root_view_mounts_shell_and_overlays() {
+        let state = AppState::default();
+        let _ = view(&state);
     }
 }

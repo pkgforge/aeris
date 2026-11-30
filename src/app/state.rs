@@ -830,6 +830,31 @@ pub enum AppMessage {
         /// The answer the person typed.
         answer: String,
     },
+    /// Apply the text typed into the open settings editor.
+    ApplySettingsEdit {
+        /// The value currently in the editor's input.
+        value: String,
+    },
+    /// Apply the staged values of the open manifest editor.
+    ApplyManifestEdit {
+        /// The original name when editing, or `None` when adding.
+        editing: Option<String>,
+        /// The twelve text inputs, in the order the modal shows them.
+        fields: [String; 12],
+        /// Whether prerelease assets may be chosen.
+        include_prerelease: bool,
+        /// Whether the installed package must not be updated away.
+        pinned: bool,
+        /// Whether only the package binary is kept.
+        binary_only: bool,
+    },
+    /// Launch one binary chosen in the run picker.
+    LaunchBinary {
+        /// The executable to start.
+        path: std::path::PathBuf,
+        /// The key under which the child process is tracked.
+        package_key: String,
+    },
     /// The person chose a destination in the navigation rail.
     SetView {
         /// The destination to show.
@@ -1096,7 +1121,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 46 AppMessage variants can be constructed with its payload.
+    /// Every one of the 49 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1316,6 +1341,20 @@ mod tests {
             AppMessage::QuestionAnswer {
                 answer: "yes".into(),
             },
+            AppMessage::ApplySettingsEdit {
+                value: "new".into(),
+            },
+            AppMessage::ApplyManifestEdit {
+                editing: None,
+                fields: std::array::from_fn(|_| String::new()),
+                include_prerelease: false,
+                pinned: false,
+                binary_only: false,
+            },
+            AppMessage::LaunchBinary {
+                path: std::path::PathBuf::from("/bin/demo"),
+                package_key: "soar:demo@1.0".into(),
+            },
             AppMessage::ManifestChanged,
             AppMessage::ReloadManifest,
             AppMessage::AdapterAvailability {
@@ -1331,7 +1370,7 @@ mod tests {
                 item: EscapeTarget::SettingsEdit,
             },
         ];
-        assert_eq!(messages.len(), 46);
+        assert_eq!(messages.len(), 49);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));
