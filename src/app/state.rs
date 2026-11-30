@@ -860,6 +860,11 @@ pub enum AppMessage {
         /// The destination to show.
         view: crate::config::View,
     },
+    /// Opens or closes the output panel for an operation.
+    ToggleOutput {
+        /// The progress key whose output is shown.
+        key: String,
+    },
     /// The person asked to switch between the user and system scopes.
     ToggleMode,
     /// The topmost dismissible item should be closed without an answer.
@@ -1129,7 +1134,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 53 AppMessage variants can be constructed with its payload.
+    /// Every one of the 54 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1378,11 +1383,14 @@ mod tests {
                 view: crate::config::View::Browse,
             },
             AppMessage::ToggleMode,
+            AppMessage::ToggleOutput {
+                key: "soar:pkg".into(),
+            },
             AppMessage::DismissEscape {
                 item: EscapeTarget::SettingsEdit,
             },
         ];
-        assert_eq!(messages.len(), 53);
+        assert_eq!(messages.len(), 54);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));

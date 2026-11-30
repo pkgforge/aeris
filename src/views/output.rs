@@ -1,0 +1,171 @@
+//! The panel that shows what a manager wrote while it worked.
+//!
+//! A card has room for one shortened line, which is enough to see that
+//! something is happening and not enough to read what it was. This keeps every
+//! line whole, and keeps them after the work ends so a failure can still be
+//! read back.
+
+use smudge::core::element::AnyElement;
+use smudge::core::style::px;
+use smudge::prelude::*;
+use smudge::text::{FontFamily, GenericFamily};
+use smudge::widgets::ScrollExt;
+
+use crate::app::{AppMessage, AppState, UiSignals};
+use crate::styles::{font_size, radius, spacing};
+
+/// Whether the output for an operation is worth offering at all.
+pub fn has_output(state: &AppState, key: &str) -> bool {
+    state
+        .output_log
+        .get(key)
+        .is_some_and(|lines| !lines.is_empty())
+}
+
+/// Whether the output panel for this operation is open.
+pub fn output_is_open(state: &AppState, key: &str) -> bool {
+    state.open_log.as_deref() == Some(key)
+}
+
+/// The label a card shows while it works, opening the output when present.
+pub fn status_pill(
+    state: &AppState,
+    signals: &UiSignals,
+    key: &str,
+    label_text: String,
+) -> AnyElement {
+    let pill = row()
+        .grow(1.0)
+        .padding(px(14.0))
+        .corner_radius(radius::MD)
+        .background(ColorToken::SURFACE)
+        .border(1.0)
+        .border_color(ColorToken::BORDER);
+
+    if !has_output(state, key) {
+        return pill
+            .child(label(label_text).text_size(font_size::SMALL))
+            .into_any();
+    }
+
+    let sender = state.ui_sender.clone();
+    let toggling = key.to_string();
+    let arrow = signals.output_open.clone();
+    let pill_key = key.to_string();
+    pill.on_press(move || {
+        if let Some(sender) = &sender {
+            let _ = sender.send(AppMessage::ToggleOutput {
+                key: toggling.clone(),
+            });
+        }
+    })
+    .child(label(label_text).text_size(font_size::SMALL))
+    .child(
+        label(move || {
+            if arrow.get().as_deref() == Some(pill_key.as_str()) {
+                "▴".to_string()
+            } else {
+                "▾".to_string()
+            }
+        })
+        .text_size(font_size::SMALL),
+    )
+    .into_any()
+}
+
+/// The open panel for one operation, titled with whose output it is.
+pub fn render_output_log(
+    state: &AppState,
+    signals: &UiSignals,
+    key: &str,
+    titled: &str,
+) -> impl IntoElement {
+    let sender = state.ui_sender.clone();
+    let closing = key.to_string();
+    let open = signals.output_open.clone();
+    let lines = signals.output_lines.clone();
+
+    let header = row()
+        .align_items(Align::Center)
+        .justify_content(Justify::SpaceBetween)
+        .width(pct(100.0))
+        .child(
+            label(titled.to_string())
+                .text_size(font_size::CAPTION)
+                .text_color(ColorToken::TEXT_MUTED),
+        )
+        .child(button("Hide").on_press(move || {
+            if let Some(sender) = &sender {
+                let _ = sender.send(AppMessage::ToggleOutput {
+                    key: closing.clone(),
+                });
+            }
+        }));
+
+    let body = label(move || lines.get().join("\n"))
+        .text_size(font_size::CAPTION)
+        .family(FontFamily::from(GenericFamily::Monospace));
+
+    let is_open = open.clone();
+    let panel_key = key.to_string();
+    let follow = RwSignal::new(true);
+    column()
+        .width(pct(100.0))
+        .padding(px(spacing::MD))
+        .corner_radius(radius::MD)
+        .border(1.0)
+        .border_color(ColorToken::BORDER)
+        .gap(Size {
+            width: spacing::XS,
+            height: spacing::XS,
+        })
+        .child(header)
+        .child(
+            scroll(body)
+                .follow_end(follow)
+                .max_height(px(180.0))
+                .hidden(move || is_open.get().as_deref() != Some(panel_key.as_str())),
+        )
+}
+
+#[cfg(test)]
+/// Tests for the output panel helpers.
+mod tests {
+    use super::*;
+
+    /// A missing output log has nothing to offer.
+    #[test]
+    fn has_output_is_false_when_the_log_is_empty() {
+        let state = AppState::default();
+        assert!(!has_output(&state, "soar:pkg"));
+    }
+
+    /// Appending more than five hundred lines drops the oldest.
+    #[test]
+    fn a_five_hundred_and_first_line_drops_the_first() {
+        let mut state = AppState::default();
+        let key = "soar:pkg";
+        for index in 0..=500 {
+            crate::app::apply(
+                &mut state,
+                AppMessage::ProgressStatus {
+                    adapter_id: "soar".into(),
+                    package_id: "pkg".into(),
+                    message: format!("line-{index}"),
+                },
+            );
+        }
+        let lines = state.output_log.get(key).expect("log exists");
+        assert_eq!(lines.len(), 500);
+        assert_eq!(lines.front().map(String::as_str), Some("line-1"));
+    }
+
+    /// The open key is compared exactly.
+    #[test]
+    fn output_is_open_matches_the_selected_key() {
+        let mut state = AppState::default();
+        state.open_log = Some("soar:pkg".into());
+        assert!(output_is_open(&state, "soar:pkg"));
+        assert!(!output_is_open(&state, "soar:other"));
+    }
+}

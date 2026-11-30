@@ -6,3 +6,5 @@
 pub mod dashboard;
 pub mod manifest;
 pub mod titlebar;
+
+pub mod output;

@@ -193,6 +193,10 @@ pub struct UiSignals {
     pub adapter_count: RwSignal<usize>,
     /// How many installed packages reported a problem.
     pub unhealthy_count: RwSignal<usize>,
+    /// The progress key whose output panel is open.
+    pub output_open: RwSignal<Option<String>>,
+    /// The lines of the currently selected output log.
+    pub output_lines: RwSignal<Vec<String>>,
     /// Last published question-open flag, set by `sync`.
     published_question_open: std::cell::Cell<bool>,
     /// Last published confirm-open flag, set by `sync`.
@@ -253,6 +257,15 @@ impl UiSignals {
                     .iter()
                     .filter(|p| !p.is_healthy)
                     .count(),
+            ),
+            output_open: RwSignal::new(state.open_log.clone()),
+            output_lines: RwSignal::new(
+                state
+                    .open_log
+                    .as_deref()
+                    .and_then(|key| state.output_log.get(key))
+                    .map(|lines| lines.iter().cloned().collect())
+                    .unwrap_or_default(),
             ),
             published_question_open: std::cell::Cell::new(state.question.is_some()),
             published_confirm_open: std::cell::Cell::new(state.confirm_dialog.is_some()),
@@ -323,6 +336,15 @@ impl UiSignals {
                 .iter()
                 .filter(|p| !p.is_healthy)
                 .count(),
+        );
+        self.output_open.set(state.open_log.clone());
+        self.output_lines.set(
+            state
+                .open_log
+                .as_deref()
+                .and_then(|key| state.output_log.get(key))
+                .map(|lines| lines.iter().cloned().collect())
+                .unwrap_or_default(),
         );
     }
 
@@ -1609,6 +1631,13 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                 && !state.updates_state.loading
             {
                 check_updates(state);
+            }
+        }
+        AppMessage::ToggleOutput { key } => {
+            if state.open_log.as_deref() == Some(key.as_str()) {
+                state.open_log = None;
+            } else {
+                state.open_log = Some(key);
             }
         }
         AppMessage::ToggleMode => toggle_mode(state),
