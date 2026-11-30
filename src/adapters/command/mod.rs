@@ -6,6 +6,8 @@
 //! leaving the window waiting on an answer it cannot give.
 
 pub mod manifest;
+pub mod output;
+pub mod version;
 
 /// What a manager that describes itself is asked to print its manifest.
 pub const DESCRIBE_ARGS: &[&str] = &["plugin-manifest"];

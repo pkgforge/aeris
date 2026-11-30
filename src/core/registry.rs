@@ -9,6 +9,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::adapters::command::manifest::{self, search_paths};
+use crate::adapters::command::version::at_least;
 
 /// The registry format this build reads.
 ///
@@ -126,43 +127,6 @@ pub struct PluginEntry {
     /// What the registry it was read from is called. Filled in on the way past.
     #[serde(skip)]
     pub source: String,
-}
-
-/// Compare alphanumeric segments, with text comparison where both do not parse as numbers.
-///
-/// Converges to `crate::adapters::command::version::at_least` at T12.
-fn version_at_least(have: &str, want: &str) -> bool {
-    let split = |s: &str| -> Vec<String> {
-        s.split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|part| !part.is_empty())
-            .map(|part| part.to_string())
-            .collect()
-    };
-
-    let have = split(have);
-    let want = split(want);
-
-    for index in 0..have.len().max(want.len()) {
-        let left = have.get(index);
-        let right = want.get(index);
-
-        let ordering = match (left, right) {
-            (Some(l), Some(r)) => match (l.parse::<u64>(), r.parse::<u64>()) {
-                (Ok(l), Ok(r)) => l.cmp(&r),
-                _ => l.cmp(r),
-            },
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (None, None) => std::cmp::Ordering::Equal,
-        };
-
-        match ordering {
-            std::cmp::Ordering::Equal => continue,
-            other => return other == std::cmp::Ordering::Greater,
-        }
-    }
-
-    true
 }
 
 /// Where a manifest fetched from the registry is kept, which is the same
@@ -374,7 +338,7 @@ pub fn update_for(entry: &PluginEntry) -> Option<String> {
 
     (!entry.version.is_empty()
         && entry.version != installed
-        && version_at_least(&entry.version, &installed))
+        && at_least(&entry.version, &installed))
     .then(|| entry.version.clone())
 }
 
