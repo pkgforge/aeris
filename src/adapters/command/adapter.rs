@@ -39,10 +39,15 @@ type Values = HashMap<String, String>;
 
 /// The CommandAdapter.
 pub struct CommandAdapter {
+    /// The manifest describing the manager's commands and fields.
     manifest: Arc<CommandManifest>,
+    /// The resolved user-scope program, when the command was found.
     user_program: Option<PathBuf>,
+    /// The resolved system-scope program, when the command was found.
     system_program: Option<PathBuf>,
+    /// The identity the manager reports about itself.
     info: AdapterInfo,
+    /// The operations the manager declared it supports.
     capabilities: Capabilities,
 }
 

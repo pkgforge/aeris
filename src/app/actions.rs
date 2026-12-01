@@ -1695,6 +1695,86 @@ pub fn switch_to_profile(state: &mut AppState, adapter_id: &str, profile_id: &st
     });
 }
 
+/// Turn one repository on or off through the manager that owns it.
+///
+/// The work runs on the shared runtime and the repositories are reloaded when
+/// it ends, so the card reflects what the manager actually did. A failure is
+/// reported as a toast rather than left for the person to guess.
+pub fn toggle_repo_enabled(
+    state: &mut AppState,
+    adapter_id: &str,
+    name: &str,
+    enabled: bool,
+    mode: PackageMode,
+) {
+    let Some(adapter) = state.adapter_manager.get_adapter(adapter_id) else {
+        return;
+    };
+    let name = name.to_string();
+    let id = adapter_id.to_string();
+    let ui_sender = state.ui_sender.clone();
+    tokio_spawn(async move {
+        let result = adapter.set_repo_enabled(&name, enabled, mode).await;
+        if let Err(error) = result {
+            send(
+                &ui_sender,
+                AppMessage::Toast {
+                    level: ToastLevel::Error,
+                    message: format!("Failed to toggle repo: {error}"),
+                },
+            );
+        }
+        send(
+            &ui_sender,
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::Repo(id),
+            },
+        );
+    });
+    state
+        .adapter_view
+        .repos_loading
+        .insert(adapter_id.to_string(), true);
+}
+
+/// Synchronise one repository through the manager that owns it.
+///
+/// The sync flag is set before the worker starts so the card can name the work
+/// in flight; the pump clears it and reloads the repositories when the worker
+/// ends. A sync of one repository uses the manager's own sync operation.
+pub fn sync_repo(state: &mut AppState, adapter_id: &str, name: &str) {
+    let Some(adapter) = state.adapter_manager.get_adapter(adapter_id) else {
+        return;
+    };
+    if state.adapter_view.syncing.is_some() {
+        return;
+    }
+    state.adapter_view.syncing = Some(name.to_string());
+    let id = adapter_id.to_string();
+    let ui_sender = state.ui_sender.clone();
+    tokio_spawn(async move {
+        match adapter.sync(None).await {
+            Ok(_) => log::info!("Synced {id}"),
+            Err(error) => {
+                send(
+                    &ui_sender,
+                    AppMessage::ReposSynced {
+                        adapter_id: id.clone(),
+                        repos: Vec::new(),
+                        error: Some(format!("{error}")),
+                    },
+                );
+            }
+        }
+        send(
+            &ui_sender,
+            AppMessage::WorkFinished {
+                scope: crate::app::WorkScope::Sync,
+            },
+        );
+    });
+}
+
 /// Compare the manifest with what the managers hold.
 ///
 /// The path comes from the active manager and is sent with the diff so the

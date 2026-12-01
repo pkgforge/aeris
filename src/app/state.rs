@@ -317,6 +317,8 @@ pub struct AdapterViewState {
     pub profiles_error: HashMap<String, String>,
     /// The profile being switched to, if any.
     pub switching_profile: Option<String>,
+    /// The managers that have a manifest but cannot be used, with the reason.
+    pub unavailable: Vec<(crate::core::adapter::AdapterInfo, String)>,
 }
 
 /// A manager waiting on an answer, and the way to give it one.
@@ -1127,6 +1129,72 @@ pub enum AppMessage {
         /// Whether a folder is wanted rather than a file.
         folder: bool,
     },
+    /// The Adapters page was opened and asked for its first load.
+    ///
+    /// The page never calls a manager itself. This message asks the pump to
+    /// load repositories, consider the registry and find unusable adapters.
+    AdaptersAutoLoad,
+    /// A manager with profiles was shown and asked for its profile list.
+    LoadProfiles {
+        /// The manager whose profiles should be read.
+        adapter_id: String,
+    },
+    /// The Adapters Fetch Plugins button was pressed.
+    FetchPlugins,
+    /// The Adapters Refresh button for repositories was pressed.
+    ReloadRepos,
+    /// One adapter's Enabled or Disabled button was pressed.
+    ToggleAdapterAvailability {
+        /// The manager whose availability changed.
+        adapter_id: String,
+        /// Whether the manager should now be enabled.
+        enabled: bool,
+    },
+    /// The Adapters page asked to remove one registered manager.
+    RemovePlugin {
+        /// The manager to unregister.
+        adapter_id: String,
+    },
+    /// The Adapters page asked to forget a plugin that never worked.
+    ForgetAdapter {
+        /// The manager whose on-disk manifest should be removed.
+        adapter_id: String,
+    },
+    /// The Adapters page asked to try a manager whose command was missing.
+    RetryAdapter {
+        /// The manager to try again.
+        adapter_id: String,
+    },
+    /// An Available Plugins card's Install button was pressed.
+    InstallPlugin {
+        /// The registry entry to download and register.
+        entry: crate::core::registry::PluginEntry,
+    },
+    /// One repository card's Enable or Disable button was pressed.
+    ToggleRepoEnabled {
+        /// The manager that owns the repository.
+        adapter_id: String,
+        /// The repository's name.
+        name: String,
+        /// Whether the repository should now be read.
+        enabled: bool,
+        /// The scope the repository belongs to.
+        mode: PackageMode,
+    },
+    /// One repository card's Sync button was pressed.
+    SyncRepo {
+        /// The manager that owns the repository.
+        adapter_id: String,
+        /// The repository to synchronise.
+        name: String,
+    },
+    /// An inactive profile row was pressed.
+    SwitchProfile {
+        /// The manager that owns the profile.
+        adapter_id: String,
+        /// The profile to make active.
+        profile_id: String,
+    },
 }
 
 impl From<ProgressEvent> for AppMessage {
@@ -1249,6 +1317,7 @@ mod tests {
             profiles_loading: HashMap::new(),
             profiles_error: HashMap::new(),
             switching_profile: None,
+            unavailable: Vec::new(),
         };
         assert_eq!(state.registry_count, 2);
         assert_eq!(state.repos_version, 6);
@@ -1365,7 +1434,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 108 AppMessage variants can be constructed with its payload.
+    /// Every one of the 120 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1811,8 +1880,53 @@ mod tests {
                 value: "/tmp/cache".into(),
             },
             AppMessage::PickModalPath { folder: true },
+            AppMessage::AdaptersAutoLoad,
+            AppMessage::LoadProfiles {
+                adapter_id: "soar".into(),
+            },
+            AppMessage::FetchPlugins,
+            AppMessage::ReloadRepos,
+            AppMessage::ToggleAdapterAvailability {
+                adapter_id: "soar".into(),
+                enabled: true,
+            },
+            AppMessage::RemovePlugin {
+                adapter_id: "demo".into(),
+            },
+            AppMessage::ForgetAdapter {
+                adapter_id: "demo".into(),
+            },
+            AppMessage::RetryAdapter {
+                adapter_id: "soar".into(),
+            },
+            AppMessage::InstallPlugin {
+                entry: crate::core::registry::PluginEntry {
+                    id: "demo".into(),
+                    name: "Demo".into(),
+                    version: "1".into(),
+                    description: "a plugin".into(),
+                    manifest_url: "https://example.invalid/demo.toml".into(),
+                    manifest_checksum_sha256: String::new(),
+                    repo_url: String::new(),
+                    source: "pkgforge".into(),
+                },
+            },
+            AppMessage::ToggleRepoEnabled {
+                adapter_id: "soar".into(),
+                name: "stable".into(),
+                enabled: true,
+                mode: PackageMode::User,
+            },
+            AppMessage::SyncRepo {
+                adapter_id: "soar".into(),
+                name: "stable".into(),
+            },
+            AppMessage::SwitchProfile {
+                adapter_id: "soar".into(),
+                profile_id: "gaming".into(),
+            },
         ];
-        assert_eq!(messages.len(), 108);
+        assert_eq!(messages.len(), 120);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));

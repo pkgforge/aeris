@@ -2,9 +2,9 @@
 //!
 //! The shell owns the frame around the seven pages. It reads the state it is
 //! given and builds elements; anything that has to change the state goes
-//! through the UI sender carried in that state. The seven page helpers are
-//! placeholders until the view tasks replace them; the header mounts the
-//! title bar's window controls and starts a window drag from its own press.
+//! through the UI sender carried in that state. Each of the seven page
+//! helpers is a real view; the header mounts the title bar's window controls
+//! and starts a window drag from its own press.
 
 use smudge::core::input::{Handled, Key};
 use smudge::prelude::*;
@@ -220,9 +220,8 @@ fn header(state: &AppState, signals: &UiSignals) -> impl IntoElement {
 
 /// Builds the page area for the destination currently selected.
 ///
-/// Each stub arm renders an empty panel named for its destination. T28 has
-/// replaced the Dashboard arm with the real page; the view tasks replace the
-/// rest one at a time until T65 mounts all seven real pages.
+/// Each arm mounts its real view inside a panel that is hidden unless the
+/// matching destination is selected. T62 mounted the last one, Adapters.
 fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
     let dashboard = signals.current_view.clone();
     let browse = signals.current_view.clone();
@@ -253,10 +252,13 @@ fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
                 .hidden(move || updates.get() != View::Updates)
                 .child(crate::views::updates::render_updates(state, signals)),
         )
-        .child(show(
-            move || adapters.get() == View::AdapterInfo,
-            placeholder_adapter_info,
-        ))
+        .child(
+            panel()
+                .hidden(move || adapters.get() != View::AdapterInfo)
+                .child(crate::views::adapter_info::render_adapter_info(
+                    state, signals,
+                )),
+        )
         .child(
             panel()
                 .hidden(move || manifest.get() != View::Manifest)
@@ -267,13 +269,6 @@ fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
                 .hidden(move || settings.get() != View::Settings)
                 .child(crate::views::settings::render_settings(state, signals)),
         )
-        .into_any()
-}
-
-/// Renders the empty Adapters page.
-fn placeholder_adapter_info() -> AnyElement {
-    panel()
-        .child(label(View::AdapterInfo.to_string()))
         .into_any()
 }
 
@@ -670,11 +665,11 @@ mod tests {
         assert!(!context.browse_detail);
     }
 
-    /// The dispatch holds one stub arm after T34 mounts the Manifest page.
+    /// The dispatch holds no stub arms now that every page is mounted.
     #[test]
-    fn dispatch_has_one_stub_arm() {
+    fn dispatch_has_no_stub_arms() {
         let marker = concat!("fn ", "placeholder_");
-        assert_eq!(include_str!("shell.rs").matches(marker).count(), 1);
+        assert_eq!(include_str!("shell.rs").matches(marker).count(), 0);
     }
 
     /// The shell builds from a default state without touching a manager.

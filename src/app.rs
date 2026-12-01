@@ -328,6 +328,40 @@ pub struct UiSignals {
     pub installed_scope_note: RwSignal<Option<String>>,
     /// Whether a repository sync is in flight.
     pub syncing: RwSignal<bool>,
+    /// The repositories of each manager, as the Adapters cards show them.
+    pub adapter_repos: RwSignal<Vec<(String, Vec<RepoInfo>)>>,
+    /// The managers whose repositories are loading, as the Adapters page shows.
+    pub adapter_repos_loading: RwSignal<Vec<String>>,
+    /// Why a manager's repository load failed, when it did.
+    pub adapter_repos_error: RwSignal<Vec<(String, String)>>,
+    /// The profiles of each manager, as the Adapters cards show them.
+    pub adapter_profiles: RwSignal<Vec<(String, Vec<crate::core::profile::Profile>)>>,
+    /// The managers whose profiles are loading, as the Adapters page shows.
+    pub adapter_profiles_loading: RwSignal<Vec<String>>,
+    /// Why a manager's profile load failed, when it did.
+    pub adapter_profiles_error: RwSignal<Vec<(String, String)>>,
+    /// The profile being switched to, if any.
+    pub switching_profile: RwSignal<Option<String>>,
+    /// The repository being synced, when one is in flight.
+    pub repo_syncing: RwSignal<Option<String>>,
+    /// Why a repository sync failed, when it did.
+    pub repo_sync_error: RwSignal<Option<String>>,
+    /// The plugins offered by the registries, as the Adapters page shows them.
+    pub registry_plugins: RwSignal<Vec<crate::core::registry::PluginEntry>>,
+    /// Whether a registry listing is in flight.
+    pub registry_loading: RwSignal<bool>,
+    /// Why the registry listing failed, when it did.
+    pub registry_error: RwSignal<Option<String>>,
+    /// The number of registries the listing was drawn from.
+    pub registry_count: RwSignal<usize>,
+    /// The plugin being installed, if any.
+    pub installing_plugin: RwSignal<Option<String>>,
+    /// The managers with a manifest that cannot be used, and the reasons.
+    pub unavailable_adapters: RwSignal<Vec<(crate::core::adapter::AdapterInfo, String)>>,
+    /// The registered managers and their enable flags, as the Adapters list shows.
+    pub adapter_cards: RwSignal<Vec<(crate::core::adapter::AdapterInfo, bool)>>,
+    /// Whether each unusable manager is enabled, keyed by its id.
+    pub unusable_enabled: RwSignal<Vec<(String, bool)>>,
     /// Whether an update check is in flight.
     pub updates_loading: RwSignal<bool>,
     /// The text typed into the answer field, shared with the state.
@@ -483,6 +517,41 @@ impl UiSignals {
             installed_error: RwSignal::new(state.installed_state.error.clone()),
             installed_scope_note: RwSignal::new(installed_scope_note(state)),
             syncing: RwSignal::new(state.adapter_view.syncing.is_some()),
+            adapter_repos: RwSignal::new(sorted_map(&state.adapter_view.repos_by_adapter)),
+            adapter_repos_loading: RwSignal::new(sorted_keys(
+                &state
+                    .adapter_view
+                    .repos_loading
+                    .iter()
+                    .filter(|(_, loading)| **loading)
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+            )),
+            adapter_repos_error: RwSignal::new(sorted_error_map(&state.adapter_view.repos_error)),
+            adapter_profiles: RwSignal::new(sorted_map(&state.adapter_view.profiles_by_adapter)),
+            adapter_profiles_loading: RwSignal::new(sorted_keys(
+                &state
+                    .adapter_view
+                    .profiles_loading
+                    .iter()
+                    .filter(|(_, loading)| **loading)
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+            )),
+            adapter_profiles_error: RwSignal::new(sorted_error_map(
+                &state.adapter_view.profiles_error,
+            )),
+            switching_profile: RwSignal::new(state.adapter_view.switching_profile.clone()),
+            repo_syncing: RwSignal::new(state.adapter_view.syncing.clone()),
+            repo_sync_error: RwSignal::new(state.adapter_view.sync_error.clone()),
+            registry_plugins: RwSignal::new(state.adapter_view.registry_plugins.clone()),
+            registry_loading: RwSignal::new(state.adapter_view.registry_loading),
+            registry_error: RwSignal::new(state.adapter_view.registry_error.clone()),
+            registry_count: RwSignal::new(state.adapter_view.registry_count),
+            installing_plugin: RwSignal::new(state.adapter_view.installing_plugin.clone()),
+            unavailable_adapters: RwSignal::new(state.adapter_view.unavailable.clone()),
+            adapter_cards: RwSignal::new(adapter_cards(state)),
+            unusable_enabled: RwSignal::new(unusable_enabled(state)),
             updates_loading: RwSignal::new(state.updates_state.loading),
             answer_input: state.answer_input.clone(),
             manifest_status: RwSignal::new(manifest_status_text(&state.manifest_state.status)),
@@ -661,6 +730,50 @@ impl UiSignals {
             .set(state.installed_state.error.clone());
         self.installed_scope_note.set(installed_scope_note(state));
         self.syncing.set(state.adapter_view.syncing.is_some());
+        self.adapter_repos
+            .set(sorted_map(&state.adapter_view.repos_by_adapter));
+        self.adapter_repos_loading.set(sorted_keys(
+            &state
+                .adapter_view
+                .repos_loading
+                .iter()
+                .filter(|(_, loading)| **loading)
+                .map(|(id, _)| id.clone())
+                .collect(),
+        ));
+        self.adapter_repos_error
+            .set(sorted_error_map(&state.adapter_view.repos_error));
+        self.adapter_profiles
+            .set(sorted_map(&state.adapter_view.profiles_by_adapter));
+        self.adapter_profiles_loading.set(sorted_keys(
+            &state
+                .adapter_view
+                .profiles_loading
+                .iter()
+                .filter(|(_, loading)| **loading)
+                .map(|(id, _)| id.clone())
+                .collect(),
+        ));
+        self.adapter_profiles_error
+            .set(sorted_error_map(&state.adapter_view.profiles_error));
+        self.switching_profile
+            .set(state.adapter_view.switching_profile.clone());
+        self.repo_syncing.set(state.adapter_view.syncing.clone());
+        self.repo_sync_error
+            .set(state.adapter_view.sync_error.clone());
+        self.registry_plugins
+            .set(state.adapter_view.registry_plugins.clone());
+        self.registry_loading
+            .set(state.adapter_view.registry_loading);
+        self.registry_error
+            .set(state.adapter_view.registry_error.clone());
+        self.registry_count.set(state.adapter_view.registry_count);
+        self.installing_plugin
+            .set(state.adapter_view.installing_plugin.clone());
+        self.unavailable_adapters
+            .set(state.adapter_view.unavailable.clone());
+        self.adapter_cards.set(adapter_cards(state));
+        self.unusable_enabled.set(unusable_enabled(state));
         self.updates_loading.set(state.updates_state.loading);
         self.manifest_status
             .set(manifest_status_text(&state.manifest_state.status));
@@ -965,6 +1078,45 @@ fn sorted_keys(selected: &HashSet<String>) -> Vec<String> {
     let mut keys: Vec<String> = selected.iter().cloned().collect();
     keys.sort();
     keys
+}
+
+/// Copies a manager-keyed list into a sorted vector for the Adapters mirrors.
+fn sorted_map<V: Clone>(values: &HashMap<String, V>) -> Vec<(String, V)> {
+    let mut rows: Vec<(String, V)> = values
+        .iter()
+        .map(|(id, value)| (id.clone(), value.clone()))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+/// Copies a manager-keyed error map into a sorted vector for Adapters.
+fn sorted_error_map(values: &HashMap<String, String>) -> Vec<(String, String)> {
+    sorted_map(values)
+}
+
+/// Lists the registered managers and their live enable flags for the Adapters cards.
+fn adapter_cards(state: &AppState) -> Vec<(crate::core::adapter::AdapterInfo, bool)> {
+    let mut cards = state.adapter_manager.list_adapters_with_status();
+    cards.sort_by(|(a, _), (b, _)| b.is_builtin.cmp(&a.is_builtin));
+    cards
+}
+
+/// Lists the live enable flags of the unusable managers, keyed by id.
+///
+/// A manager that cannot run still has a real enable state: a person may have
+/// turned it off, which is a choice rather than a missing command. The card
+/// reads this mirror so it does not mistake a disabled manager for a broken
+/// one, and repaints when the flag changes.
+fn unusable_enabled(state: &AppState) -> Vec<(String, bool)> {
+    let mut rows: Vec<(String, bool)> = state
+        .adapter_view
+        .unavailable
+        .iter()
+        .map(|(info, _)| (info.id.clone(), state.adapter_manager.is_enabled(&info.id)))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
 }
 
 /// Copies the loaded detail into a cloneable form for the Browse panel.
@@ -2580,6 +2732,69 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                 let _ = sender.send(AppMessage::FillSettingsEdit { value: path });
             }
         }
+        AppMessage::AdaptersAutoLoad => {
+            if !state.adapter_view.registry_considered {
+                actions::load_repos(state);
+            }
+            actions::consider_registry(state);
+            state.adapter_view.unavailable = actions::load_unusable_adapters(state);
+        }
+        AppMessage::LoadProfiles { adapter_id } => actions::load_profiles(state, &adapter_id),
+        AppMessage::FetchPlugins => actions::fetch_registry(state),
+        AppMessage::ReloadRepos => actions::load_repos(state),
+        AppMessage::ToggleAdapterAvailability {
+            adapter_id,
+            enabled,
+        } => {
+            state
+                .adapter_manager
+                .set_adapter_enabled(&adapter_id, enabled);
+            state
+                .aeris_config
+                .set_adapter_disabled(&adapter_id, !enabled);
+            if state.aeris_config.save().is_err() {
+                add_toast(
+                    state,
+                    ToastLevel::Error,
+                    format!("Could not save the disabled adapters to disk"),
+                );
+            }
+        }
+        AppMessage::RemovePlugin { adapter_id } => {
+            state.adapter_manager.unregister(&adapter_id);
+            match registry::remove_plugin(&adapter_id) {
+                Ok(()) => add_toast(
+                    state,
+                    ToastLevel::Success,
+                    format!("Removed plugin {adapter_id}"),
+                ),
+                Err(error) => add_toast(
+                    state,
+                    ToastLevel::Error,
+                    format!("Failed to remove plugin files: {error}"),
+                ),
+            }
+        }
+        AppMessage::ForgetAdapter { adapter_id } => {
+            actions::forget_adapter(state, adapter_id);
+            state.adapter_view.unavailable = actions::load_unusable_adapters(state);
+        }
+        AppMessage::RetryAdapter { adapter_id } => {
+            actions::retry_adapter(state, adapter_id);
+            state.adapter_view.unavailable = actions::load_unusable_adapters(state);
+        }
+        AppMessage::InstallPlugin { entry } => actions::install_plugin(state, entry),
+        AppMessage::ToggleRepoEnabled {
+            adapter_id,
+            name,
+            enabled,
+            mode,
+        } => actions::toggle_repo_enabled(state, &adapter_id, &name, enabled, mode),
+        AppMessage::SyncRepo { adapter_id, name } => actions::sync_repo(state, &adapter_id, &name),
+        AppMessage::SwitchProfile {
+            adapter_id,
+            profile_id,
+        } => actions::switch_to_profile(state, &adapter_id, &profile_id),
     }
     expire_toasts(state);
 }

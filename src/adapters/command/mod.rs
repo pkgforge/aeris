@@ -5,6 +5,7 @@
 //! every run, so a manager that prompts sees the end of input rather than
 //! leaving the window waiting on an answer it cannot give.
 
+/// The command adapter that drives a manager from its manifest.
 pub mod adapter;
 pub mod manifest;
 pub mod output;
