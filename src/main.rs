@@ -3,6 +3,7 @@
 mod adapters;
 mod app;
 mod assets;
+mod components;
 mod config;
 mod core;
 mod manifest_file;
