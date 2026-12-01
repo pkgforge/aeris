@@ -643,6 +643,7 @@ pub fn load_package_detail(state: &mut AppState, package: Package) {
         None => return,
     };
     if !adapter.capabilities().has_package_detail {
+        state.browse_state.detail_request_id = state.browse_state.detail_request_id.wrapping_add(1);
         state.browse_state.selected_detail = None;
         state.browse_state.detail_loading = false;
         state.browse_state.detail_error = Some(format!(

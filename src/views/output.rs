@@ -5,7 +5,9 @@
 //! line whole, and keeps them after the work ends so a failure can still be
 //! read back.
 
+use smudge::core::channel::UiSender;
 use smudge::core::element::AnyElement;
+use smudge::core::reactive::RwSignal;
 use smudge::core::style::px;
 use smudge::prelude::*;
 use smudge::text::{FontFamily, GenericFamily};
@@ -34,6 +36,23 @@ pub fn status_pill(
     key: &str,
     label_text: String,
 ) -> AnyElement {
+    status_pill_owned(
+        state.ui_sender.clone(),
+        signals.output_open.clone(),
+        has_output(state, key),
+        key,
+        label_text,
+    )
+}
+
+/// Builds a status pill from owned mirrors, for rows built after the page.
+pub fn status_pill_owned(
+    sender: Option<UiSender<AppMessage>>,
+    arrow: RwSignal<Option<String>>,
+    has_output: bool,
+    key: &str,
+    label_text: String,
+) -> AnyElement {
     let pill = row()
         .grow(1.0)
         .padding(px(14.0))
@@ -42,15 +61,13 @@ pub fn status_pill(
         .border(1.0)
         .border_color(ColorToken::BORDER);
 
-    if !has_output(state, key) {
+    if !has_output {
         return pill
             .child(label(label_text).text_size(font_size::SMALL))
             .into_any();
     }
 
-    let sender = state.ui_sender.clone();
     let toggling = key.to_string();
-    let arrow = signals.output_open.clone();
     let pill_key = key.to_string();
     pill.on_press(move || {
         if let Some(sender) = &sender {
@@ -80,11 +97,24 @@ pub fn render_output_log(
     key: &str,
     titled: &str,
 ) -> impl IntoElement {
-    let sender = state.ui_sender.clone();
-    let closing = key.to_string();
-    let open = signals.output_open.clone();
-    let lines = signals.output_lines.clone();
+    render_output_log_owned(
+        state.ui_sender.clone(),
+        signals.output_open.clone(),
+        signals.output_lines.clone(),
+        key,
+        titled,
+    )
+}
 
+/// Builds an output panel from owned mirrors, for rows built after the page.
+pub fn render_output_log_owned(
+    sender: Option<UiSender<AppMessage>>,
+    open: RwSignal<Option<String>>,
+    lines: RwSignal<Vec<String>>,
+    key: &str,
+    titled: &str,
+) -> impl IntoElement {
+    let closing = key.to_string();
     let header = row()
         .align_items(Align::Center)
         .justify_content(Justify::SpaceBetween)

@@ -238,10 +238,11 @@ fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
                 .hidden(move || dashboard_hidden.get() != View::Dashboard)
                 .child(crate::views::dashboard::render_dashboard(state, signals)),
         )
-        .child(show(
-            move || browse.get() == View::Browse,
-            placeholder_browse,
-        ))
+        .child(
+            panel()
+                .hidden(move || browse.get() != View::Browse)
+                .child(crate::views::browse::render_browse(state, signals)),
+        )
         .child(show(
             move || installed.get() == View::Installed,
             placeholder_installed,
@@ -263,11 +264,6 @@ fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
             placeholder_settings,
         ))
         .into_any()
-}
-
-/// Renders the empty Browse page.
-fn placeholder_browse() -> AnyElement {
-    panel().child(label(View::Browse.to_string())).into_any()
 }
 
 /// Renders the empty Installed page.
@@ -690,11 +686,11 @@ mod tests {
         assert!(!context.browse_detail);
     }
 
-    /// The dispatch holds six stub arms after T28 mounts the real Dashboard.
+    /// The dispatch holds five stub arms after T28 and T29 mount real pages.
     #[test]
     fn dispatch_has_six_stub_arms() {
         let marker = concat!("fn ", "placeholder_");
-        assert_eq!(include_str!("shell.rs").matches(marker).count(), 6);
+        assert_eq!(include_str!("shell.rs").matches(marker).count(), 5);
     }
 
     /// The shell builds from a default state without touching a manager.

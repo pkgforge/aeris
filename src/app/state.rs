@@ -888,6 +888,52 @@ pub enum AppMessage {
         /// The reason it cannot be reached, when it cannot.
         reason: Option<String>,
     },
+    /// The search box was edited and the managers must be asked again.
+    SearchEdited {
+        /// The text now in the search box.
+        query: String,
+    },
+    /// The search box was cleared, abandoning any search in flight.
+    SearchAbandoned,
+    /// A Browse manager chip was pressed.
+    ToggleBrowseManager {
+        /// The manager whose chip was pressed.
+        adapter_id: String,
+    },
+    /// A Browse selection checkbox was pressed.
+    ToggleBrowseSelection {
+        /// The package key whose selection is toggled.
+        key: String,
+    },
+    /// A Browse card's detail panel was opened from its name.
+    BrowseDetail {
+        /// The name of the package whose detail was asked for.
+        name: String,
+    },
+    /// A Browse card's Install button was pressed.
+    BrowseInstall {
+        /// The name of the package to install.
+        name: String,
+    },
+    /// The Browse batch install was confirmed.
+    ConfirmBatchInstall {
+        /// How many packages are selected.
+        count: usize,
+    },
+    /// The Browse install-error banner was dismissed.
+    DismissInstallError,
+    /// A result card came into view and wants its icon fetched.
+    WantIcons {
+        /// The managers and names of the packages on show.
+        packages: Vec<(String, String)>,
+    },
+    /// A queued icon finished fetching, successfully or not.
+    IconFetched {
+        /// The application whose icon was fetched.
+        application: String,
+        /// Where the icon was saved, or why it could not be fetched.
+        result: Result<std::path::PathBuf, String>,
+    },
     /// The dashboard asked for its first load of installed and updates.
     DashboardAutoLoad,
     /// The dashboard's Refresh action asked to reload the installed list.
@@ -1134,7 +1180,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 54 AppMessage variants can be constructed with its payload.
+    /// Every one of the 64 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1382,6 +1428,31 @@ mod tests {
             AppMessage::SetView {
                 view: crate::config::View::Browse,
             },
+            AppMessage::SearchEdited {
+                query: "demo".into(),
+            },
+            AppMessage::SearchAbandoned,
+            AppMessage::ToggleBrowseManager {
+                adapter_id: "soar".into(),
+            },
+            AppMessage::ToggleBrowseSelection {
+                key: "soar:demo".into(),
+            },
+            AppMessage::BrowseDetail {
+                name: "demo".into(),
+            },
+            AppMessage::BrowseInstall {
+                name: "demo".into(),
+            },
+            AppMessage::ConfirmBatchInstall { count: 2 },
+            AppMessage::DismissInstallError,
+            AppMessage::WantIcons {
+                packages: vec![("soar".into(), "demo".into())],
+            },
+            AppMessage::IconFetched {
+                application: "demo".into(),
+                result: Ok(std::path::PathBuf::from("/tmp/demo.svg")),
+            },
             AppMessage::ToggleMode,
             AppMessage::ToggleOutput {
                 key: "soar:pkg".into(),
@@ -1390,7 +1461,7 @@ mod tests {
                 item: EscapeTarget::SettingsEdit,
             },
         ];
-        assert_eq!(messages.len(), 54);
+        assert_eq!(messages.len(), 64);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));

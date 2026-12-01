@@ -32,7 +32,7 @@ pub use state::{
 };
 
 use smudge::core::channel::UiSender;
-use smudge::core::reactive::{Get, RwSignal, Set};
+use smudge::core::reactive::{Get, Read, RwSignal, Set};
 
 use crate::adapters::command::{CommandAdapter, DESCRIBE_ARGS};
 use crate::core::adapter::{Adapter, AdapterError, ProgressEvent, progress_key};
@@ -44,12 +44,22 @@ use crate::views::manifest::{
 };
 
 /// A compact, cloneable mirror of one package used by reactive progress views.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PackageLine {
     /// The package name shown in the progress row.
     pub name: String,
     /// The status label shown beside the name.
     pub status: String,
+    /// The id of the manager that offers the package.
+    pub adapter_id: String,
+    /// The manager's id for the package, used in selection and progress keys.
+    pub package_id: String,
+    /// The download size in bytes, when the manager reported one.
+    pub size: Option<u64>,
+    /// Where the package's icon was found, when it was found.
+    pub icon_path: Option<String>,
+    /// Whether the package is being installed.
+    pub installing: bool,
 }
 
 /// A compact, cloneable snapshot of the active operation's label.
@@ -72,6 +82,31 @@ pub struct BatchLine {
     pub total: u32,
     /// How many completed packages failed.
     pub failed: u32,
+}
+
+/// A compact, cloneable snapshot of the detail a Browse card shows.
+#[derive(Debug, Clone, Default)]
+pub struct BrowseDetailLine {
+    /// What the package is built as, when the manager said.
+    pub pkg_type: Option<String>,
+    /// The version the manager reported for the package.
+    pub version: String,
+    /// The description when the listing did not carry one.
+    pub description: Option<String>,
+    /// The home page when the listing did not carry one.
+    pub homepage: Option<String>,
+    /// The licence when the listing did not carry one.
+    pub license: Option<String>,
+    /// The download size in bytes.
+    pub size: Option<u64>,
+    /// The category when the listing did not carry one.
+    pub category: Option<String>,
+    /// The tags attached to the package.
+    pub tags: Vec<String>,
+    /// When the package was built, as the manager wrote it.
+    pub build_date: Option<String>,
+    /// Whatever else the manager reported, labelled as it asked.
+    pub extra: Vec<(String, String)>,
 }
 
 /// A compact, cloneable snapshot of one transient message.
@@ -125,6 +160,8 @@ pub struct SettingsEditLine {
 /// writes both after each tick.
 #[derive(Clone)]
 pub struct UiSignals {
+    /// The text typed into the Browse search box.
+    pub browse_query: RwSignal<String>,
     /// The destination currently shown.
     pub current_view: RwSignal<View>,
     /// The theme the person chose.
@@ -173,6 +210,8 @@ pub struct UiSignals {
     pub browse_detail_open: RwSignal<bool>,
     /// The packages and counts the shell reports from Browse.
     pub browse_results: RwSignal<Vec<PackageLine>>,
+    /// The Browse per-card install progress rows.
+    pub browse_progress: RwSignal<Vec<PackageLine>>,
     /// The packages and counts the shell reports from Installed.
     pub installed_packages: RwSignal<Vec<PackageLine>>,
     /// The updates the shell reports.
@@ -193,6 +232,22 @@ pub struct UiSignals {
     pub adapter_count: RwSignal<usize>,
     /// How many installed packages reported a problem.
     pub unhealthy_count: RwSignal<usize>,
+    /// The package whose Browse detail panel is open.
+    pub browse_detail_package: RwSignal<Option<PackageLine>>,
+    /// What a Browse card's detail lookup added, when one has answered.
+    pub browse_detail: RwSignal<Option<BrowseDetailLine>>,
+    /// Why the most recent search failed, when it did.
+    pub browse_error: RwSignal<Option<String>>,
+    /// Why the most recent install from Browse failed, when it did.
+    pub browse_install_error: RwSignal<Option<String>>,
+    /// The manager ids the Browse search is narrowed to.
+    pub browse_manager_filter: RwSignal<Vec<String>>,
+    /// Why the most recent detail lookup failed, when it did.
+    pub browse_detail_error: RwSignal<Option<String>>,
+    /// Whether a detail lookup is in flight.
+    pub browse_detail_loading: RwSignal<bool>,
+    /// Whether a search has been run at all in this window.
+    pub browse_has_searched: RwSignal<bool>,
     /// The progress key whose output panel is open.
     pub output_open: RwSignal<Option<String>>,
     /// The lines of the currently selected output log.
@@ -217,6 +272,7 @@ impl UiSignals {
     /// binding reads the startup value before the first message arrives.
     pub fn from_state(state: &AppState) -> Self {
         Self {
+            browse_query: state.search_input.clone(),
             current_view: RwSignal::new(state.current_view),
             selected_theme: RwSignal::new(state.selected_theme),
             current_mode: RwSignal::new(state.current_mode),
@@ -240,7 +296,22 @@ impl UiSignals {
             browse_selection: RwSignal::new(sorted_keys(&state.browse_state.selected)),
             installed_selection: RwSignal::new(sorted_keys(&state.installed_state.selected)),
             browse_detail_open: RwSignal::new(state.browse_state.selected_package.is_some()),
+            browse_detail_package: RwSignal::new(state.browse_state.selected_package.as_ref().map(
+                |p| PackageLine {
+                    name: p.name.clone(),
+                    status: p.adapter_id.clone(),
+                    ..PackageLine::default()
+                },
+            )),
+            browse_detail: RwSignal::new(browse_detail_line(&state.browse_state)),
+            browse_error: RwSignal::new(state.browse_state.error.clone()),
+            browse_install_error: RwSignal::new(state.browse_state.install_error.clone()),
+            browse_manager_filter: RwSignal::new(sorted_keys(&state.browse_state.manager_filter)),
+            browse_detail_error: RwSignal::new(state.browse_state.detail_error.clone()),
+            browse_detail_loading: RwSignal::new(state.browse_state.detail_loading),
+            browse_has_searched: RwSignal::new(state.browse_state.has_searched),
             browse_results: RwSignal::new(browse_lines(state)),
+            browse_progress: RwSignal::new(browse_progress_lines(state)),
             installed_packages: RwSignal::new(installed_lines(state)),
             updates: RwSignal::new(update_lines(state)),
             browse_loading: RwSignal::new(state.browse_state.loading),
@@ -280,6 +351,12 @@ impl UiSignals {
     /// A write wakes only the bindings that read that particular mirror, so
     /// a message that changes one field repaints one part of the tree.
     pub fn sync(&self, state: &AppState) {
+        if self
+            .browse_query
+            .read(|text| text != &state.search_input.get())
+        {
+            self.browse_query.set(state.search_input.get());
+        }
         self.current_view.set(state.current_view);
         self.selected_theme.set(state.selected_theme);
         self.current_mode.set(state.current_mode);
@@ -318,7 +395,33 @@ impl UiSignals {
             .set(sorted_keys(&state.installed_state.selected));
         self.browse_detail_open
             .set(state.browse_state.selected_package.is_some());
+        self.browse_detail_package
+            .set(
+                state
+                    .browse_state
+                    .selected_package
+                    .as_ref()
+                    .map(|p| PackageLine {
+                        name: p.name.clone(),
+                        status: p.adapter_id.clone(),
+                        ..PackageLine::default()
+                    }),
+            );
+        self.browse_detail
+            .set(browse_detail_line(&state.browse_state));
+        self.browse_error.set(state.browse_state.error.clone());
+        self.browse_install_error
+            .set(state.browse_state.install_error.clone());
+        self.browse_manager_filter
+            .set(sorted_keys(&state.browse_state.manager_filter));
+        self.browse_detail_error
+            .set(state.browse_state.detail_error.clone());
+        self.browse_detail_loading
+            .set(state.browse_state.detail_loading);
+        self.browse_has_searched
+            .set(state.browse_state.has_searched);
         self.browse_results.set(browse_lines(state));
+        self.browse_progress.set(browse_progress_lines(state));
         self.installed_packages.set(installed_lines(state));
         self.updates.set(update_lines(state));
         self.browse_loading.set(state.browse_state.loading);
@@ -485,6 +588,31 @@ fn batch_line(state: &AppState) -> Option<BatchLine> {
         })
 }
 
+/// Copies the Browse card progress rows, keyed by adapter and package id.
+fn browse_progress_lines(state: &AppState) -> Vec<PackageLine> {
+    let mut lines: Vec<PackageLine> = state
+        .browse_state
+        .package_progress
+        .iter()
+        .map(|(key, status)| {
+            let (adapter_id, package_id) = match key.split_once(':') {
+                Some((adapter, package)) => (adapter.to_string(), package.to_string()),
+                None => (String::new(), key.clone()),
+            };
+            PackageLine {
+                name: readable(key),
+                status: status.label(),
+                adapter_id,
+                package_id,
+                installing: true,
+                ..PackageLine::default()
+            }
+        })
+        .collect();
+    lines.sort_by(|left, right| left.name.cmp(&right.name));
+    lines
+}
+
 /// Copies the progress rows a view card draws into a cloneable form.
 fn package_lines(state: &AppState) -> Vec<PackageLine> {
     let mut lines: Vec<PackageLine> = state
@@ -493,6 +621,7 @@ fn package_lines(state: &AppState) -> Vec<PackageLine> {
         .map(|(key, status)| PackageLine {
             name: readable(key),
             status: status.label(),
+            ..PackageLine::default()
         })
         .collect();
     lines.sort_by(|left, right| left.name.cmp(&right.name));
@@ -557,21 +686,55 @@ fn sorted_keys(selected: &HashSet<String>) -> Vec<String> {
     keys
 }
 
+/// Copies the loaded detail into a cloneable form for the Browse panel.
+fn browse_detail_line(browse: &crate::app::BrowseState) -> Option<BrowseDetailLine> {
+    let detail = browse.selected_detail.as_ref()?;
+    Some(BrowseDetailLine {
+        pkg_type: detail.pkg_type.clone(),
+        version: detail.package.version.clone(),
+        description: detail.package.description.clone(),
+        homepage: detail.package.homepage.clone(),
+        license: detail.package.license.clone(),
+        size: detail.package.size,
+        category: detail.package.category.clone(),
+        tags: detail.package.tags.clone(),
+        build_date: detail.build_date.clone(),
+        extra: detail.extra.clone(),
+    })
+}
+
 /// Copies browse results into a cloneable form for reactive view cards.
 fn browse_lines(state: &AppState) -> Vec<PackageLine> {
     state
         .browse_state
         .search_results
         .iter()
-        .map(|package| PackageLine {
-            name: package.name.clone(),
-            status: if package.installed {
-                "Installed".to_string()
-            } else if package.update_available {
-                "Update available".to_string()
-            } else {
-                "Available".to_string()
-            },
+        .map(|package| {
+            let icon =
+                crate::views::browse::package_icon_path(state, &package.adapter_id, &package.name);
+            let progress_key = crate::core::adapter::progress_key(&package.adapter_id, &package.id);
+            let installing = state.browse_state.installing.as_deref()
+                == Some(progress_key.as_str())
+                || state
+                    .browse_state
+                    .package_progress
+                    .get(&progress_key)
+                    .is_some_and(|status| !status.is_finished());
+            PackageLine {
+                name: package.name.clone(),
+                status: if package.installed {
+                    "Installed".to_string()
+                } else if package.update_available {
+                    "Update available".to_string()
+                } else {
+                    "Available".to_string()
+                },
+                adapter_id: package.adapter_id.clone(),
+                package_id: package.id.clone(),
+                size: package.size,
+                icon_path: icon,
+                installing,
+            }
         })
         .collect()
 }
@@ -589,6 +752,7 @@ fn installed_lines(state: &AppState) -> Vec<PackageLine> {
             } else {
                 "Unhealthy".to_string()
             },
+            ..PackageLine::default()
         })
         .collect()
 }
@@ -614,6 +778,7 @@ fn update_lines(state: &AppState) -> Vec<PackageLine> {
         .map(|update| PackageLine {
             name: update.package.name.clone(),
             status: update.new_version.clone(),
+            ..PackageLine::default()
         })
         .collect()
 }
@@ -1531,6 +1696,11 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                 let installed = matches!(kind, actions::OperationKind::Install);
                 actions::mark_installed(state, &adapter_id, &package_id, installed);
             }
+            if let OperationStatus::Failed(reason) = &status
+                && matches!(kind, actions::OperationKind::Install)
+            {
+                state.browse_state.install_error = Some(reason.clone());
+            }
             actions::clear_progress(state, &key);
             if let Some((level, message)) = toast {
                 add_toast(state, level, message);
@@ -1665,6 +1835,82 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             if !available {
                 state.soar_problem = reason;
             }
+        }
+        AppMessage::SearchEdited { query } => {
+            let changed = state.browse_state.search_query.get() != query;
+            if state.search_input.get() != query {
+                state.search_input.set(query.clone());
+            }
+            state.browse_state.search_query.set(query);
+            if changed {
+                let typed = state.browse_state.search_query.get();
+                if typed.is_empty() {
+                    actions::abandon_search(state);
+                } else {
+                    actions::perform_search(state);
+                }
+            }
+        }
+        AppMessage::SearchAbandoned => {
+            state.browse_state.search_query.set(String::new());
+            actions::abandon_search(state);
+        }
+        AppMessage::ToggleBrowseManager { adapter_id } => {
+            actions::toggle_search_manager(state, &adapter_id);
+        }
+        AppMessage::ToggleBrowseSelection { key } => {
+            if !state.browse_state.selected.remove(&key) {
+                state.browse_state.selected.insert(key);
+            }
+        }
+        AppMessage::BrowseDetail { name } => {
+            if let Some(package) = state
+                .browse_state
+                .search_results
+                .iter()
+                .find(|package| package.name == name)
+                .cloned()
+            {
+                state.browse_state.selected_package = Some(package.clone());
+                actions::load_package_detail(state, package);
+            }
+        }
+        AppMessage::BrowseInstall { name } => {
+            if let Some(package) = state
+                .browse_state
+                .search_results
+                .iter()
+                .find(|package| package.name == name)
+                .cloned()
+            {
+                let mode = state.current_mode;
+                state.confirm_dialog = Some(ConfirmAction::Install(package, mode));
+            }
+        }
+        AppMessage::ConfirmBatchInstall { count } => {
+            state.confirm_dialog = Some(ConfirmAction::BatchInstall { count });
+        }
+        AppMessage::DismissInstallError => state.browse_state.install_error = None,
+        AppMessage::WantIcons { packages } => {
+            crate::views::browse::want_icons_for(
+                state,
+                packages
+                    .iter()
+                    .map(|(adapter, name)| (adapter.as_str(), name.as_str())),
+            );
+        }
+        AppMessage::IconFetched {
+            application,
+            result,
+        } => {
+            state.icons_in_flight = state.icons_in_flight.saturating_sub(1);
+            match result {
+                Ok(path) => {
+                    state.icons.insert(application, path);
+                }
+                Err(error) => log::debug!("no icon: {error}"),
+            }
+            crate::views::browse::pump_icon_queue(state);
         }
         AppMessage::DashboardAutoLoad => {
             if !state.installed_state.loaded && !state.installed_state.loading {
