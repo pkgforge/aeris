@@ -10,7 +10,7 @@ keywords = ["package-manager", "gui", "soar", "linux"]
 categories = ["gui"]
 
 [dependencies]
-smudge = { path = "../smudge/crates/smudge", features = ["image", "image-svg"] }
+smudge = { path = "/home/qaidvoid/dev/personal/smudge/crates/smudge", features = ["image", "image-svg"] }
 async-trait = "0.1.89"
 env_logger = "0.11.8"
 log = "0.4.29"
@@ -31,7 +31,7 @@ notify = "8.2.0"
 portable-pty = "0.9.0"
 
 [dev-dependencies]
-smudge-test = { path = "../smudge/crates/smudge-test" }
+smudge-test = { path = "/home/qaidvoid/dev/personal/smudge/crates/smudge-test" }
 
 [profile.dev.package."*"]
 opt-level = 2
