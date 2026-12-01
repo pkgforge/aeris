@@ -816,7 +816,7 @@ pub fn package_icon(state: &AppState, adapter_id: &str, name: &str) -> AnyElemen
 }
 
 /// Builds the icon for one resolved path, or the package placeholder.
-fn icon_from_path(path: Option<&str>) -> AnyElement {
+pub fn icon_from_path(path: Option<&str>) -> AnyElement {
     match path {
         Some(path) => {
             let source: ImageSource = load_image(path);

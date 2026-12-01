@@ -53,6 +53,66 @@ pub fn status_pill_owned(
     key: &str,
     label_text: String,
 ) -> AnyElement {
+    status_pill_owned_with(sender, arrow, has_output, key, move || label_text.clone())
+}
+
+/// Builds a status pill whose label and output availability are both reactive.
+pub fn status_pill_reactive(
+    sender: Option<UiSender<AppMessage>>,
+    arrow: RwSignal<Option<String>>,
+    has_output: impl Fn() -> bool + 'static,
+    key: &str,
+    label_text: impl Fn() -> String + 'static,
+) -> AnyElement {
+    let has_output = std::rc::Rc::new(has_output);
+    let label_text = std::rc::Rc::new(label_text);
+    let pill = row()
+        .grow(1.0)
+        .padding(px(14.0))
+        .corner_radius(radius::MD)
+        .background(ColorToken::SURFACE)
+        .border(1.0)
+        .border_color(ColorToken::BORDER);
+
+    let text_for_pill = label_text.clone();
+    let output_for_pill = has_output.clone();
+    let arrow_signal = arrow.clone();
+    let toggling = key.to_string();
+    let pill_key = key.to_string();
+    pill.on_press(move || {
+        if !output_for_pill() {
+            return;
+        }
+        if let Some(sender) = &sender {
+            let _ = sender.send(AppMessage::ToggleOutput {
+                key: toggling.clone(),
+            });
+        }
+    })
+    .child(label(move || text_for_pill()).text_size(font_size::SMALL))
+    .child(
+        label(move || {
+            if arrow_signal.get().as_deref() == Some(pill_key.as_str()) {
+                "▴".to_string()
+            } else {
+                "▾".to_string()
+            }
+        })
+        .text_size(font_size::SMALL)
+        .hidden(move || !has_output()),
+    )
+    .into_any()
+}
+
+/// Builds a status pill whose label is read from a mirror on every repaint.
+pub fn status_pill_owned_with(
+    sender: Option<UiSender<AppMessage>>,
+    arrow: RwSignal<Option<String>>,
+    has_output: bool,
+    key: &str,
+    label_text: impl Fn() -> String + 'static,
+) -> AnyElement {
+    let label_text = std::rc::Rc::new(label_text);
     let pill = row()
         .grow(1.0)
         .padding(px(14.0))
@@ -62,11 +122,13 @@ pub fn status_pill_owned(
         .border_color(ColorToken::BORDER);
 
     if !has_output {
+        let label_text = label_text.clone();
         return pill
-            .child(label(label_text).text_size(font_size::SMALL))
+            .child(label(move || label_text()).text_size(font_size::SMALL))
             .into_any();
     }
 
+    let text_for_pill = label_text.clone();
     let toggling = key.to_string();
     let pill_key = key.to_string();
     pill.on_press(move || {
@@ -76,7 +138,7 @@ pub fn status_pill_owned(
             });
         }
     })
-    .child(label(label_text).text_size(font_size::SMALL))
+    .child(label(move || text_for_pill()).text_size(font_size::SMALL))
     .child(
         label(move || {
             if arrow.get().as_deref() == Some(pill_key.as_str()) {

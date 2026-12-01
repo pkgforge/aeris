@@ -62,6 +62,49 @@ pub struct PackageLine {
     pub installing: bool,
 }
 
+/// A compact, cloneable mirror of one installed entry used by reactive cards.
+#[derive(Debug, Clone)]
+pub struct InstalledLine {
+    /// The unique key distinguishing this install from another of its name.
+    pub unique_key: String,
+    /// The installed entry, for Run/Update/Remove messages.
+    pub installed: crate::core::package::InstalledPackage,
+    /// The package name shown on the card.
+    pub name: String,
+    /// The installed version, when the manager reported one.
+    pub version: String,
+    /// The manager that owns the package.
+    pub adapter_id: String,
+    /// The manager's id for the package, used in progress keys.
+    pub package_id: String,
+    /// How much space the install takes on disk.
+    pub install_size: u64,
+    /// Where the package was installed, when the manager said.
+    pub install_path: Option<String>,
+    /// The profile the package belongs to, when the manager has profiles.
+    pub profile: Option<String>,
+    /// Whether the package is pinned to its version.
+    pub pinned: bool,
+    /// Whether the installation is healthy.
+    pub is_healthy: bool,
+    /// Whether the manager can run packages.
+    pub can_run: bool,
+    /// Whether a manager can check this package for an update.
+    pub show_update: bool,
+    /// The status label shown on the card while work is in flight.
+    pub status: String,
+    /// The completed fraction of a reported download, when known.
+    pub progress: Option<f32>,
+    /// Whether the entry is currently being removed.
+    pub removing: bool,
+    /// Whether the entry is currently being updated.
+    pub updating: bool,
+    /// How many processes of this package are running.
+    pub running_count: usize,
+    /// Where the package's icon was found, when it was found.
+    pub icon_path: Option<String>,
+}
+
 /// A compact, cloneable snapshot of the active operation's label.
 #[derive(Debug, Clone)]
 pub struct OperationLine {
@@ -214,12 +257,22 @@ pub struct UiSignals {
     pub browse_progress: RwSignal<Vec<PackageLine>>,
     /// The packages and counts the shell reports from Installed.
     pub installed_packages: RwSignal<Vec<PackageLine>>,
+    /// The installed entries the Installed cards render.
+    pub installed_entries: RwSignal<Vec<InstalledLine>>,
     /// The updates the shell reports.
     pub updates: RwSignal<Vec<PackageLine>>,
     /// Whether a search is in flight.
     pub browse_loading: RwSignal<bool>,
     /// Whether an installed load is in flight.
     pub installed_loading: RwSignal<bool>,
+    /// Whether the first installed load has completed.
+    pub installed_loaded: RwSignal<bool>,
+    /// Why the most recent installed load failed, when it did.
+    pub installed_error: RwSignal<Option<String>>,
+    /// The scope note accounting for managers outside the current mode.
+    pub installed_scope_note: RwSignal<Option<String>>,
+    /// Whether a repository sync is in flight.
+    pub syncing: RwSignal<bool>,
     /// Whether an update check is in flight.
     pub updates_loading: RwSignal<bool>,
     /// The text typed into the answer field, shared with the state.
@@ -313,9 +366,14 @@ impl UiSignals {
             browse_results: RwSignal::new(browse_lines(state)),
             browse_progress: RwSignal::new(browse_progress_lines(state)),
             installed_packages: RwSignal::new(installed_lines(state)),
+            installed_entries: RwSignal::new(installed_entry_lines(state)),
             updates: RwSignal::new(update_lines(state)),
             browse_loading: RwSignal::new(state.browse_state.loading),
             installed_loading: RwSignal::new(state.installed_state.loading),
+            installed_loaded: RwSignal::new(state.installed_state.loaded),
+            installed_error: RwSignal::new(state.installed_state.error.clone()),
+            installed_scope_note: RwSignal::new(installed_scope_note(state)),
+            syncing: RwSignal::new(state.adapter_view.syncing.is_some()),
             updates_loading: RwSignal::new(state.updates_state.loading),
             answer_input: state.answer_input.clone(),
             manifest_status: RwSignal::new(manifest_status_line(&state.manifest_state.status)),
@@ -423,9 +481,15 @@ impl UiSignals {
         self.browse_results.set(browse_lines(state));
         self.browse_progress.set(browse_progress_lines(state));
         self.installed_packages.set(installed_lines(state));
+        self.installed_entries.set(installed_entry_lines(state));
         self.updates.set(update_lines(state));
         self.browse_loading.set(state.browse_state.loading);
         self.installed_loading.set(state.installed_state.loading);
+        self.installed_loaded.set(state.installed_state.loaded);
+        self.installed_error
+            .set(state.installed_state.error.clone());
+        self.installed_scope_note.set(installed_scope_note(state));
+        self.syncing.set(state.adapter_view.syncing.is_some());
         self.updates_loading.set(state.updates_state.loading);
         self.manifest_status
             .set(manifest_status_line(&state.manifest_state.status));
@@ -757,6 +821,78 @@ fn installed_lines(state: &AppState) -> Vec<PackageLine> {
         .collect()
 }
 
+/// The Installed page's scope note, recomputed whenever the mirrors sync.
+fn installed_scope_note(state: &AppState) -> Option<String> {
+    let outside = state.adapter_manager.outside_mode(state.current_mode);
+    crate::app::scope_note(&outside, state.current_mode)
+}
+
+/// Copies the installed entries into the richer form the Installed cards need.
+///
+/// Every field a card can show is mirrored here so a reason to change one does
+/// not have to rebuild the element tree. Work-in-flight flags and progress are
+/// resolved against the same progress keys the message pump records under.
+fn installed_entry_lines(state: &AppState) -> Vec<InstalledLine> {
+    state
+        .installed_state
+        .packages
+        .iter()
+        .map(|installed| {
+            let unique_key = installed.unique_key();
+            let package = &installed.package;
+            let progress_key = progress_key(&package.adapter_id, &package.id);
+            let status = state.installed_state.package_progress.get(&progress_key);
+            let pkey = progress_key.as_str();
+            let removing = match state.installed_state.removing.as_deref() {
+                Some("__batch__") => state.installed_state.package_progress.contains_key(pkey),
+                Some(key) => key == unique_key,
+                None => false,
+            };
+            let updating = state.installed_state.updating.as_deref() == Some(pkey)
+                || (state.installed_state.updating.as_deref() == Some("__batch__")
+                    && status.is_some());
+            let caps = state
+                .adapter_manager
+                .get_adapter(&package.adapter_id)
+                .map(|adapter| *adapter.capabilities())
+                .unwrap_or_default();
+            let running_count = state
+                .running_processes
+                .get(&unique_key)
+                .map(Vec::len)
+                .unwrap_or(0);
+            InstalledLine {
+                unique_key,
+                installed: installed.clone(),
+                name: package.name.clone(),
+                version: package.version.clone(),
+                adapter_id: package.adapter_id.clone(),
+                package_id: package.id.clone(),
+                install_size: installed.install_size,
+                install_path: installed.install_path.clone(),
+                profile: installed.profile.clone(),
+                pinned: installed.pinned,
+                is_healthy: installed.is_healthy,
+                can_run: caps.can_run,
+                show_update: state
+                    .installed_state
+                    .updatable_adapters
+                    .contains(&package.adapter_id),
+                status: status.map(|line| line.label()).unwrap_or_default(),
+                progress: status.and_then(|line| line.progress()),
+                removing,
+                updating,
+                running_count,
+                icon_path: crate::views::browse::package_icon_path(
+                    state,
+                    &package.adapter_id,
+                    &package.name,
+                ),
+            }
+        })
+        .collect()
+}
+
 /// Writes the manifest status as the short banner text a view can show.
 fn manifest_status_line(status: &ManifestStatus) -> String {
     match status {
@@ -980,8 +1116,10 @@ fn toggle_mode(state: &mut AppState) {
     state.updates_state.checked = false;
     state.updates_state.updates.clear();
     state.updates_state.limits.clear();
-    if state.current_view == View::Dashboard {
+    if matches!(state.current_view, View::Dashboard | View::Installed) {
         actions::load_installed(state);
+    }
+    if state.current_view == View::Dashboard {
         check_updates(state);
     }
 }
@@ -1790,7 +1928,7 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
         }
         AppMessage::SetView { view } => {
             state.current_view = view;
-            if view == View::Dashboard
+            if matches!(view, View::Dashboard | View::Installed)
                 && !state.installed_state.loaded
                 && !state.installed_state.loading
             {
@@ -1861,6 +1999,34 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
         AppMessage::ToggleBrowseSelection { key } => {
             if !state.browse_state.selected.remove(&key) {
                 state.browse_state.selected.insert(key);
+            }
+        }
+        AppMessage::ToggleInstalledSelection { key } => {
+            if !state.installed_state.selected.remove(&key) {
+                state.installed_state.selected.insert(key);
+            }
+        }
+        AppMessage::RunInstalled { package } => actions::run_installed(state, package),
+        AppMessage::StopRunning { key } => actions::stop_running(state, &key),
+        AppMessage::ConfirmInstalledUpdate { package } => {
+            let mode = state.current_mode;
+            state.confirm_dialog = Some(ConfirmAction::Update(package, mode));
+        }
+        AppMessage::ConfirmRemoveInstalled {
+            package,
+            unique_key,
+        } => {
+            let mode = state.current_mode;
+            state.confirm_dialog = Some(ConfirmAction::RemoveInstalled {
+                pkg: package,
+                unique_key,
+                mode,
+            });
+        }
+        AppMessage::ConfirmInstalledBatchRemove => {
+            let count = state.installed_state.selected.len();
+            if count > 0 {
+                state.confirm_dialog = Some(ConfirmAction::BatchRemoveInstalled { count });
             }
         }
         AppMessage::BrowseDetail { name } => {

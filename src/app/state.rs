@@ -905,6 +905,35 @@ pub enum AppMessage {
         /// The package key whose selection is toggled.
         key: String,
     },
+    /// An Installed card's selection was toggled by its unique key.
+    ToggleInstalledSelection {
+        /// The unique key identifying the installed entry.
+        key: String,
+    },
+    /// An Installed card's Run button was pressed.
+    RunInstalled {
+        /// The installed entry whose binaries should be offered.
+        package: crate::core::package::InstalledPackage,
+    },
+    /// An Installed card's Stop button was pressed.
+    StopRunning {
+        /// The unique key of the processes to stop.
+        key: String,
+    },
+    /// An Installed card's Check for update button was pressed.
+    ConfirmInstalledUpdate {
+        /// The package the update would act on.
+        package: Package,
+    },
+    /// An Installed card's Remove button was pressed.
+    ConfirmRemoveInstalled {
+        /// The package the removal would act on.
+        package: Package,
+        /// The unique key distinguishing this install from another of its name.
+        unique_key: String,
+    },
+    /// The Installed batch removal was confirmed, using the current selection.
+    ConfirmInstalledBatchRemove,
     /// A Browse card's detail panel was opened from its name.
     BrowseDetail {
         /// The name of the package whose detail was asked for.
@@ -1180,7 +1209,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 64 AppMessage variants can be constructed with its payload.
+    /// Every one of the 70 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1438,6 +1467,74 @@ mod tests {
             AppMessage::ToggleBrowseSelection {
                 key: "soar:demo".into(),
             },
+            AppMessage::ToggleInstalledSelection {
+                key: "soar:demo@1.0".into(),
+            },
+            AppMessage::RunInstalled {
+                package: InstalledPackage {
+                    package: Package {
+                        id: "demo".into(),
+                        name: "demo".into(),
+                        version: "1.0".into(),
+                        adapter_id: "soar".into(),
+                        description: None,
+                        size: None,
+                        homepage: None,
+                        license: None,
+                        installed: true,
+                        update_available: false,
+                        category: None,
+                        tags: Vec::new(),
+                        icon_url: None,
+                    },
+                    installed_at: "today".into(),
+                    install_size: 0,
+                    install_path: Some("/tmp/demo".into()),
+                    pinned: false,
+                    auto_installed: false,
+                    is_healthy: true,
+                    profile: None,
+                },
+            },
+            AppMessage::StopRunning {
+                key: "soar:demo@1.0".into(),
+            },
+            AppMessage::ConfirmInstalledUpdate {
+                package: Package {
+                    id: "demo".into(),
+                    name: "demo".into(),
+                    version: "1.0".into(),
+                    adapter_id: "soar".into(),
+                    description: None,
+                    size: None,
+                    homepage: None,
+                    license: None,
+                    installed: true,
+                    update_available: false,
+                    category: None,
+                    tags: Vec::new(),
+                    icon_url: None,
+                },
+            },
+            AppMessage::ConfirmRemoveInstalled {
+                package: Package {
+                    id: "demo".into(),
+                    name: "demo".into(),
+                    version: "1.0".into(),
+                    adapter_id: "soar".into(),
+                    description: None,
+                    size: None,
+                    homepage: None,
+                    license: None,
+                    installed: true,
+                    update_available: false,
+                    category: None,
+                    tags: Vec::new(),
+                    icon_url: None,
+                },
+                unique_key: "soar:demo@1.0".into(),
+            },
+            AppMessage::ConfirmInstalledBatchRemove,
             AppMessage::BrowseDetail {
                 name: "demo".into(),
             },
@@ -1461,7 +1558,7 @@ mod tests {
                 item: EscapeTarget::SettingsEdit,
             },
         ];
-        assert_eq!(messages.len(), 64);
+        assert_eq!(messages.len(), 70);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));
