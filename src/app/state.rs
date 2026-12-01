@@ -971,6 +971,29 @@ pub enum AppMessage {
     CheckUpdates,
     /// The dashboard's Sync Repos action asked managers to sync their repos.
     SyncRepos,
+    /// An Updates card's selection was toggled by its unique key.
+    ToggleUpdateSelection {
+        /// The unique key identifying the update entry.
+        key: String,
+    },
+    /// The Updates batch bar asked to clear its selection.
+    ClearUpdateSelection,
+    /// The Updates header asked to update every package in the current scope.
+    ConfirmUpdateAll,
+    /// A manager note asked to update everything one manager holds.
+    ConfirmUpdateEverythingIn {
+        /// The manager's identifier.
+        adapter_id: String,
+        /// The manager's name as a person sees it.
+        adapter_name: String,
+    },
+    /// The Updates batch bar asked to update the selected packages.
+    ConfirmUpdateBatch,
+    /// An Updates card asked to update just its package.
+    ConfirmUpdate {
+        /// The update whose package should be updated.
+        update: crate::core::package::Update,
+    },
 }
 
 impl From<ProgressEvent> for AppMessage {
@@ -1209,7 +1232,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 70 AppMessage variants can be constructed with its payload.
+    /// Every one of the 76 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1557,8 +1580,42 @@ mod tests {
             AppMessage::DismissEscape {
                 item: EscapeTarget::SettingsEdit,
             },
+            AppMessage::ToggleUpdateSelection {
+                key: "soar:demo".into(),
+            },
+            AppMessage::ClearUpdateSelection,
+            AppMessage::ConfirmUpdateAll,
+            AppMessage::ConfirmUpdateEverythingIn {
+                adapter_id: "soar".into(),
+                adapter_name: "Soar".into(),
+            },
+            AppMessage::ConfirmUpdateBatch,
+            AppMessage::ConfirmUpdate {
+                update: crate::core::package::Update {
+                    package: Package {
+                        id: "demo".into(),
+                        name: "demo".into(),
+                        version: "1.0".into(),
+                        adapter_id: "soar".into(),
+                        description: None,
+                        size: None,
+                        homepage: None,
+                        license: None,
+                        installed: true,
+                        update_available: true,
+                        category: None,
+                        tags: Vec::new(),
+                        icon_url: None,
+                    },
+                    current_version: "1.0".into(),
+                    new_version: "2.0".into(),
+                    download_size: None,
+                    is_security: false,
+                    changelog_url: None,
+                },
+            },
         ];
-        assert_eq!(messages.len(), 70);
+        assert_eq!(messages.len(), 76);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));

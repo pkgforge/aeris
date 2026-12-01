@@ -248,10 +248,11 @@ fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
                 .hidden(move || installed.get() != View::Installed)
                 .child(crate::views::installed::render_installed(state, signals)),
         )
-        .child(show(
-            move || updates.get() == View::Updates,
-            placeholder_updates,
-        ))
+        .child(
+            panel()
+                .hidden(move || updates.get() != View::Updates)
+                .child(crate::views::updates::render_updates(state, signals)),
+        )
         .child(show(
             move || adapters.get() == View::AdapterInfo,
             placeholder_adapter_info,
@@ -265,11 +266,6 @@ fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
             placeholder_settings,
         ))
         .into_any()
-}
-
-/// Renders the empty Updates page.
-fn placeholder_updates() -> AnyElement {
-    panel().child(label(View::Updates.to_string())).into_any()
 }
 
 /// Renders the empty Adapters page.
@@ -682,11 +678,11 @@ mod tests {
         assert!(!context.browse_detail);
     }
 
-    /// The dispatch holds four stub arms after T28, T29 and T31 mount real pages.
+    /// The dispatch holds three stub arms after T28, T29, T31 and T32 mount real pages.
     #[test]
-    fn dispatch_has_four_stub_arms() {
+    fn dispatch_has_three_stub_arms() {
         let marker = concat!("fn ", "placeholder_");
-        assert_eq!(include_str!("shell.rs").matches(marker).count(), 4);
+        assert_eq!(include_str!("shell.rs").matches(marker).count(), 3);
     }
 
     /// The shell builds from a default state without touching a manager.

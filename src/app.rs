@@ -60,6 +60,39 @@ pub struct PackageLine {
     pub icon_path: Option<String>,
     /// Whether the package is being installed.
     pub installing: bool,
+    /// The completed fraction of a reported download, when known.
+    pub progress: Option<f32>,
+}
+
+/// A compact, cloneable mirror of one available update used by reactive cards.
+///
+/// The view builds a card per update with the values that do not change, and
+/// reads the values that do from the matching signal mirrors. The original
+/// [`crate::core::package::Update`] is kept for the confirm messages.
+#[derive(Debug, Clone)]
+pub struct UpdateLine {
+    /// The update being offered, for the confirm message and the progress key.
+    pub update: crate::core::package::Update,
+    /// The manager that owns the package.
+    pub adapter_id: String,
+    /// The manager's id for the package.
+    pub package_id: String,
+    /// The package's human-readable name.
+    pub name: String,
+    /// The version installed now.
+    pub current_version: String,
+    /// The version the update would install.
+    pub new_version: String,
+    /// The size of the download, when the manager reported one.
+    pub download_size: Option<u64>,
+    /// Whether this update closes a security issue.
+    pub is_security: bool,
+    /// The unique key used to select this entry.
+    pub key: String,
+    /// The progress key used for status, output and the manager note.
+    pub progress_key: String,
+    /// Whether the manager can update just this package.
+    pub can_update_one: bool,
 }
 
 /// A compact, cloneable mirror of one installed entry used by reactive cards.
@@ -261,6 +294,22 @@ pub struct UiSignals {
     pub installed_entries: RwSignal<Vec<InstalledLine>>,
     /// The updates the shell reports.
     pub updates: RwSignal<Vec<PackageLine>>,
+    /// The available updates whose cards and selection the Updates view binds.
+    pub update_entries: RwSignal<Vec<UpdateLine>>,
+    /// The keys selected for a batch update.
+    pub update_selection: RwSignal<Vec<String>>,
+    /// What the managers cannot offer in this view.
+    pub update_limits: RwSignal<Vec<ManagerLimit>>,
+    /// Why the most recent update check failed, when it did.
+    pub update_error: RwSignal<Option<String>>,
+    /// The progress key of the work in flight, if any.
+    pub updates_updating: RwSignal<Option<String>>,
+    /// The last reported status of each package, keyed by progress key.
+    pub update_progress: RwSignal<Vec<PackageLine>>,
+    /// The scope note for the Updates page, from managers outside the mode.
+    pub updates_scope_note: RwSignal<Option<String>>,
+    /// The progress keys whose output logs hold at least one line.
+    pub output_keys: RwSignal<Vec<String>>,
     /// Whether a search is in flight.
     pub browse_loading: RwSignal<bool>,
     /// Whether an installed load is in flight.
@@ -368,6 +417,14 @@ impl UiSignals {
             installed_packages: RwSignal::new(installed_lines(state)),
             installed_entries: RwSignal::new(installed_entry_lines(state)),
             updates: RwSignal::new(update_lines(state)),
+            update_entries: RwSignal::new(update_entry_lines(state)),
+            update_selection: RwSignal::new(sorted_keys(&state.updates_state.selected)),
+            update_limits: RwSignal::new(state.updates_state.limits.clone()),
+            update_error: RwSignal::new(state.updates_state.error.clone()),
+            updates_updating: RwSignal::new(state.updates_state.updating.clone()),
+            update_progress: RwSignal::new(update_progress_lines(state)),
+            updates_scope_note: RwSignal::new(installed_scope_note(state)),
+            output_keys: RwSignal::new(output_key_lines(state)),
             browse_loading: RwSignal::new(state.browse_state.loading),
             installed_loading: RwSignal::new(state.installed_state.loading),
             installed_loaded: RwSignal::new(state.installed_state.loaded),
@@ -483,6 +540,16 @@ impl UiSignals {
         self.installed_packages.set(installed_lines(state));
         self.installed_entries.set(installed_entry_lines(state));
         self.updates.set(update_lines(state));
+        self.update_entries.set(update_entry_lines(state));
+        self.update_selection
+            .set(sorted_keys(&state.updates_state.selected));
+        self.update_limits.set(state.updates_state.limits.clone());
+        self.update_error.set(state.updates_state.error.clone());
+        self.updates_updating
+            .set(state.updates_state.updating.clone());
+        self.update_progress.set(update_progress_lines(state));
+        self.updates_scope_note.set(installed_scope_note(state));
+        self.output_keys.set(output_key_lines(state));
         self.browse_loading.set(state.browse_state.loading);
         self.installed_loading.set(state.installed_state.loading);
         self.installed_loaded.set(state.installed_state.loaded);
@@ -798,6 +865,11 @@ fn browse_lines(state: &AppState) -> Vec<PackageLine> {
                 size: package.size,
                 icon_path: icon,
                 installing,
+                progress: state
+                    .browse_state
+                    .package_progress
+                    .get(&progress_key)
+                    .and_then(|status| status.progress()),
             }
         })
         .collect()
@@ -914,6 +986,70 @@ fn update_lines(state: &AppState) -> Vec<PackageLine> {
         .map(|update| PackageLine {
             name: update.package.name.clone(),
             status: update.new_version.clone(),
+            ..PackageLine::default()
+        })
+        .collect()
+}
+
+/// Copies the available updates into the reactive form the cards render.
+///
+/// The manager's ability to update one package is fixed for the life of the
+/// check, so the card can keep it as a build-time value. Everything that can
+/// change while the page stays mounted is read from a mirror instead.
+fn update_entry_lines(state: &AppState) -> Vec<UpdateLine> {
+    state
+        .updates_state
+        .updates
+        .iter()
+        .map(|update| {
+            let adapter_id = update.package.adapter_id.clone();
+            let package_id = update.package.id.clone();
+            let can_update_one = state
+                .adapter_manager
+                .get_adapter(&adapter_id)
+                .is_some_and(|adapter| adapter.capabilities().can_update_one);
+            UpdateLine {
+                key: crate::core::adapter::package_key(&adapter_id, &package_id),
+                progress_key: progress_key(&adapter_id, &package_id),
+                update: update.clone(),
+                adapter_id,
+                package_id,
+                name: update.package.name.clone(),
+                current_version: update.current_version.clone(),
+                new_version: update.new_version.clone(),
+                download_size: update.download_size,
+                is_security: update.is_security,
+                can_update_one,
+            }
+        })
+        .collect()
+}
+
+/// Lists the progress keys whose output logs hold at least one line.
+///
+/// A card learns from this mirror that its own log has output, independently
+/// of which log happens to be open at the moment.
+fn output_key_lines(state: &AppState) -> Vec<String> {
+    let mut keys: Vec<String> = state
+        .output_log
+        .iter()
+        .filter(|(_, lines)| !lines.is_empty())
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Copies the statuses of update operations into a cloneable form.
+fn update_progress_lines(state: &AppState) -> Vec<PackageLine> {
+    state
+        .updates_state
+        .package_progress
+        .iter()
+        .map(|(key, status)| PackageLine {
+            package_id: key.clone(),
+            status: status.label(),
+            progress: status.progress(),
             ..PackageLine::default()
         })
         .collect()
@@ -1934,7 +2070,7 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             {
                 actions::load_installed(state);
             }
-            if view == View::Dashboard
+            if matches!(view, View::Dashboard | View::Updates)
                 && !state.updates_state.checked
                 && !state.updates_state.loading
             {
@@ -2091,6 +2227,37 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             check_updates(state);
         }
         AppMessage::SyncRepos => actions::sync_all_repos(state),
+        AppMessage::ToggleUpdateSelection { key } => {
+            if !state.updates_state.selected.remove(&key) {
+                state.updates_state.selected.insert(key);
+            }
+        }
+        AppMessage::ClearUpdateSelection => state.updates_state.selected.clear(),
+        AppMessage::ConfirmUpdateAll => {
+            let mode = state.current_mode;
+            state.confirm_dialog = Some(ConfirmAction::UpdateAll(mode));
+        }
+        AppMessage::ConfirmUpdateEverythingIn {
+            adapter_id,
+            adapter_name,
+        } => {
+            let mode = state.current_mode;
+            state.confirm_dialog = Some(ConfirmAction::UpdateEverythingIn {
+                adapter_id,
+                adapter_name,
+                mode,
+            });
+        }
+        AppMessage::ConfirmUpdateBatch => {
+            let count = state.updates_state.selected.len();
+            if count > 0 {
+                state.confirm_dialog = Some(ConfirmAction::BatchUpdate { count });
+            }
+        }
+        AppMessage::ConfirmUpdate { update } => {
+            let mode = state.current_mode;
+            state.confirm_dialog = Some(ConfirmAction::Update(update.package, mode));
+        }
     }
     expire_toasts(state);
 }

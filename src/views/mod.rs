@@ -8,5 +8,6 @@ pub mod dashboard;
 pub mod installed;
 pub mod manifest;
 pub mod titlebar;
+pub mod updates;
 
 pub mod output;
