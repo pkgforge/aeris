@@ -5684,4 +5684,356 @@ mod harness_tests {
         assert_eq!(mounted.signals.current_view.get(), View::Updates);
         assert_eq!(mounted.state.borrow().current_view, View::Updates);
     }
+
+    /// Sends one worker event through the real channel and paints the frame
+    /// that delivers it. The message map wraps a `ProgressEvent` into
+    /// `AppMessage::Progress`, so this drives the same path a manager uses.
+    fn send_progress(mounted: &mut Mounted, event: ProgressEvent) {
+        mounted
+            .sender
+            .send(AppMessage::Progress(event))
+            .expect("the UI channel is live");
+        mounted.harness.frame();
+    }
+
+    /// `Download` moves the package into the downloading state in every view
+    /// that shows progress, and the mirror follows it on the next frame.
+    #[test]
+    fn channel_delivers_download_progress() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+
+        send_progress(
+            &mut mounted,
+            ProgressEvent::Download {
+                adapter_id: "harness".into(),
+                package_id: "download-pkg".into(),
+                current_bytes: 50,
+                total_bytes: 100,
+            },
+        );
+
+        let key = "harness:download-pkg";
+        for progress in [
+            &mounted.state.borrow().browse_state.package_progress,
+            &mounted.state.borrow().installed_state.package_progress,
+            &mounted.state.borrow().updates_state.package_progress,
+        ] {
+            assert!(
+                matches!(
+                    progress.get(key),
+                    Some(OperationStatus::Downloading {
+                        current: 50,
+                        total: 100
+                    })
+                ),
+                "the download must be recorded in each view: {progress:?}"
+            );
+        }
+        assert!(
+            mounted
+                .signals
+                .browse_progress
+                .get()
+                .iter()
+                .any(
+                    |line| line.package_id == "download-pkg" && line.status.contains("Downloading")
+                ),
+            "the mirror must show the downloading label"
+        );
+    }
+
+    /// `Phase` writes the readable stage name into the progress record.
+    #[test]
+    fn channel_delivers_phase_progress() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+
+        send_progress(
+            &mut mounted,
+            ProgressEvent::Phase {
+                adapter_id: "harness".into(),
+                package_id: "phase-pkg".into(),
+                phase: "install_package".into(),
+                progress_percent: 50.0,
+            },
+        );
+
+        let key = "harness:phase-pkg";
+        assert_eq!(
+            mounted
+                .state
+                .borrow()
+                .browse_state
+                .package_progress
+                .get(key)
+                .map(OperationStatus::label),
+            Some("Install package".to_string())
+        );
+        assert!(
+            mounted
+                .signals
+                .browse_progress
+                .get()
+                .iter()
+                .any(|line| line.package_id == "phase-pkg" && line.status == "Install package"),
+            "the mirror must show the readable phase"
+        );
+    }
+
+    /// `Status` appends one raw line to the output log and publishes its key.
+    #[test]
+    fn channel_delivers_status_progress() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+
+        send_progress(
+            &mut mounted,
+            ProgressEvent::Status {
+                adapter_id: "harness".into(),
+                package_id: "status-pkg".into(),
+                message: "fetching index".into(),
+            },
+        );
+
+        let key = "harness:status-pkg";
+        assert_eq!(
+            mounted.state.borrow().output_log[key]
+                .back()
+                .map(String::as_str),
+            Some("fetching index")
+        );
+        assert!(
+            mounted.signals.output_keys.get().contains(&key.to_string()),
+            "the output key must reach the mirror so the log can open"
+        );
+    }
+
+    /// `Asked` puts the question in state and opens the question dialog.
+    #[test]
+    fn channel_delivers_asked_progress() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+
+        let (answer, _receiver) = std::sync::mpsc::channel();
+        send_progress(
+            &mut mounted,
+            ProgressEvent::Asked {
+                adapter_id: "harness".into(),
+                package_id: "asked-pkg".into(),
+                question: "Continue?".into(),
+                answer,
+            },
+        );
+
+        assert_eq!(
+            mounted
+                .state
+                .borrow()
+                .question
+                .as_ref()
+                .map(|q| q.asked.as_str()),
+            Some("Continue?")
+        );
+        assert!(mounted.signals.question_open.get());
+        assert_eq!(
+            mounted.signals.question.get().map(|q| q.asked),
+            Some("Continue?".to_string())
+        );
+    }
+
+    /// `Completed` marks the work finished in every progress view.
+    #[test]
+    fn channel_delivers_completed_progress() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+
+        send_progress(
+            &mut mounted,
+            ProgressEvent::Completed {
+                adapter_id: "harness".into(),
+                package_id: "completed-pkg".into(),
+            },
+        );
+
+        let key = "harness:completed-pkg";
+        assert!(
+            mounted
+                .state
+                .borrow()
+                .browse_state
+                .package_progress
+                .get(key)
+                .expect("a record is kept")
+                .is_finished(),
+            "a completed operation must be recorded as finished"
+        );
+        assert!(
+            mounted
+                .signals
+                .browse_progress
+                .get()
+                .iter()
+                .any(|line| line.package_id == "completed-pkg" && line.status == "Completed"),
+            "the mirror must show the completed label"
+        );
+    }
+
+    /// `Failed` records the reason the manager gave, in every progress view.
+    #[test]
+    fn channel_delivers_failed_progress() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+
+        send_progress(
+            &mut mounted,
+            ProgressEvent::Failed {
+                adapter_id: "harness".into(),
+                package_id: "failed-pkg".into(),
+                error: "bad checksum".into(),
+            },
+        );
+
+        let key = "harness:failed-pkg";
+        assert_eq!(
+            mounted
+                .state
+                .borrow()
+                .updates_state
+                .package_progress
+                .get(key)
+                .map(OperationStatus::label),
+            Some("Failed: bad checksum".to_string())
+        );
+        assert!(
+            mounted
+                .signals
+                .browse_progress
+                .get()
+                .iter()
+                .any(
+                    |line| line.package_id == "failed-pkg" && line.status == "Failed: bad checksum"
+                ),
+            "the mirror must show the failure reason"
+        );
+    }
+
+    /// `BatchProgress` clears the header batch only when the work is done and
+    /// the total is positive; a zero total never counts as a finished batch.
+    #[test]
+    fn channel_delivers_batch_progress_and_clears_it_only_when_complete() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+
+        send_progress(
+            &mut mounted,
+            ProgressEvent::BatchProgress {
+                adapter_id: "harness".into(),
+                completed: 1,
+                total: 3,
+                failed: 0,
+            },
+        );
+        assert_eq!(
+            mounted.state.borrow().batch_progress.clone(),
+            Some(("harness".into(), 1, 3, 0))
+        );
+        let batch = mounted
+            .signals
+            .batch_progress
+            .get()
+            .expect("a batch is shown");
+        assert_eq!((batch.completed, batch.total, batch.failed), (1, 3, 0));
+
+        send_progress(
+            &mut mounted,
+            ProgressEvent::BatchProgress {
+                adapter_id: "harness".into(),
+                completed: 3,
+                total: 3,
+                failed: 0,
+            },
+        );
+        assert_eq!(mounted.state.borrow().batch_progress, None);
+        assert!(mounted.signals.batch_progress.get().is_none());
+
+        send_progress(
+            &mut mounted,
+            ProgressEvent::BatchProgress {
+                adapter_id: "harness".into(),
+                completed: 0,
+                total: 0,
+                failed: 0,
+            },
+        );
+        assert_eq!(
+            mounted.state.borrow().batch_progress.clone(),
+            Some(("harness".into(), 0, 0, 0)),
+            "a batch clears only when completed >= total > 0"
+        );
+    }
+
+    /// Each of the seven real view arms is reached through `SetView` and
+    /// mounts its own page. The layout dump carries widget markers rather
+    /// than label text, so each page is identified by a widget only it draws
+    /// (for example Browse's `TextInput`) and by its distinct node count.
+    /// All seven dumps differ, and the shell source has no stub arm.
+    #[test]
+    fn shell_navigation_mounts_all_seven_real_view_arms() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+
+        let cases = [
+            (View::Dashboard, "ScrollView", 93),
+            (View::Browse, "TextInput", 85),
+            (View::Installed, "Panel", 82),
+            (View::Updates, "Panel", 84),
+            (View::AdapterInfo, "ScrollView", 132),
+            (View::Manifest, "ScrollView", 104),
+            (View::Settings, "ScrollView", 130),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (view, marker, lines) in cases {
+            send(&mounted, AppMessage::SetView { view });
+            mounted.harness.frame();
+            assert_eq!(mounted.signals.current_view.get(), view);
+            assert_eq!(mounted.state.borrow().current_view, view);
+
+            let dump = mounted.harness.layout_dump();
+            assert!(
+                dump.contains(marker),
+                "{view} must draw its {marker} marker: {dump}"
+            );
+            assert_eq!(
+                dump.lines().count(),
+                lines,
+                "{view} must mount its own page, not a placeholder"
+            );
+            assert!(
+                seen.insert(dump),
+                "{view} must not reuse another page's layout"
+            );
+        }
+        assert_eq!(seen.len(), 7, "all seven arms must have distinct layouts");
+
+        let shell = include_str!("app/shell.rs");
+        for function in [
+            "render_dashboard",
+            "render_browse",
+            "render_installed",
+            "render_updates",
+            "render_adapter_info",
+            "render_manifest",
+            "render_settings",
+        ] {
+            assert!(
+                shell.contains(function),
+                "{function} must be mounted by the shell"
+            );
+        }
+        assert!(
+            !shell.contains(concat!("fn ", "placeholder_")),
+            "no placeholder may stand in for a real view"
+        );
+    }
 }

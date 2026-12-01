@@ -149,7 +149,49 @@ pub fn failure_among(results: &[InstallResult]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{InstallResult, failure_among};
+    use super::{InstallResult, InstalledPackage, Package, failure_among};
+
+    /// A package record with the given adapter, id and version.
+    fn installed(adapter: &str, id: &str, version: &str) -> InstalledPackage {
+        InstalledPackage {
+            package: Package {
+                id: id.to_string(),
+                name: id.to_string(),
+                version: version.to_string(),
+                adapter_id: adapter.to_string(),
+                description: None,
+                size: None,
+                homepage: None,
+                license: None,
+                installed: true,
+                update_available: false,
+                category: None,
+                tags: Vec::new(),
+                icon_url: None,
+            },
+            installed_at: "today".into(),
+            install_size: 10,
+            install_path: None,
+            pinned: false,
+            auto_installed: false,
+            is_healthy: true,
+            profile: None,
+        }
+    }
+
+    /// A unique key joins the adapter-qualified package key with the version.
+    #[test]
+    fn a_package_key_names_the_adapter_id_and_version() {
+        assert_eq!(installed("soar", "fd", "1.0").unique_key(), "soar:fd@1.0");
+        assert_eq!(
+            installed("pacstall", "fd", "2.0").unique_key(),
+            "pacstall:fd@2.0"
+        );
+        assert_ne!(
+            installed("soar", "fd", "1.0").unique_key(),
+            installed("soar", "fd", "1.1").unique_key()
+        );
+    }
 
     fn result(name: &str, success: bool, error: Option<&str>) -> InstallResult {
         InstallResult {

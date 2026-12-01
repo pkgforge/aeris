@@ -66,3 +66,45 @@ impl Capabilities {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Checks that the scope a manager works in follows the flags it declares.
+
+    use super::Capabilities;
+    use crate::core::privilege::PackageMode;
+
+    /// A manager offering neither scope claims to work in neither.
+    #[test]
+    fn a_manager_with_no_scope_works_nowhere() {
+        let none = Capabilities::default();
+        assert!(!none.works_in(PackageMode::User));
+        assert!(!none.works_in(PackageMode::System));
+    }
+
+    /// Each scope is answered from its own flag, not from the other one.
+    #[test]
+    fn each_scope_is_answered_from_its_own_flag() {
+        let user = Capabilities {
+            supports_user_packages: true,
+            ..Default::default()
+        };
+        assert!(user.works_in(PackageMode::User));
+        assert!(!user.works_in(PackageMode::System));
+
+        let system = Capabilities {
+            supports_system_packages: true,
+            ..Default::default()
+        };
+        assert!(system.works_in(PackageMode::System));
+        assert!(!system.works_in(PackageMode::User));
+
+        let both = Capabilities {
+            supports_user_packages: true,
+            supports_system_packages: true,
+            ..Default::default()
+        };
+        assert!(both.works_in(PackageMode::User));
+        assert!(both.works_in(PackageMode::System));
+    }
+}
