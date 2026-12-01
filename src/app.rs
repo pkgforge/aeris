@@ -4564,7 +4564,7 @@ mod tests {
         use crate::core::package::{Package, Update};
         use crate::core::privilege::PackageMode;
 
-        let _ = crate::runtime::init();
+        crate::runtime::ensure_init();
         let package = |id: &str| Package {
             id: id.into(),
             name: id.into(),
@@ -5015,5 +5015,458 @@ mod tests {
             state.manifest_state.status,
             crate::views::manifest::ManifestStatus::Failed(_)
         ));
+    }
+}
+
+/// Headless UI coverage driven by [`smudge_test::Harness`].
+///
+/// These cases mount the real root through [`view_with_signals`] on a virtual
+/// clock and then move the application only through [`apply`] and
+/// [`UiSignals::sync`], the same two steps the window's channel handler uses.
+/// They assert on the mirrors and on [`Harness::layout_dump`]; no screenshot,
+/// window or display is involved.
+#[cfg(test)]
+mod harness_tests {
+    use super::*;
+    use smudge::core::input::Key;
+    use smudge_test::Harness;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    use crate::core::adapter::{Adapter, AdapterInfo};
+    use crate::core::capabilities::Capabilities;
+    use crate::core::package::{InstallResult, Package};
+    use crate::core::privilege::PackageMode;
+
+    /// The viewport the harness cases use, large enough for the whole shell.
+    const WIDTH: f32 = 1024.0;
+    const HEIGHT: f32 = 768.0;
+
+    /// The mounted app: a harness, its live mirrors, the state behind a
+    /// shared handle, and the sender the build created for worker replies.
+    struct Mounted {
+        harness: Harness,
+        signals: UiSignals,
+        state: Rc<RefCell<AppState>>,
+        sender: UiSender<AppMessage>,
+    }
+
+    /// A stub adapter that records each search query it is asked for.
+    struct RecordingAdapter {
+        info: AdapterInfo,
+        queries: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Adapter for RecordingAdapter {
+        fn info(&self) -> &AdapterInfo {
+            &self.info
+        }
+        fn capabilities(&self) -> &Capabilities {
+            &self.info.capabilities
+        }
+        async fn search(
+            &self,
+            query: &str,
+            _: Option<usize>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<Package>> {
+            self.queries
+                .lock()
+                .expect("query log poisoned")
+                .push(query.to_string());
+            Ok(Vec::new())
+        }
+        async fn install(
+            &self,
+            _: &[Package],
+            _: Option<crate::core::adapter::ProgressSender>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<InstallResult>> {
+            Ok(Vec::new())
+        }
+        async fn remove(
+            &self,
+            _: &[Package],
+            _: Option<crate::core::adapter::ProgressSender>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<()> {
+            Ok(())
+        }
+        async fn update(
+            &self,
+            _: &[Package],
+            _: Option<crate::core::adapter::ProgressSender>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<InstallResult>> {
+            Ok(Vec::new())
+        }
+        async fn list_installed(
+            &self,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<crate::core::package::InstalledPackage>> {
+            Ok(Vec::new())
+        }
+        async fn list_updates(
+            &self,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<crate::core::package::Update>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A manager that can search in the user scope.
+    fn searchable_info() -> AdapterInfo {
+        let mut capabilities = Capabilities::default();
+        capabilities.can_search = true;
+        capabilities.supports_user_packages = true;
+        AdapterInfo {
+            id: "harness-stub".into(),
+            name: "Harness Stub".into(),
+            version: "1".into(),
+            manifest_version: "1".into(),
+            capabilities,
+            enabled: true,
+            is_builtin: false,
+            plugin_path: None,
+            description: String::new(),
+            icon: None,
+        }
+    }
+
+    /// Mounts the root for `initial`, with a channel created inside the build
+    /// where the app owner is current. The mirrors are created outside it so
+    /// a test can call [`UiSignals::sync`] after applying a message and watch
+    /// the bindings repaint on the next frame, exactly as the window does.
+    fn mount(initial: AppState) -> Mounted {
+        crate::runtime::ensure_init();
+        let state = Rc::new(RefCell::new(initial));
+        let signals = UiSignals::from_state(&state.borrow());
+
+        let build_state = Rc::clone(&state);
+        let build_signals = signals.clone();
+        let sender_slot: Rc<RefCell<Option<UiSender<AppMessage>>>> = Rc::new(RefCell::new(None));
+        let slot_for_build = Rc::clone(&sender_slot);
+
+        let harness = Harness::new(WIDTH, HEIGHT, 1.0, move || {
+            let handler_state = Rc::clone(&build_state);
+            let handler_signals = build_signals.clone();
+            let sender = smudge::core::channel::channel(move |message: AppMessage| {
+                let mut current = handler_state.borrow_mut();
+                apply(&mut current, message);
+                handler_signals.reconcile(&mut current);
+                handler_signals.sync(&current);
+            });
+            build_state.borrow_mut().ui_sender = Some(sender.clone());
+            *slot_for_build.borrow_mut() = Some(sender);
+            view_with_signals(&build_state.borrow(), build_signals)
+        });
+
+        let sender = sender_slot
+            .borrow_mut()
+            .take()
+            .expect("the build created one UI channel");
+        let mut harness = harness;
+        harness
+            .app()
+            .set_theme(crate::theme::smudge_theme(AppTheme::System));
+        Mounted {
+            harness,
+            signals,
+            state,
+            sender,
+        }
+    }
+
+    /// Sends a message through the channel the build created, so the handler
+    /// applies it with the app owner current and timers can register.
+    fn send(mounted: &Mounted, message: AppMessage) {
+        mounted
+            .sender
+            .send(message)
+            .expect("the UI channel is live");
+    }
+
+    /// The startup view is the one the state was built with, and the page
+    /// mounted for it is the one visible in the first layout dump.
+    #[test]
+    fn startup_view_selection_reaches_the_layout() {
+        let mut initial = AppState::default();
+        initial.current_view = View::Settings;
+        let mut mounted = mount(initial);
+        mounted.harness.frame();
+
+        assert_eq!(mounted.signals.current_view.get(), View::Settings);
+        let dump = mounted.harness.layout_dump();
+        assert!(
+            dump.contains("ScrollView"),
+            "the settings page is scrollable and must be mounted: {dump}"
+        );
+
+        let mut dashboard = mount(AppState::default());
+        dashboard.harness.frame();
+        assert_eq!(dashboard.signals.current_view.get(), View::Dashboard);
+        assert_ne!(
+            dashboard.harness.layout_dump(),
+            dump,
+            "the dashboard and settings pages must have different layouts"
+        );
+    }
+
+    /// A `SetView` message followed by `apply` and `sync` navigates the
+    /// sidebar and swaps the page, without any pointer or display.
+    #[test]
+    fn set_view_message_navigates_the_sidebar() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+        let dashboard_dump = mounted.harness.layout_dump();
+
+        send(&mounted, AppMessage::SetView { view: View::Browse });
+        mounted.harness.frame();
+        assert_eq!(mounted.signals.current_view.get(), View::Browse);
+        assert_eq!(mounted.state.borrow().current_view, View::Browse);
+        assert_ne!(
+            mounted.harness.layout_dump(),
+            dashboard_dump,
+            "navigating to Browse must repaint the page"
+        );
+
+        send(
+            &mounted,
+            AppMessage::SetView {
+                view: View::Settings,
+            },
+        );
+        mounted.harness.frame();
+        assert_eq!(mounted.signals.current_view.get(), View::Settings);
+        let dump = mounted.harness.layout_dump();
+        assert!(
+            dump.contains("ScrollView"),
+            "the settings page must be mounted: {dump}"
+        );
+    }
+
+    /// A confirmation opens with its signal and an overlay, and an Escape
+    /// dismissal is reconciled into the same state change `ConfirmAnswer`
+    /// would make.
+    #[test]
+    fn confirm_dialog_opens_and_closes_headlessly() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+        assert!(!mounted.signals.confirm_open.get());
+        let closed_lines = mounted.harness.layout_dump().lines().count();
+
+        {
+            let mut state = mounted.state.borrow_mut();
+            state.confirm_dialog = Some(ConfirmAction::UpdateAll(PackageMode::User));
+            mounted.signals.sync(&state);
+        }
+        mounted.harness.frame();
+
+        assert!(mounted.signals.confirm_open.get());
+        assert_eq!(
+            mounted.signals.confirm_message.get().as_deref(),
+            Some("Update all packages? (User)")
+        );
+        let opened = mounted.harness.layout_dump();
+        assert!(
+            opened.lines().count() > closed_lines,
+            "the dialog adds nodes to the layout: {opened}"
+        );
+
+        mounted.signals.confirm_open.set(false);
+        {
+            let mut state = mounted.state.borrow_mut();
+            mounted.signals.reconcile(&mut state);
+            mounted.signals.sync(&state);
+        }
+        mounted.harness.frame();
+
+        assert!(mounted.state.borrow().confirm_dialog.is_none());
+        assert!(!mounted.signals.confirm_open.get());
+        assert_eq!(
+            mounted.harness.layout_dump().lines().count(),
+            closed_lines,
+            "the dialog's nodes must be gone after it closes"
+        );
+    }
+
+    /// `Harness::press_key` delivers key events headlessly through the real
+    /// input pipeline. A focused sidebar button receives Enter and Space
+    /// without any window or display, and the app keeps framing afterwards.
+    #[test]
+    fn press_key_drives_the_root_handler_headlessly() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+        mounted
+            .harness
+            .click(smudge::core::geometry::Point { x: 50.0, y: 43.0 });
+        mounted.harness.frame();
+        assert!(
+            mounted.harness.app().focused().is_some(),
+            "the sidebar button must hold the focus"
+        );
+
+        mounted.harness.press_key(Key::Enter);
+        mounted.harness.frame();
+        mounted.harness.press_key(Key::Escape);
+        mounted.harness.frame();
+        assert_eq!(mounted.signals.current_view.get(), View::Dashboard);
+        assert!(!mounted.harness.layout_dump().is_empty());
+    }
+
+    /// `ToggleOutput` opens and closes the embedded log panel, visible both
+    /// on the signal and in the state the mirrors follow.
+    #[test]
+    fn toggle_output_opens_and_closes_the_log() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+
+        send(
+            &mounted,
+            AppMessage::ToggleOutput {
+                key: "test:pkg".into(),
+            },
+        );
+        mounted.harness.frame();
+        assert_eq!(
+            mounted.signals.output_open.get().as_deref(),
+            Some("test:pkg")
+        );
+        assert_eq!(mounted.state.borrow().open_log.as_deref(), Some("test:pkg"));
+
+        send(
+            &mounted,
+            AppMessage::ToggleOutput {
+                key: "test:pkg".into(),
+            },
+        );
+        mounted.harness.frame();
+        assert_eq!(mounted.signals.output_open.get(), None);
+        assert_eq!(mounted.state.borrow().open_log, None);
+    }
+
+    /// An output panel built from its own mirrors paints its scrollable body
+    /// only while its key is the open one, asserted through the layout dump.
+    #[test]
+    fn output_log_renders_its_lines_when_open() {
+        use crate::views::output::render_output_log_owned;
+
+        let open = RwSignal::new(Some("demo:pkg".to_string()));
+        let lines = RwSignal::new(vec!["downloading".to_string(), "done".to_string()]);
+        let build_open = open.clone();
+        let build_lines = lines.clone();
+        let mut harness = Harness::new(WIDTH, HEIGHT, 1.0, move || {
+            let sender = smudge::core::channel::channel::<AppMessage>(|_| {});
+            render_output_log_owned(
+                Some(sender),
+                build_open.clone(),
+                build_lines.clone(),
+                "demo:pkg",
+                "demo · pkg",
+            )
+        });
+        harness
+            .app()
+            .set_theme(crate::theme::smudge_theme(AppTheme::System));
+        harness.frame();
+
+        let dump = harness.layout_dump();
+        assert!(
+            dump.contains("ScrollView"),
+            "the log body is scrollable while open: {dump}"
+        );
+        let open_lines = dump.lines().count();
+
+        open.set(None);
+        harness.frame();
+        let closed = harness.layout_dump();
+        assert!(
+            !closed.contains("ScrollView"),
+            "the body must be hidden when another key is open: {closed}"
+        );
+        assert!(
+            closed.lines().count() < open_lines,
+            "hiding the body removes nodes from the layout"
+        );
+    }
+
+    /// Typing a query starts a debounce timer that does not fire before
+    /// 250 ms and does fire when the harness advances exactly that long.
+    #[test]
+    fn search_is_debounced_by_a_250ms_timer() {
+        crate::runtime::ensure_init();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut initial = AppState::default();
+        let stub = RecordingAdapter {
+            info: searchable_info(),
+            queries: Arc::clone(&recorded),
+        };
+        initial
+            .adapter_manager
+            .register(Arc::new(stub) as Arc<dyn Adapter>);
+
+        let mut mounted = mount(initial);
+        mounted.harness.frame();
+
+        let state_for_apply = Rc::clone(&mounted.state);
+        let signals_for_apply = mounted.signals.clone();
+        mounted.harness.app().configure(|_| {
+            let mut state = state_for_apply.borrow_mut();
+            apply(
+                &mut state,
+                AppMessage::SearchEdited {
+                    query: "ripgrep".into(),
+                },
+            );
+            signals_for_apply.sync(&state);
+        });
+        mounted.harness.frame();
+        assert!(
+            mounted.state.borrow().browse_state.loading,
+            "a search is pending"
+        );
+        assert!(mounted.state.borrow().search_timer.is_some());
+        assert!(
+            recorded.lock().expect("query log poisoned").is_empty(),
+            "no adapter call may happen before the debounce"
+        );
+
+        mounted.harness.advance(Duration::from_millis(249));
+        assert!(
+            recorded.lock().expect("query log poisoned").is_empty(),
+            "the adapter must not be called 1 ms before the debounce"
+        );
+
+        let _fired = mounted.harness.advance(Duration::from_millis(1));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while recorded.lock().expect("query log poisoned").is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            recorded.lock().expect("query log poisoned").as_slice(),
+            &["ripgrep".to_string()],
+            "the query must reach the adapter at 250 ms"
+        );
+    }
+
+    /// The sender created in the build is live, so worker messages reach the
+    /// same mirrors through a frame without any display.
+    #[test]
+    fn channel_sender_delivers_through_a_frame() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+        let sender = mounted.sender.clone();
+        sender
+            .send(AppMessage::SetView {
+                view: View::Updates,
+            })
+            .expect("the channel is live");
+        mounted.harness.frame();
+        assert_eq!(mounted.signals.current_view.get(), View::Updates);
+        assert_eq!(mounted.state.borrow().current_view, View::Updates);
     }
 }

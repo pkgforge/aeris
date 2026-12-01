@@ -23,6 +23,16 @@ pub fn init() {
     TOKIO_RUNTIME.set(runtime).expect("Runtime already set");
 }
 
+/// Installs the runtime if no caller has done so yet.
+///
+/// Tests that drive the timer-to-worker path share one process and race with
+/// other tests that call [`init`] directly. A second `init` panics by design,
+/// so this wrapper catches it and treats an already-installed runtime as the
+/// state it wanted.
+pub fn ensure_init() {
+    let _ = std::panic::catch_unwind(init);
+}
+
 /// Spawns a task on the global Tokio runtime and returns its join handle.
 ///
 /// # Panics
