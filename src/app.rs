@@ -36,8 +36,10 @@ use smudge::core::reactive::{Get, Read, RwSignal, Set};
 
 use crate::adapters::command::{CommandAdapter, DESCRIBE_ARGS};
 use crate::core::adapter::{Adapter, AdapterError, ProgressEvent, progress_key};
+use crate::core::config::ConfigFieldType;
 use crate::core::package::{InstalledPackage, Package, failure_among};
 use crate::core::privilege::PackageMode;
+use crate::core::registry;
 use crate::runtime::tokio_spawn;
 use crate::views::manifest::{
     ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot, ManifestStatus,
@@ -223,8 +225,12 @@ pub struct PickerLine {
 pub struct SettingsEditLine {
     /// The label shown above the input.
     pub label: String,
+    /// The key of the field being edited.
+    pub key: String,
     /// The text the editor holds.
     pub input: String,
+    /// The kind of control the editor draws.
+    pub field_type: ConfigFieldType,
 }
 
 /// The signal mirrors the shell and overlays bind to.
@@ -354,6 +360,32 @@ pub struct UiSignals {
     pub output_open: RwSignal<Option<String>>,
     /// The lines of the currently selected output log.
     pub output_lines: RwSignal<Vec<String>>,
+    /// The text currently staged in the settings edit modal.
+    pub settings_edit_input: RwSignal<String>,
+    /// The startup destination shown in Settings.
+    pub settings_startup_view: RwSignal<crate::config::View>,
+    /// Whether desktop notifications are wanted, as the Settings switch shows.
+    pub settings_notifications: RwSignal<bool>,
+    /// The registries and their probes, as the Settings list shows them.
+    pub settings_registries: RwSignal<Vec<crate::views::settings::RegistryLine>>,
+    /// Whether aeris's own settings differ from what is on disk.
+    pub settings_aeris_dirty: RwSignal<bool>,
+    /// Why saving aeris's settings failed.
+    pub settings_aeris_error: RwSignal<Option<String>>,
+    /// Whether the last save of aeris's settings succeeded.
+    pub settings_aeris_success: RwSignal<bool>,
+    /// Whether a settings save is in flight.
+    pub settings_saving: RwSignal<bool>,
+    /// The active manager's configuration fields, as the Settings page shows them.
+    pub settings_fields: RwSignal<Vec<crate::views::settings::ConfigFieldLine>>,
+    /// The active manager's id, when one is driving the app.
+    pub settings_adapter_id: RwSignal<Option<String>>,
+    /// Whether the adapter's settings differ from what is on disk.
+    pub settings_adapter_dirty: RwSignal<bool>,
+    /// Why saving the adapter's settings failed.
+    pub settings_adapter_error: RwSignal<Option<String>>,
+    /// Whether the last save of the adapter's settings succeeded.
+    pub settings_adapter_success: RwSignal<bool>,
     /// Last published question-open flag, set by `sync`.
     published_question_open: std::cell::Cell<bool>,
     /// Last published confirm-open flag, set by `sync`.
@@ -364,6 +396,8 @@ pub struct UiSignals {
     published_settings_edit_open: std::cell::Cell<bool>,
     /// Last published manifest-edit-open flag, set by `sync`.
     published_manifest_edit_open: std::cell::Cell<bool>,
+    /// Last settings edit key whose input was published to the signal.
+    published_settings_edit_key: std::cell::RefCell<Option<String>>,
 }
 
 impl UiSignals {
@@ -453,11 +487,32 @@ impl UiSignals {
                     .map(|lines| lines.iter().cloned().collect())
                     .unwrap_or_default(),
             ),
+            settings_edit_input: RwSignal::new(
+                state
+                    .settings_state
+                    .edit
+                    .as_ref()
+                    .map(|e| e.input.clone())
+                    .unwrap_or_default(),
+            ),
+            settings_startup_view: RwSignal::new(state.settings_state.startup_view),
+            settings_notifications: RwSignal::new(state.settings_state.notifications),
+            settings_registries: RwSignal::new(crate::views::settings::registry_lines(state)),
+            settings_aeris_dirty: RwSignal::new(state.settings_state.aeris_dirty),
+            settings_aeris_error: RwSignal::new(state.settings_state.aeris_save_error.clone()),
+            settings_aeris_success: RwSignal::new(state.settings_state.aeris_save_success),
+            settings_saving: RwSignal::new(state.settings_state.saving),
+            settings_fields: RwSignal::new(crate::views::settings::config_field_lines(state)),
+            settings_adapter_id: RwSignal::new(state.adapter.as_ref().map(|a| a.info().id.clone())),
+            settings_adapter_dirty: RwSignal::new(state.settings_state.adapter_dirty),
+            settings_adapter_error: RwSignal::new(state.settings_state.adapter_save_error.clone()),
+            settings_adapter_success: RwSignal::new(state.settings_state.adapter_save_success),
             published_question_open: std::cell::Cell::new(state.question.is_some()),
             published_confirm_open: std::cell::Cell::new(state.confirm_dialog.is_some()),
             published_run_picker_open: std::cell::Cell::new(state.run_picker.is_some()),
             published_settings_edit_open: std::cell::Cell::new(state.settings_state.edit.is_some()),
             published_manifest_edit_open: std::cell::Cell::new(state.manifest_state.edit.is_some()),
+            published_settings_edit_key: std::cell::RefCell::new(None),
         }
     }
 
@@ -502,6 +557,22 @@ impl UiSignals {
         self.manifest_edit.set(state.manifest_state.edit.clone());
         self.published_manifest_edit_open
             .set(state.manifest_state.edit.is_some());
+        let edit_key = state
+            .settings_state
+            .edit
+            .as_ref()
+            .map(|edit| edit.key.clone());
+        if edit_key.is_some() && edit_key != *self.published_settings_edit_key.borrow() {
+            self.settings_edit_input.set(
+                state
+                    .settings_state
+                    .edit
+                    .as_ref()
+                    .map(|edit| edit.input.clone())
+                    .unwrap_or_default(),
+            );
+            *self.published_settings_edit_key.borrow_mut() = edit_key;
+        }
         self.manifest_edit_open
             .set(state.manifest_state.edit.is_some());
         self.browse_selection
@@ -580,6 +651,29 @@ impl UiSignals {
                 .map(|lines| lines.iter().cloned().collect())
                 .unwrap_or_default(),
         );
+        self.settings_startup_view
+            .set(state.settings_state.startup_view);
+        self.settings_notifications
+            .set(state.settings_state.notifications);
+        self.settings_registries
+            .set(crate::views::settings::registry_lines(state));
+        self.settings_aeris_dirty
+            .set(state.settings_state.aeris_dirty);
+        self.settings_aeris_error
+            .set(state.settings_state.aeris_save_error.clone());
+        self.settings_aeris_success
+            .set(state.settings_state.aeris_save_success);
+        self.settings_saving.set(state.settings_state.saving);
+        self.settings_fields
+            .set(crate::views::settings::config_field_lines(state));
+        self.settings_adapter_id
+            .set(state.adapter.as_ref().map(|a| a.info().id.clone()));
+        self.settings_adapter_dirty
+            .set(state.settings_state.adapter_dirty);
+        self.settings_adapter_error
+            .set(state.settings_state.adapter_save_error.clone());
+        self.settings_adapter_success
+            .set(state.settings_state.adapter_save_success);
     }
 
     /// Applies the dismissals an overlay made by writing its open flag false.
@@ -806,7 +900,9 @@ fn settings_line(state: &AppState) -> Option<SettingsEditLine> {
         .as_ref()
         .map(|edit| SettingsEditLine {
             label: edit.label.clone(),
+            key: edit.key.clone(),
             input: edit.input.clone(),
+            field_type: edit.field_type.clone(),
         })
 }
 
@@ -2258,8 +2354,216 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             let mode = state.current_mode;
             state.confirm_dialog = Some(ConfirmAction::Update(update.package, mode));
         }
+        AppMessage::SetTheme { theme } => {
+            state.selected_theme = theme;
+            state.settings_state.selected_theme = theme;
+            state.settings_state.aeris_dirty = true;
+        }
+        AppMessage::ToggleNotifications => {
+            state.settings_state.notifications = !state.settings_state.notifications;
+            state.settings_state.aeris_dirty = true;
+        }
+        AppMessage::AddRegistry => {
+            let at = state.settings_state.registries.len();
+            state
+                .settings_state
+                .registries
+                .push(registry::Source::Named {
+                    name: "new registry".to_string(),
+                    url: String::new(),
+                });
+            state.settings_state.aeris_dirty = true;
+            open_registry_edit(state, at, true);
+        }
+        AppMessage::OpenRegistryEdit { at, url } => open_registry_edit(state, at, url),
+        AppMessage::TestRegistry { at } => test_registry(state, at),
+        AppMessage::MoveRegistry { at, up } => {
+            let to = match up {
+                true if at > 0 => at - 1,
+                false if at + 1 < state.settings_state.registries.len() => at + 1,
+                _ => return,
+            };
+            state.settings_state.registries.swap(at, to);
+            state.settings_state.aeris_dirty = true;
+        }
+        AppMessage::RemoveRegistry { at } => {
+            if at < state.settings_state.registries.len() {
+                state.settings_state.registries.remove(at);
+                state.settings_state.aeris_dirty = true;
+            }
+        }
+        AppMessage::SaveAerisSettings => actions::save_aeris_settings(state),
+        AppMessage::SaveAdapterSettings => actions::save_adapter_settings(state),
+        AppMessage::RevertAdapterSettings => {
+            state.settings_state.adapter_config =
+                state.settings_state.adapter_config_original.clone();
+            state.settings_state.adapter_dirty = false;
+            state.settings_state.adapter_save_error = None;
+            state.settings_state.adapter_save_success = false;
+        }
+        AppMessage::OpenAdapterEdit { key } => {
+            let label = settings_field_label(state, &key);
+            let field_type = settings_field_type(state, &key);
+            actions::open_settings_edit(state, &key, &label, field_type);
+        }
+        AppMessage::ToggleAdapterField { key } => actions::toggle_adapter_config(state, &key),
+        AppMessage::SelectAdapterValue { key, value } => {
+            actions::apply_settings_edit_for(state, &key, value);
+        }
+        AppMessage::PickPath { key, folder } => {
+            let chosen = if folder {
+                rfd::FileDialog::new().pick_folder()
+            } else {
+                rfd::FileDialog::new().pick_file()
+            }
+            .map(|path| path.to_string_lossy().into_owned());
+            if let Some(sender) = &state.ui_sender {
+                let _ = sender.send(AppMessage::ApplyPickedPath { key, path: chosen });
+            }
+        }
+        AppMessage::ApplyPickedPath { key, path } => {
+            if let Some(path) = path {
+                actions::apply_settings_edit_for(state, &key, path);
+            }
+        }
+        AppMessage::EditRegistryByName { url } => {
+            if let Some(at) = registry_at(state, &url) {
+                open_registry_edit(state, at, false);
+            }
+        }
+        AppMessage::TestRegistryByUrl { url } => {
+            if let Some(at) = registry_at(state, &url) {
+                test_registry(state, at);
+            }
+        }
+        AppMessage::MoveRegistryByUrl { url, up } => {
+            if let Some(at) = registry_at(state, &url) {
+                let to = match up {
+                    true if at > 0 => at - 1,
+                    false if at + 1 < state.settings_state.registries.len() => at + 1,
+                    _ => return,
+                };
+                state.settings_state.registries.swap(at, to);
+                state.settings_state.aeris_dirty = true;
+            }
+        }
+        AppMessage::RemoveRegistryByUrl { url } => {
+            if let Some(at) = registry_at(state, &url) {
+                state.settings_state.registries.remove(at);
+                state.settings_state.aeris_dirty = true;
+            }
+        }
+        AppMessage::FillSettingsEdit { value } => {
+            if let Some(edit) = state.settings_state.edit.as_mut() {
+                edit.input = value;
+            }
+        }
+        AppMessage::PickModalPath { folder } => {
+            let chosen = if folder {
+                rfd::FileDialog::new().pick_folder()
+            } else {
+                rfd::FileDialog::new().pick_file()
+            }
+            .map(|path| path.to_string_lossy().into_owned());
+            if let Some(path) = chosen
+                && let Some(sender) = &state.ui_sender
+            {
+                let _ = sender.send(AppMessage::FillSettingsEdit { value: path });
+            }
+        }
     }
     expire_toasts(state);
+}
+
+/// The label a schema gives a field, for the editor opened from a value cell.
+fn settings_field_label(state: &AppState, key: &str) -> String {
+    state
+        .settings_state
+        .adapter_schema
+        .as_ref()
+        .and_then(|schema| schema.fields.iter().find(|field| field.key == key))
+        .map(|field| field.label.clone())
+        .unwrap_or_else(|| key.to_string())
+}
+
+/// The control a schema declares for a field, for the editor opened from it.
+fn settings_field_type(state: &AppState, key: &str) -> ConfigFieldType {
+    state
+        .settings_state
+        .adapter_schema
+        .as_ref()
+        .and_then(|schema| schema.fields.iter().find(|field| field.key == key))
+        .map(|field| field.field_type.clone())
+        .unwrap_or_default()
+}
+
+/// Finds a registry's position by its URL, the row's stable identity.
+fn registry_at(state: &AppState, url: &str) -> Option<usize> {
+    state
+        .settings_state
+        .registries
+        .iter()
+        .position(|source| source.url() == url)
+}
+
+/// Opens the shared editor for a registry's name or address.
+///
+/// A registry is an aeris-level setting rather than a manager field, so its
+/// editor is staged with the registry scope the message pump applies.
+fn open_registry_edit(state: &mut AppState, at: usize, url: bool) {
+    let Some(source) = state.settings_state.registries.get(at) else {
+        return;
+    };
+    let (initial, label, scope) = if url {
+        (
+            source.url().to_string(),
+            "Registry address",
+            SettingsEditScope::RegistryUrl(at),
+        )
+    } else {
+        (
+            source.name(),
+            "Registry name",
+            SettingsEditScope::RegistryName(at),
+        )
+    };
+    state.settings_state.edit = Some(SettingsEdit {
+        scope,
+        key: "registries".to_string(),
+        label: label.to_string(),
+        field_type: crate::core::config::ConfigFieldType::Text,
+        input: initial,
+    });
+    state.pending_settings_edit_focus = true;
+}
+
+/// Probes one registry and records how many adapters it offers.
+///
+/// The read runs on the shared runtime. The URL is kept alongside the result
+/// so a move or a rename does not strand the outcome on the wrong row.
+fn test_registry(state: &mut AppState, at: usize) {
+    let Some(source) = state.settings_state.registries.get(at).cloned() else {
+        return;
+    };
+    let url = source.url().to_string();
+    state
+        .settings_state
+        .registry_tests
+        .insert(url.clone(), RegistryTest::Running);
+    let sender = state.ui_sender.clone();
+    tokio_spawn(async move {
+        let (offered, errors) = registry::fetch_all(&[source]);
+        let result = match errors.first() {
+            Some(error) => Err(error
+                .strip_prefix(&format!("{url}: "))
+                .unwrap_or(error)
+                .to_string()),
+            None => Ok(offered.len()),
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(AppMessage::RegistryTestResult { url, result });
+        }
+    });
 }
 
 /// Ask the managers that can list updates for the ones available now.
@@ -4460,8 +4764,6 @@ mod tests {
         assert_eq!(lines[0], "a line");
     }
 
-    /// The answer mirror is the state's signal, so typed text is not erased.
-    #[test]
     /// A fresh open is never mistaken for an Escape dismissal.
     #[test]
     fn fresh_overlay_open_survives_reconcile() {
@@ -4481,6 +4783,8 @@ mod tests {
         assert!(state.question.is_none());
     }
 
+    /// The answer mirror is the state's signal, so typed text is not erased.
+    #[test]
     fn answer_input_is_a_shared_handle() {
         let mut state = AppState::default();
         let signals = UiSignals::from_state(&state);

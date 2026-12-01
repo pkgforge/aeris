@@ -1070,6 +1070,54 @@ pub fn open_settings_edit(
     state.pending_settings_edit_focus = true;
 }
 
+/// Applies one value to the named field without opening an editor.
+///
+/// A Select option or a path from the native picker reaches this path, so a
+/// value chosen outside the text modal follows the same override rules as a
+/// typed value.
+pub fn apply_settings_edit_for(state: &mut AppState, key: &str, raw: String) {
+    let field_type = state
+        .settings_state
+        .adapter_schema
+        .as_ref()
+        .and_then(|schema| schema.fields.iter().find(|field| field.key == key))
+        .map(|field| field.field_type.clone())
+        .unwrap_or_default();
+    let new_value = match field_type {
+        ConfigFieldType::Number => match raw.trim().parse::<i64>() {
+            Ok(number) => ConfigValue::Integer(number),
+            Err(_) => {
+                toast(
+                    state,
+                    ToastLevel::Error,
+                    format!("'{raw}' is not a valid number"),
+                );
+                return;
+            }
+        },
+        ConfigFieldType::Toggle => return,
+        _ => ConfigValue::String(raw),
+    };
+    let empty_text = matches!(&new_value, ConfigValue::String(text) if text.trim().is_empty());
+    let matches_current = state
+        .settings_state
+        .current_config
+        .values
+        .get(key)
+        .is_some_and(|current| current == &new_value);
+    if empty_text || matches_current {
+        state.settings_state.adapter_config.values.remove(key);
+    } else {
+        state
+            .settings_state
+            .adapter_config
+            .values
+            .insert(key.to_string(), new_value);
+    }
+    state.settings_state.adapter_dirty =
+        state.settings_state.adapter_config != state.settings_state.adapter_config_original;
+}
+
 /// Close the settings editor without applying anything.
 pub fn close_settings_edit(state: &mut AppState) {
     state.settings_state.edit = None;

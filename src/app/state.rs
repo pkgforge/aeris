@@ -994,6 +994,108 @@ pub enum AppMessage {
         /// The update whose package should be updated.
         update: crate::core::package::Update,
     },
+    /// The Settings theme buttons chose a new appearance.
+    SetTheme {
+        /// The appearance to apply.
+        theme: crate::theme::AppTheme,
+    },
+    /// The Settings notifications switch was pressed.
+    ToggleNotifications,
+    /// The Settings Add registry button was pressed.
+    AddRegistry,
+    /// A registry's name or address was clicked for editing.
+    OpenRegistryEdit {
+        /// The position of the registry in the trust order.
+        at: usize,
+        /// Whether the address is being edited rather than the name.
+        url: bool,
+    },
+    /// A registry's Test button was pressed.
+    TestRegistry {
+        /// The position of the registry in the trust order.
+        at: usize,
+    },
+    /// A registry's up or down button was pressed.
+    MoveRegistry {
+        /// The position of the registry in the trust order.
+        at: usize,
+        /// Whether the registry moves toward the front of the order.
+        up: bool,
+    },
+    /// A registry's Remove button was pressed.
+    RemoveRegistry {
+        /// The position of the registry in the trust order.
+        at: usize,
+    },
+    /// The Settings Save Aeris Settings button was pressed.
+    SaveAerisSettings,
+    /// The Settings Save Adapter Settings button was pressed.
+    SaveAdapterSettings,
+    /// The Settings Revert button was pressed.
+    RevertAdapterSettings,
+    /// An adapter field's value cell was clicked to open its editor.
+    OpenAdapterEdit {
+        /// The key of the field being edited.
+        key: String,
+    },
+    /// An adapter toggle field was pressed.
+    ToggleAdapterField {
+        /// The key of the field being toggled.
+        key: String,
+    },
+    /// A Select field offered one of its named alternatives.
+    SelectAdapterValue {
+        /// The field key.
+        key: String,
+        /// The chosen option.
+        value: String,
+    },
+    /// A path field's Browse button was pressed.
+    PickPath {
+        /// The field key whose value will be replaced.
+        key: String,
+        /// Whether a folder is wanted rather than a file.
+        folder: bool,
+    },
+    /// The native picker finished and its chosen path is applied.
+    ApplyPickedPath {
+        /// The field key whose value is replaced.
+        key: String,
+        /// The chosen path, or nothing when the dialog was dismissed.
+        path: Option<String>,
+    },
+    /// A registry's name was clicked, addressed by its stable URL.
+    EditRegistryByName {
+        /// The URL of the registry row.
+        url: String,
+    },
+    /// A registry's Test button was pressed, addressed by its stable URL.
+    TestRegistryByUrl {
+        /// The URL of the registry row.
+        url: String,
+    },
+    /// A registry's move button was pressed, addressed by its stable URL.
+    MoveRegistryByUrl {
+        /// The URL of the registry row.
+        url: String,
+        /// Whether the row moves toward the front of the trust order.
+        up: bool,
+    },
+    /// A registry's Remove button was pressed, addressed by its stable URL.
+    RemoveRegistryByUrl {
+        /// The URL of the registry row.
+        url: String,
+    },
+    /// The picked path should fill the open editor's input.
+    FillSettingsEdit {
+        /// The text to place in the editor input.
+        value: String,
+    },
+    /// The settings modal's Browse button was pressed.
+    PickModalPath {
+        /// Whether a folder is wanted rather than a file.
+        folder: bool,
+    },
 }
 
 impl From<ProgressEvent> for AppMessage {
@@ -1232,7 +1334,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 76 AppMessage variants can be constructed with its payload.
+    /// Every one of the 97 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1614,8 +1716,55 @@ mod tests {
                     changelog_url: None,
                 },
             },
+            AppMessage::SetTheme {
+                theme: crate::theme::AppTheme::Dark,
+            },
+            AppMessage::ToggleNotifications,
+            AppMessage::AddRegistry,
+            AppMessage::OpenRegistryEdit { at: 0, url: true },
+            AppMessage::TestRegistry { at: 0 },
+            AppMessage::MoveRegistry { at: 0, up: true },
+            AppMessage::RemoveRegistry { at: 0 },
+            AppMessage::SaveAerisSettings,
+            AppMessage::SaveAdapterSettings,
+            AppMessage::RevertAdapterSettings,
+            AppMessage::OpenAdapterEdit {
+                key: "cache_dir".into(),
+            },
+            AppMessage::ToggleAdapterField {
+                key: "verbose".into(),
+            },
+            AppMessage::SelectAdapterValue {
+                key: "mode".into(),
+                value: "fast".into(),
+            },
+            AppMessage::PickPath {
+                key: "cache_dir".into(),
+                folder: true,
+            },
+            AppMessage::ApplyPickedPath {
+                key: "cache_dir".into(),
+                path: Some("/tmp/cache".into()),
+            },
+            AppMessage::EditRegistryByName {
+                url: "https://a.invalid".into(),
+            },
+            AppMessage::TestRegistryByUrl {
+                url: "https://a.invalid".into(),
+            },
+            AppMessage::MoveRegistryByUrl {
+                url: "https://a.invalid".into(),
+                up: true,
+            },
+            AppMessage::RemoveRegistryByUrl {
+                url: "https://a.invalid".into(),
+            },
+            AppMessage::FillSettingsEdit {
+                value: "/tmp/cache".into(),
+            },
+            AppMessage::PickModalPath { folder: true },
         ];
-        assert_eq!(messages.len(), 76);
+        assert_eq!(messages.len(), 97);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));

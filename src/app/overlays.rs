@@ -414,16 +414,22 @@ fn run_picker(state: &AppState, signals: &UiSignals) -> AnyElement {
 }
 
 /// Builds the editor for one setting of the active adapter or a registry.
+///
+/// The control matches the field type carried in the mirror: Select offers
+/// the manager's named alternatives, path fields offer a native picker whose
+/// result is sent back through the message pump, Toggle offers a yes/no pair,
+/// Number accepts integer text and Text accepts a single line.
 fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
     let open = signals.settings_edit_open.clone();
     let edit_signal = signals.settings_edit.clone();
+    let editor_input = signals.settings_edit_input.clone();
     let sender = state.ui_sender.clone();
 
     panel()
         .overlay_in(Layer::Dialog, open, Placement::Cover, move || {
             let edit = edit_signal.get().unwrap_or_default();
             let title = format!("Edit {}", edit.label);
-            let input = RwSignal::new(edit.input);
+            let input = editor_input.clone();
             let save_sender = sender.clone();
             let save_input = input.clone();
             let save = button("Save").on_press(move || {
@@ -434,7 +440,8 @@ fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
             });
             let cancel = button("Cancel")
                 .on_press(close_overlay(sender.clone(), EscapeTarget::SettingsEdit));
-            column()
+
+            let mut body = column()
                 .width(px(SETTINGS_EDIT_WIDTH))
                 .padding(px(spacing::XXL))
                 .gap(Size {
@@ -445,9 +452,70 @@ fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
                 .border(1.0)
                 .border_color(ColorToken::BORDER)
                 .corner_radius(radius::LG)
-                .child(label(title.clone()).text_size(font_size::HEADING))
-                .child(text_input(input.clone()))
-                .child(actions_row(cancel, save))
+                .child(label(title).text_size(font_size::HEADING));
+
+            body = match edit.field_type {
+                crate::core::config::ConfigFieldType::Select(options) => {
+                    let mut choices = column().gap(Size {
+                        width: spacing::XXS,
+                        height: spacing::XXS,
+                    });
+                    for option in options {
+                        let option_sender = sender.clone();
+                        choices = choices.child(button(option.clone()).on_press(move || {
+                            if let Some(sender) = &option_sender {
+                                let _ = sender.send(AppMessage::ApplySettingsEdit {
+                                    value: option.clone(),
+                                });
+                            }
+                        }));
+                    }
+                    body.child(choices).child(actions_row(cancel, save))
+                }
+                crate::core::config::ConfigFieldType::PathList
+                | crate::core::config::ConfigFieldType::ExecutablePath => {
+                    let pick_sender = sender.clone();
+                    let folder = matches!(
+                        edit.field_type,
+                        crate::core::config::ConfigFieldType::PathList
+                    );
+                    body.child(text_input(input.clone()))
+                        .child(
+                            button(if folder {
+                                "Browse folder…"
+                            } else {
+                                "Browse file…"
+                            })
+                            .on_press(move || {
+                                if let Some(sender) = &pick_sender {
+                                    let _ = sender.send(AppMessage::PickModalPath { folder });
+                                }
+                            }),
+                        )
+                        .child(actions_row(cancel, save))
+                }
+                crate::core::config::ConfigFieldType::Toggle => {
+                    let mut choices = row().gap(Size {
+                        width: spacing::SM,
+                        height: spacing::SM,
+                    });
+                    for value in ["true", "false"] {
+                        let value_sender = sender.clone();
+                        choices = choices.child(button(value.to_string()).on_press(move || {
+                            if let Some(sender) = &value_sender {
+                                let _ = sender.send(AppMessage::ApplySettingsEdit {
+                                    value: value.to_string(),
+                                });
+                            }
+                        }));
+                    }
+                    body.child(choices).child(actions_row(cancel, save))
+                }
+                _ => body
+                    .child(text_input(input.clone()))
+                    .child(actions_row(cancel, save)),
+            };
+            body
         })
         .into_any()
 }
