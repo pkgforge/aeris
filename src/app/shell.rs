@@ -257,10 +257,11 @@ fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
             move || adapters.get() == View::AdapterInfo,
             placeholder_adapter_info,
         ))
-        .child(show(
-            move || manifest.get() == View::Manifest,
-            placeholder_manifest,
-        ))
+        .child(
+            panel()
+                .hidden(move || manifest.get() != View::Manifest)
+                .child(crate::views::manifest::render_manifest(state, signals)),
+        )
         .child(
             panel()
                 .hidden(move || settings.get() != View::Settings)
@@ -274,11 +275,6 @@ fn placeholder_adapter_info() -> AnyElement {
     panel()
         .child(label(View::AdapterInfo.to_string()))
         .into_any()
-}
-
-/// Renders the empty Manifest page.
-fn placeholder_manifest() -> AnyElement {
-    panel().child(label(View::Manifest.to_string())).into_any()
 }
 
 /// Lists the destinations in the order the navigation rail shows them.
@@ -674,11 +670,11 @@ mod tests {
         assert!(!context.browse_detail);
     }
 
-    /// The dispatch holds two stub arms after T28, T29, T31, T32 and T33 mount real pages.
+    /// The dispatch holds one stub arm after T34 mounts the Manifest page.
     #[test]
-    fn dispatch_has_two_stub_arms() {
+    fn dispatch_has_one_stub_arm() {
         let marker = concat!("fn ", "placeholder_");
-        assert_eq!(include_str!("shell.rs").matches(marker).count(), 2);
+        assert_eq!(include_str!("shell.rs").matches(marker).count(), 1);
     }
 
     /// The shell builds from a default state without touching a manager.

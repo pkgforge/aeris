@@ -29,10 +29,20 @@ use crate::core::registry::{self, Source};
 use crate::manifest_file::{
     ManifestLoadError, check_readable, read_entry, remove_entry, replace_packages, write_entry,
 };
+
+/// Reads one declaration for the Manifest detail panel, ignoring read errors.
+///
+/// A declaration that is not on disk, or a file that cannot be read, leaves
+/// the detail panel with no snapshot; the selection itself still stands.
+pub fn read_manifest_entry(state: &AppState, name: &str) -> Option<ManifestEntrySnapshot> {
+    manifest_path(state)
+        .and_then(|path| read_entry(&path, &name).ok())
+        .flatten()
+}
+
 use crate::runtime::tokio_spawn;
 use crate::views::manifest::{
-    ManifestApplyReport, ManifestDiff, ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot,
-    ManifestStatus,
+    ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot, ManifestStatus,
 };
 
 use super::{
@@ -1707,20 +1717,20 @@ pub fn load_manifest_diff(state: &mut AppState) {
     tokio_spawn(async move {
         let result = tokio_spawn(async move {
             match path.as_deref() {
-                Some(path) => check_readable(path).map_err(|error| error.to_string())?,
-                None => return Err(ManifestLoadError::FileMissing.to_string()),
+                Some(path) => check_readable(path)?,
+                None => return Err(ManifestLoadError::FileMissing),
             }
             adapter
                 .declarative_diff()
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| ManifestLoadError::Other(error.to_string()))
         })
         .await;
 
         let diff = match result {
             Ok(Ok(diff)) => Ok(diff),
             Ok(Err(error)) => Err(error),
-            Err(error) => Err(format!("{error}")),
+            Err(error) => Err(ManifestLoadError::Other(format!("{error}"))),
         };
 
         send(&ui_sender, AppMessage::ManifestDiff { diff });
@@ -2034,6 +2044,40 @@ pub fn import_installed_into_manifest(state: &mut AppState) {
                 state,
                 ToastLevel::Success,
                 format!("Imported {count} packages into manifest"),
+            );
+            reload_manifest_diff(state);
+        }
+        Err(error) => {
+            state.manifest_state.save_error = Some(error.clone());
+            toast(
+                state,
+                ToastLevel::Error,
+                format!("Manifest save failed: {error}"),
+            );
+        }
+    }
+}
+
+/// Write an empty packages table and reload the diff.
+///
+/// The manifest belongs to the manager, so the in-place writer keeps any
+/// other keys the file has. A failed write is reported as a toast and stored
+/// on the manifest state so the page can show it.
+pub fn create_empty_manifest(state: &mut AppState) {
+    let saved = match manifest_path(state) {
+        Some(path) => {
+            mark_self_write(state);
+            replace_packages(&path, &[])
+        }
+        None => Err(missing_manifest()),
+    };
+    match saved {
+        Ok(()) => {
+            state.manifest_state.save_error = None;
+            toast(
+                state,
+                ToastLevel::Success,
+                "Created an empty manifest".into(),
             );
             reload_manifest_diff(state);
         }

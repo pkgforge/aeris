@@ -16,8 +16,6 @@ use crate::app::{AppMessage, AppState, ConfirmAction, EscapeTarget, ToastLevel, 
 use crate::core::privilege::PackageMode;
 use crate::styles::{font_size, radius, spacing};
 use crate::theme::current_theme;
-use crate::views::manifest::ManifestEditKind;
-use smudge::widgets::checkbox;
 
 /// The maximum width of one toast, in logical pixels.
 pub const TOAST_MAX_WIDTH: f32 = 420.0;
@@ -529,102 +527,42 @@ fn manifest_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
     panel()
         .overlay_in(Layer::Dialog, open, Placement::Cover, move || {
             let Some(edit) = edit_signal.get() else {
-                return panel();
+                return panel().into_any();
             };
-            let title = match &edit.kind {
-                ManifestEditKind::Add => "Add package to manifest".to_string(),
-                ManifestEditKind::Edit(name) => format!("Edit {name}"),
+            let build_commands = edit
+                .build_commands_input
+                .split(';')
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let version = if edit.version_input.is_empty() {
+                "*".to_string()
+            } else {
+                edit.version_input.clone()
             };
-            let field_specs: [(&str, String); 12] = [
-                ("Name", edit.name_input.clone()),
-                ("Version", edit.version_input.clone()),
-                ("Repository", edit.repo_input.clone()),
-                ("Download URL", edit.url_input.clone()),
-                ("GitHub repository", edit.github_input.clone()),
-                ("GitLab repository", edit.gitlab_input.clone()),
-                ("Asset pattern", edit.asset_pattern_input.clone()),
-                ("Tag pattern", edit.tag_pattern_input.clone()),
-                ("Build commands", edit.build_commands_input.clone()),
-                ("Build dependencies", edit.build_dependencies_input.clone()),
-                ("Install patterns", edit.install_patterns_input.clone()),
-                ("Profile", edit.profile_input.clone()),
-            ];
-            let flag_specs: [(&str, bool); 3] = [
-                ("Include prereleases", edit.include_prerelease),
-                ("Pinned", edit.pinned),
-                ("Binary only", edit.binary_only),
-            ];
-            let flag_signals: [RwSignal<bool>; 3] =
-                std::array::from_fn(|index| RwSignal::new(flag_specs[index].1));
-            let editing = match &edit.kind {
-                ManifestEditKind::Add => None,
-                ManifestEditKind::Edit(name) => Some(name.clone()),
-            };
-
-            let mut inputs = Vec::new();
-            let mut body = column().gap(Size {
-                width: spacing::SM,
-                height: spacing::SM,
+            let fields: [RwSignal<String>; 12] = std::array::from_fn(|index| {
+                let value = [
+                    &edit.name_input,
+                    &version,
+                    &edit.repo_input,
+                    &edit.url_input,
+                    &edit.github_input,
+                    &edit.gitlab_input,
+                    &edit.asset_pattern_input,
+                    &edit.tag_pattern_input,
+                    &build_commands,
+                    &edit.build_dependencies_input,
+                    &edit.install_patterns_input,
+                    &edit.profile_input,
+                ][index]
+                    .clone();
+                RwSignal::new(value)
             });
-            for (name, value) in field_specs.clone() {
-                let signal = RwSignal::new(value);
-                inputs.push((name.to_string(), signal.clone()));
-                body = body.child(
-                    column()
-                        .gap(Size {
-                            width: spacing::XXS,
-                            height: spacing::XXS,
-                        })
-                        .child(
-                            label(name.to_string())
-                                .text_size(font_size::CAPTION)
-                                .text_color(ColorToken::TEXT_MUTED),
-                        )
-                        .child(text_input(signal)),
-                );
-            }
-            for (index, (name, _)) in flag_specs.iter().enumerate() {
-                body = body.child(checkbox(name.to_string(), flag_signals[index].clone()));
-            }
-
-            let save_sender = sender.clone();
-            let save_editing = editing.clone();
-            let save_flags = flag_signals.clone();
-            let save_fields: Vec<RwSignal<String>> =
-                inputs.iter().map(|(_, signal)| signal.clone()).collect();
-            let save = button("Save").on_press(move || {
-                if let Some(sender) = &save_sender {
-                    let fields: [String; 12] = std::array::from_fn(|index| {
-                        save_fields
-                            .get(index)
-                            .map(|signal| signal.get())
-                            .unwrap_or_default()
-                    });
-                    let _ = sender.send(AppMessage::ApplyManifestEdit {
-                        editing: save_editing.clone(),
-                        fields,
-                        include_prerelease: save_flags[0].get(),
-                        pinned: save_flags[1].get(),
-                        binary_only: save_flags[2].get(),
-                    });
-                }
+            let flags: [RwSignal<bool>; 3] = std::array::from_fn(|index| {
+                RwSignal::new([edit.include_prerelease, edit.pinned, edit.binary_only][index])
             });
-            let cancel = button("Cancel")
-                .on_press(close_overlay(sender.clone(), EscapeTarget::ManifestEdit));
-            column()
-                .width(px(SETTINGS_EDIT_WIDTH))
-                .padding(px(spacing::XXL))
-                .gap(Size {
-                    width: spacing::LG,
-                    height: spacing::LG,
-                })
-                .background(ColorToken::SURFACE)
-                .border(1.0)
-                .border_color(ColorToken::BORDER)
-                .corner_radius(radius::LG)
-                .child(label(title.clone()).text_size(font_size::HEADING))
-                .child(body)
-                .child(actions_row(cancel, save))
+            crate::views::manifest::manifest_edit_form(&edit, &fields, &flags, &sender)
         })
         .into_any()
 }

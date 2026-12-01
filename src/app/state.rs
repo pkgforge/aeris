@@ -715,8 +715,8 @@ pub enum AppMessage {
     },
     /// The result of comparing a manifest with the installed set.
     ManifestDiff {
-        /// The reconciliation, or the reason it failed.
-        diff: Result<ManifestDiff, String>,
+        /// The reconciliation, or why the manifest could not be read.
+        diff: Result<ManifestDiff, crate::manifest_file::ManifestLoadError>,
     },
     /// The report from applying a manifest diff.
     ManifestApplied {
@@ -879,6 +879,37 @@ pub enum AppMessage {
     ManifestChanged,
     /// The manifest file needs to be reloaded from disk.
     ReloadManifest,
+    /// The Manifest view's Reload button was pressed.
+    ManifestReload,
+    /// The Manifest view's Apply button was pressed.
+    ManifestApplyRequest,
+    /// The Manifest view's Add package button was pressed.
+    ManifestAdd,
+    /// The Manifest view's Edit button was pressed for one entry.
+    ManifestEditOpen {
+        /// The name of the declaration to edit.
+        name: String,
+    },
+    /// The Manifest view's Remove button was pressed for one entry.
+    ManifestRemoveRequest {
+        /// The name of the declaration to remove.
+        name: String,
+    },
+    /// The Manifest view's Import installed button was pressed.
+    ManifestImportRequest,
+    /// The Import installed confirmation was accepted.
+    ManifestImport,
+    /// The Manifest view's Create empty button was pressed.
+    CreateEmptyManifest,
+    /// A row in the Manifest diff was selected for the detail panel.
+    SelectManifestEntry {
+        /// The name of the selected declaration.
+        name: String,
+    },
+    /// The Manifest detail panel was closed.
+    ClearManifestSelection,
+    /// The Manifest view's prune switch was pressed.
+    ToggleManifestPrune,
     /// A manager was retried or forgotten.
     AdapterAvailability {
         /// The manager whose availability changed.
@@ -1334,7 +1365,7 @@ mod tests {
         ));
     }
 
-    /// Every one of the 97 AppMessage variants can be constructed with its payload.
+    /// Every one of the 108 AppMessage variants can be constructed with its payload.
     #[test]
     fn app_message_variants_carry_their_payloads() {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -1570,6 +1601,23 @@ mod tests {
             },
             AppMessage::ManifestChanged,
             AppMessage::ReloadManifest,
+            AppMessage::ManifestReload,
+            AppMessage::ManifestApplyRequest,
+            AppMessage::ManifestAdd,
+            AppMessage::ManifestEditOpen {
+                name: "demo".into(),
+            },
+            AppMessage::ManifestRemoveRequest {
+                name: "demo".into(),
+            },
+            AppMessage::ManifestImportRequest,
+            AppMessage::ManifestImport,
+            AppMessage::CreateEmptyManifest,
+            AppMessage::SelectManifestEntry {
+                name: "demo".into(),
+            },
+            AppMessage::ClearManifestSelection,
+            AppMessage::ToggleManifestPrune,
             AppMessage::AdapterAvailability {
                 adapter_id: "soar".into(),
                 available: true,
@@ -1764,7 +1812,7 @@ mod tests {
             },
             AppMessage::PickModalPath { folder: true },
         ];
-        assert_eq!(messages.len(), 97);
+        assert_eq!(messages.len(), 108);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));

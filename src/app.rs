@@ -42,7 +42,7 @@ use crate::core::privilege::PackageMode;
 use crate::core::registry;
 use crate::runtime::tokio_spawn;
 use crate::views::manifest::{
-    ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot, ManifestStatus,
+    ManifestApplyReport, ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot, ManifestStatus,
 };
 
 /// A compact, cloneable mirror of one package used by reactive progress views.
@@ -334,6 +334,24 @@ pub struct UiSignals {
     pub answer_input: RwSignal<String>,
     /// The reason the last manifest apply failed.
     pub manifest_status: RwSignal<String>,
+    /// The resolved path of the manifest file, or the default label.
+    pub manifest_path: RwSignal<Option<String>>,
+    /// Whether applying the diff also removes undeclared packages.
+    pub manifest_prune: RwSignal<bool>,
+    /// Whether an apply is in flight.
+    pub manifest_applying: RwSignal<bool>,
+    /// The diff rows the five sections and summary chips render.
+    pub manifest_rows: RwSignal<Vec<crate::views::manifest::ManifestEntryLine>>,
+    /// Whether the loaded diff has an install, update or removal.
+    pub manifest_has_changes: RwSignal<bool>,
+    /// The report from the most recent apply.
+    pub manifest_last_report: RwSignal<Option<ManifestApplyReport>>,
+    /// The reason the most recent apply failed.
+    pub manifest_apply_error: RwSignal<Option<String>>,
+    /// The reason the most recent manifest save failed.
+    pub manifest_save_error: RwSignal<Option<String>>,
+    /// The snapshot shown in the detail panel.
+    pub manifest_detail: RwSignal<Option<ManifestEntrySnapshot>>,
     /// Whether an update check has completed at least once.
     pub updates_checked: RwSignal<bool>,
     /// How many managers are enabled.
@@ -467,7 +485,22 @@ impl UiSignals {
             syncing: RwSignal::new(state.adapter_view.syncing.is_some()),
             updates_loading: RwSignal::new(state.updates_state.loading),
             answer_input: state.answer_input.clone(),
-            manifest_status: RwSignal::new(manifest_status_line(&state.manifest_state.status)),
+            manifest_status: RwSignal::new(manifest_status_text(&state.manifest_state.status)),
+            manifest_path: RwSignal::new(
+                state
+                    .manifest_state
+                    .path
+                    .as_ref()
+                    .map(|path| path.display().to_string()),
+            ),
+            manifest_prune: RwSignal::new(state.manifest_state.prune),
+            manifest_applying: RwSignal::new(state.manifest_state.applying),
+            manifest_rows: RwSignal::new(manifest_rows(&state.manifest_state.status)),
+            manifest_has_changes: RwSignal::new(manifest_has_changes(&state.manifest_state.status)),
+            manifest_last_report: RwSignal::new(state.manifest_state.last_report),
+            manifest_apply_error: RwSignal::new(state.manifest_state.apply_error.clone()),
+            manifest_save_error: RwSignal::new(state.manifest_state.save_error.clone()),
+            manifest_detail: RwSignal::new(state.manifest_state.selected_snapshot.clone()),
             updates_checked: RwSignal::new(state.updates_state.checked),
             adapter_count: RwSignal::new(state.adapter_manager.enabled_adapters().len()),
             unhealthy_count: RwSignal::new(
@@ -630,7 +663,28 @@ impl UiSignals {
         self.syncing.set(state.adapter_view.syncing.is_some());
         self.updates_loading.set(state.updates_state.loading);
         self.manifest_status
-            .set(manifest_status_line(&state.manifest_state.status));
+            .set(manifest_status_text(&state.manifest_state.status));
+        self.manifest_path.set(
+            state
+                .manifest_state
+                .path
+                .as_ref()
+                .map(|path| path.display().to_string()),
+        );
+        self.manifest_prune.set(state.manifest_state.prune);
+        self.manifest_applying.set(state.manifest_state.applying);
+        self.manifest_rows
+            .set(manifest_rows(&state.manifest_state.status));
+        self.manifest_has_changes
+            .set(manifest_has_changes(&state.manifest_state.status));
+        self.manifest_last_report
+            .set(state.manifest_state.last_report);
+        self.manifest_apply_error
+            .set(state.manifest_state.apply_error.clone());
+        self.manifest_save_error
+            .set(state.manifest_state.save_error.clone());
+        self.manifest_detail
+            .set(state.manifest_state.selected_snapshot.clone());
         self.updates_checked.set(state.updates_state.checked);
         self.adapter_count
             .set(state.adapter_manager.enabled_adapters().len());
@@ -1062,14 +1116,23 @@ fn installed_entry_lines(state: &AppState) -> Vec<InstalledLine> {
 }
 
 /// Writes the manifest status as the short banner text a view can show.
-fn manifest_status_line(status: &ManifestStatus) -> String {
+fn manifest_status_text(status: &ManifestStatus) -> String {
+    crate::views::manifest::manifest_status_line(status).text
+}
+
+/// Copies the loaded diff's rows, or an empty list when nothing was loaded.
+fn manifest_rows(status: &ManifestStatus) -> Vec<crate::views::manifest::ManifestEntryLine> {
     match status {
-        ManifestStatus::Idle => "Idle".to_string(),
-        ManifestStatus::Loading => "Loading".to_string(),
-        ManifestStatus::FileMissing => "Manifest file missing".to_string(),
-        ManifestStatus::ParseError(error) => format!("Parse error: {error}"),
-        ManifestStatus::Loaded(_) => "Loaded".to_string(),
-        ManifestStatus::Failed(error) => format!("Failed: {error}"),
+        ManifestStatus::Loaded(diff) => crate::views::manifest::manifest_entry_lines(diff),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the loaded diff has a change Apply could enact.
+fn manifest_has_changes(status: &ManifestStatus) -> bool {
+    match status {
+        ManifestStatus::Loaded(diff) => crate::views::manifest::has_changes(diff),
+        _ => false,
     }
 }
 
@@ -1876,8 +1939,25 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
         AppMessage::ManifestDiff { diff } => {
             state.manifest_state.status = match diff {
                 Ok(diff) => ManifestStatus::Loaded(diff),
-                Err(error) => ManifestStatus::Failed(error),
+                Err(crate::manifest_file::ManifestLoadError::FileMissing) => {
+                    ManifestStatus::FileMissing
+                }
+                Err(crate::manifest_file::ManifestLoadError::Parse(error)) => {
+                    ManifestStatus::ParseError(error)
+                }
+                Err(crate::manifest_file::ManifestLoadError::Other(error)) => {
+                    ManifestStatus::Failed(error)
+                }
             };
+            if let Some(name) = state.manifest_state.selected_entry.clone() {
+                match actions::read_manifest_entry(state, &name) {
+                    Some(snapshot) => state.manifest_state.selected_snapshot = Some(snapshot),
+                    None => {
+                        state.manifest_state.selected_entry = None;
+                        state.manifest_state.selected_snapshot = None;
+                    }
+                }
+            }
         }
         AppMessage::ManifestApplied { report } => {
             state.manifest_state.applying = false;
@@ -2172,6 +2252,10 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             {
                 check_updates(state);
             }
+            if view == View::Manifest && matches!(state.manifest_state.status, ManifestStatus::Idle)
+            {
+                actions::load_manifest_diff(state);
+            }
         }
         AppMessage::ToggleOutput { key } => {
             if state.open_log.as_deref() == Some(key.as_str()) {
@@ -2193,7 +2277,32 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             }
         },
         AppMessage::ManifestChanged => actions::process_manifest_watch(state),
-        AppMessage::ReloadManifest => actions::reload_manifest_diff(state),
+        AppMessage::ReloadManifest | AppMessage::ManifestReload => {
+            actions::reload_manifest_diff(state)
+        }
+        AppMessage::ManifestApplyRequest => actions::request_manifest_apply(state),
+        AppMessage::ManifestAdd => actions::open_manifest_add(state),
+        AppMessage::ManifestEditOpen { name } => actions::open_manifest_edit(state, name),
+        AppMessage::ManifestRemoveRequest { name } => {
+            state.confirm_dialog = Some(ConfirmAction::RemoveManifestEntry { name });
+        }
+        AppMessage::ManifestImportRequest => {
+            state.confirm_dialog = Some(ConfirmAction::ImportInstalledManifest);
+        }
+        AppMessage::ManifestImport => actions::import_installed_into_manifest(state),
+        AppMessage::CreateEmptyManifest => actions::create_empty_manifest(state),
+        AppMessage::SelectManifestEntry { name } => {
+            let snapshot = actions::read_manifest_entry(state, &name);
+            state.manifest_state.selected_entry = Some(name);
+            state.manifest_state.selected_snapshot = snapshot;
+        }
+        AppMessage::ClearManifestSelection => {
+            state.manifest_state.selected_entry = None;
+            state.manifest_state.selected_snapshot = None;
+        }
+        AppMessage::ToggleManifestPrune => {
+            state.manifest_state.prune = !state.manifest_state.prune;
+        }
         AppMessage::AdapterAvailability {
             adapter_id,
             available,
@@ -4845,5 +4954,66 @@ mod tests {
 
         assert!(state.confirm_dialog.is_none());
         assert!(!signals.confirm_open.get());
+    }
+    /// Entering the Manifest page starts the first diff load from Idle.
+    #[test]
+    fn selecting_the_manifest_view_starts_the_first_load() {
+        let mut state = AppState::default();
+        assert!(matches!(
+            state.manifest_state.status,
+            crate::views::manifest::ManifestStatus::Idle
+        ));
+
+        apply(
+            &mut state,
+            AppMessage::SetView {
+                view: View::Manifest,
+            },
+        );
+
+        assert!(!matches!(
+            state.manifest_state.status,
+            crate::views::manifest::ManifestStatus::Idle
+        ));
+    }
+
+    /// A load result maps each error kind onto its own status variant.
+    #[test]
+    fn manifest_diff_errors_keep_their_status_variant() {
+        use crate::manifest_file::ManifestLoadError;
+        let mut state = AppState::default();
+
+        apply(
+            &mut state,
+            AppMessage::ManifestDiff {
+                diff: Err(ManifestLoadError::FileMissing),
+            },
+        );
+        assert!(matches!(
+            state.manifest_state.status,
+            crate::views::manifest::ManifestStatus::FileMissing
+        ));
+
+        apply(
+            &mut state,
+            AppMessage::ManifestDiff {
+                diff: Err(ManifestLoadError::Parse("bad".into())),
+            },
+        );
+        assert!(matches!(
+            state.manifest_state.status,
+            crate::views::manifest::ManifestStatus::ParseError(_)
+        ));
+
+        apply(
+            &mut state,
+            AppMessage::ManifestDiff {
+                diff: Err(ManifestLoadError::Other("oops".into())),
+            },
+        );
+        assert!(matches!(
+            state.manifest_state.status,
+            crate::views::manifest::ManifestStatus::Failed(_)
+        ));
     }
 }
