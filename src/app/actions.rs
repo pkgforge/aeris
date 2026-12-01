@@ -5,9 +5,8 @@
 //! handlers fan out over adapters on the shared runtime and hand their results
 //! back to the UI through [`UiSender`], carrying the generation or request id
 //! that lets a stale reply be discarded. They take `&mut AppState` in place of
-//! GPUI's `cx` and `Entity`. The manifest read and write helpers here are
-//! local until T30 provides `crate::manifest_file`; converge there then.
-
+//! GPUI's `cx` and `Entity`. Manifest-file edits are delegated to
+//! `crate::manifest_file`, which owns the in-place TOML reader and writer.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,6 +26,9 @@ use crate::core::config::{ConfigFieldType, ConfigValue};
 use crate::core::package::{InstalledPackage, Package, failure_among};
 use crate::core::privilege::PackageMode;
 use crate::core::registry::{self, Source};
+use crate::manifest_file::{
+    ManifestLoadError, check_readable, read_entry, remove_entry, replace_packages, write_entry,
+};
 use crate::runtime::tokio_spawn;
 use crate::views::manifest::{
     ManifestApplyReport, ManifestDiff, ManifestEditKind, ManifestEditModal, ManifestEntrySnapshot,
@@ -933,424 +935,6 @@ fn is_recent_self_write(state: &AppState) -> bool {
         .is_some_and(|at| at.elapsed() < SELF_WRITE_DEBOUNCE)
 }
 
-/// The reason a manifest file the manager named is not there.
-fn manifest_file_missing() -> String {
-    "Manifest file is missing".to_string()
-}
-
-/// A version written for any release is shown as an empty box.
-fn unstarred(version: &str) -> String {
-    if version == "*" {
-        String::new()
-    } else {
-        version.to_string()
-    }
-}
-
-/// An empty box means the declaration accepts whatever version is available.
-fn starred(version: &str) -> String {
-    if version.is_empty() {
-        "*".to_string()
-    } else {
-        version.to_string()
-    }
-}
-
-/// Split a written-in list into its separate entries.
-fn split_list(written: &str, separator: char) -> Vec<String> {
-    written
-        .split(separator)
-        .map(|part| part.trim().to_string())
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
-/// Set or drop a text key in an inline table.
-fn upsert_str_inline(table: &mut toml_edit::InlineTable, key: &str, value: &str) {
-    if value.is_empty() {
-        table.remove(key);
-    } else {
-        table.insert(key, value.into());
-    }
-}
-
-/// Set or drop a boolean key in an inline table.
-fn upsert_bool_inline(table: &mut toml_edit::InlineTable, key: &str, value: bool) {
-    if value {
-        table.insert(key, true.into());
-    } else {
-        table.remove(key);
-    }
-}
-
-/// Set or drop a text key in a table.
-fn upsert_str_table(table: &mut toml_edit::Table, key: &str, value: &str) {
-    if value.is_empty() {
-        table.remove(key);
-    } else {
-        table.insert(key, toml_edit::value(value.to_string()));
-    }
-}
-
-/// Set or drop a boolean key in a table.
-fn upsert_bool_table(table: &mut toml_edit::Table, key: &str, value: bool) {
-    if value {
-        table.insert(key, toml_edit::value(true));
-    } else {
-        table.remove(key);
-    }
-}
-
-/// Write a snapshot's fields into the inline table an entry already used.
-fn upsert_inline_fields(table: &mut toml_edit::InlineTable, snapshot: &ManifestEntrySnapshot) {
-    table.insert("version", starred(&snapshot.version).into());
-
-    upsert_str_inline(table, "repo", &snapshot.repo);
-    upsert_str_inline(table, "url", &snapshot.url);
-    upsert_str_inline(table, "github", &snapshot.github);
-    upsert_str_inline(table, "gitlab", &snapshot.gitlab);
-    upsert_str_inline(table, "asset_pattern", &snapshot.asset_pattern);
-    upsert_str_inline(table, "tag_pattern", &snapshot.tag_pattern);
-    upsert_str_inline(table, "profile", &snapshot.profile);
-    upsert_bool_inline(table, "include_prerelease", snapshot.include_prerelease);
-    upsert_bool_inline(table, "pinned", snapshot.pinned);
-    upsert_bool_inline(table, "binary_only", snapshot.binary_only);
-
-    if snapshot.install_patterns.is_empty() {
-        table.remove("install_patterns");
-    } else {
-        let mut array = toml_edit::Array::new();
-        for pattern in split_list(&snapshot.install_patterns, ',') {
-            array.push(pattern);
-        }
-        table.insert("install_patterns", toml_edit::Value::Array(array));
-    }
-
-    let wants_commands = !snapshot.build_commands.is_empty();
-    let wants_dependencies = !snapshot.build_dependencies.is_empty();
-    if wants_commands || wants_dependencies {
-        let existing = match table.get_mut("build") {
-            Some(toml_edit::Value::InlineTable(build)) => Some(build),
-            _ => None,
-        };
-        let owned;
-        let build_ref = if let Some(build) = existing {
-            build
-        } else {
-            owned = toml_edit::InlineTable::new();
-            table.insert("build", toml_edit::Value::InlineTable(owned.clone()));
-            match table.get_mut("build").unwrap() {
-                toml_edit::Value::InlineTable(build) => build,
-                _ => unreachable!(),
-            }
-        };
-        if wants_commands {
-            let mut array = toml_edit::Array::new();
-            for command in split_list(&snapshot.build_commands, ';') {
-                array.push(command);
-            }
-            build_ref.insert("commands", toml_edit::Value::Array(array));
-        } else {
-            build_ref.remove("commands");
-        }
-        if wants_dependencies {
-            let mut array = toml_edit::Array::new();
-            for dependency in split_list(&snapshot.build_dependencies, ',') {
-                array.push(dependency);
-            }
-            build_ref.insert("dependencies", toml_edit::Value::Array(array));
-        } else {
-            build_ref.remove("dependencies");
-        }
-    } else if let Some(toml_edit::Value::InlineTable(build)) = table.get_mut("build") {
-        build.remove("commands");
-        build.remove("dependencies");
-        if build.is_empty() {
-            table.remove("build");
-        }
-    }
-}
-
-/// Write a snapshot's fields into the full table an entry already used.
-fn upsert_table_fields(table: &mut toml_edit::Table, snapshot: &ManifestEntrySnapshot) {
-    table.insert("version", toml_edit::value(starred(&snapshot.version)));
-
-    upsert_str_table(table, "repo", &snapshot.repo);
-    upsert_str_table(table, "url", &snapshot.url);
-    upsert_str_table(table, "github", &snapshot.github);
-    upsert_str_table(table, "gitlab", &snapshot.gitlab);
-    upsert_str_table(table, "asset_pattern", &snapshot.asset_pattern);
-    upsert_str_table(table, "tag_pattern", &snapshot.tag_pattern);
-    upsert_str_table(table, "profile", &snapshot.profile);
-    upsert_bool_table(table, "include_prerelease", snapshot.include_prerelease);
-    upsert_bool_table(table, "pinned", snapshot.pinned);
-    upsert_bool_table(table, "binary_only", snapshot.binary_only);
-
-    if snapshot.install_patterns.is_empty() {
-        table.remove("install_patterns");
-    } else {
-        let mut array = toml_edit::Array::new();
-        for pattern in split_list(&snapshot.install_patterns, ',') {
-            array.push(pattern);
-        }
-        table.insert("install_patterns", toml_edit::value(array));
-    }
-
-    let wants_commands = !snapshot.build_commands.is_empty();
-    let wants_dependencies = !snapshot.build_dependencies.is_empty();
-    if wants_commands || wants_dependencies {
-        let item = table
-            .entry("build")
-            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
-        if let toml_edit::Item::Table(build) = item {
-            build.set_implicit(false);
-            if wants_commands {
-                let mut array = toml_edit::Array::new();
-                for command in split_list(&snapshot.build_commands, ';') {
-                    array.push(command);
-                }
-                build.insert("commands", toml_edit::value(array));
-            } else {
-                build.remove("commands");
-            }
-            if wants_dependencies {
-                let mut array = toml_edit::Array::new();
-                for dependency in split_list(&snapshot.build_dependencies, ',') {
-                    array.push(dependency);
-                }
-                build.insert("dependencies", toml_edit::value(array));
-            } else {
-                build.remove("dependencies");
-            }
-        }
-    } else if let Some(toml_edit::Item::Table(build)) = table.get_mut("build") {
-        build.remove("commands");
-        build.remove("dependencies");
-        if build.is_empty() {
-            table.remove("build");
-        }
-    }
-}
-
-/// Read the manifest as an editable document, starting one when it is absent.
-fn read_or_new(path: &Path) -> Result<toml_edit::DocumentMut, String> {
-    if path.exists() {
-        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        content
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| e.to_string())
-    } else {
-        Ok("[packages]\n"
-            .parse::<toml_edit::DocumentMut>()
-            .expect("static template parses"))
-    }
-}
-
-/// Write the document to a temporary file first, then rename it into place.
-fn atomic_write(path: &Path, document: &toml_edit::DocumentMut) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut temporary = path.to_path_buf();
-    let name = temporary
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "packages.toml".to_string());
-    temporary.set_file_name(format!("{name}.tmp"));
-    std::fs::write(&temporary, document.to_string()).map_err(|e| e.to_string())?;
-    std::fs::rename(&temporary, path).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Whether the manifest is there and readable before asking the manager to
-/// work out what it would change.
-fn check_readable(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Err(manifest_file_missing());
-    }
-
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    toml::from_str::<toml::Value>(&text)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-/// Read one declaration from the manifest, or nothing when it is not there.
-fn read_manifest_entry(path: &Path, name: &str) -> Result<Option<ManifestEntrySnapshot>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let document: toml::Value = toml::from_str(&text).map_err(|e| e.to_string())?;
-    let Some(specification) = document
-        .get("packages")
-        .and_then(toml::Value::as_table)
-        .and_then(|packages| packages.get(name))
-    else {
-        return Ok(None);
-    };
-
-    let mut snapshot = ManifestEntrySnapshot {
-        name: name.to_string(),
-        ..Default::default()
-    };
-
-    if let Some(version) = specification.as_str() {
-        snapshot.version = unstarred(version);
-        return Ok(Some(snapshot));
-    }
-
-    let Some(options) = specification.as_table() else {
-        return Ok(Some(snapshot));
-    };
-
-    let text_at = |key: &str| {
-        options
-            .get(key)
-            .and_then(toml::Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-    let flag_at = |key: &str| {
-        options
-            .get(key)
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(false)
-    };
-    let joined = |key: &str, separator: &str| {
-        options
-            .get(key)
-            .and_then(toml::Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(toml::Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(separator)
-            })
-            .unwrap_or_default()
-    };
-
-    snapshot.version = unstarred(&text_at("version"));
-    snapshot.repo = text_at("repo");
-    snapshot.url = text_at("url");
-    snapshot.github = text_at("github");
-    snapshot.gitlab = text_at("gitlab");
-    snapshot.asset_pattern = text_at("asset_pattern");
-    snapshot.tag_pattern = text_at("tag_pattern");
-    snapshot.include_prerelease = flag_at("include_prerelease");
-    snapshot.profile = text_at("profile");
-    snapshot.pinned = flag_at("pinned");
-    snapshot.binary_only = flag_at("binary_only");
-    snapshot.install_patterns = joined("install_patterns", ", ");
-
-    if let Some(build) = options.get("build").and_then(toml::Value::as_table) {
-        let list = |key: &str, separator: &str| {
-            build
-                .get(key)
-                .and_then(toml::Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(toml::Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(separator)
-                })
-                .unwrap_or_default()
-        };
-        snapshot.build_commands = list("commands", "; ");
-        snapshot.build_dependencies = list("dependencies", ", ");
-    }
-
-    Ok(Some(snapshot))
-}
-
-/// Write one declaration, keeping the form it was already written in.
-fn write_manifest_entry(path: &Path, snapshot: &ManifestEntrySnapshot) -> Result<(), String> {
-    let mut document = read_or_new(path)?;
-    let packages = document
-        .entry("packages")
-        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-    let packages = packages
-        .as_table_mut()
-        .ok_or_else(|| "packages entry is not a table".to_string())?;
-
-    let existing = packages.get(&snapshot.name);
-    let was_simple = matches!(
-        existing,
-        Some(toml_edit::Item::Value(toml_edit::Value::String(_)))
-    );
-    let was_inline = matches!(
-        existing,
-        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(_)))
-    );
-    let was_table = matches!(existing, Some(toml_edit::Item::Table(_)));
-    let existed = existing.is_some();
-    let surroundings = packages
-        .key(&snapshot.name)
-        .map(|key| key.leaf_decor().clone());
-
-    if !snapshot.needs_detailed() && (was_simple || !existed) {
-        packages.insert(&snapshot.name, toml_edit::value(starred(&snapshot.version)));
-
-        if let (Some(surroundings), Some(mut key)) =
-            (surroundings, packages.key_mut(&snapshot.name))
-        {
-            *key.leaf_decor_mut() = surroundings;
-        }
-
-        return atomic_write(path, &document);
-    }
-
-    if was_inline {
-        if let Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) =
-            packages.get_mut(&snapshot.name)
-        {
-            upsert_inline_fields(table, snapshot);
-        }
-    } else if was_table {
-        if let Some(toml_edit::Item::Table(table)) = packages.get_mut(&snapshot.name) {
-            upsert_table_fields(table, snapshot);
-        }
-    } else {
-        let mut table = toml_edit::Table::new();
-        upsert_table_fields(&mut table, snapshot);
-        packages.insert(&snapshot.name, toml_edit::Item::Table(table));
-    }
-
-    atomic_write(path, &document)
-}
-
-/// Drop one declaration from a manifest file, leaving the rest alone.
-fn drop_manifest_entry(path: &Path, name: &str) -> Result<(), String> {
-    let mut document = read_or_new(path)?;
-
-    if let Some(packages) = document
-        .get_mut("packages")
-        .and_then(|item| item.as_table_mut())
-    {
-        packages.remove(name);
-    }
-
-    atomic_write(path, &document)
-}
-
-/// Replace every declaration with the given names and versions.
-fn replace_packages(path: &Path, entries: &[(String, String)]) -> Result<(), String> {
-    let mut document = read_or_new(path)?;
-    let mut packages = toml_edit::Table::new();
-
-    for (name, version) in entries {
-        packages.insert(name, toml_edit::value(starred(version)));
-    }
-
-    document.insert("packages", toml_edit::Item::Table(packages));
-
-    atomic_write(path, &document)
-}
-
 /// Apply the settings on screen to aeris's own configuration and write it.
 ///
 /// The registry list is written as the list, whatever it was read from, so a
@@ -2074,11 +1658,14 @@ pub fn load_manifest_diff(state: &mut AppState) {
 
     tokio_spawn(async move {
         let result = tokio_spawn(async move {
-            check_readable(path.as_deref().unwrap_or(Path::new("")))?;
+            match path.as_deref() {
+                Some(path) => check_readable(path).map_err(|error| error.to_string())?,
+                None => return Err(ManifestLoadError::FileMissing.to_string()),
+            }
             adapter
                 .declarative_diff()
                 .await
-                .map_err(|error| format!("{error}"))
+                .map_err(|error| error.to_string())
         })
         .await;
 
@@ -2202,7 +1789,7 @@ pub fn open_manifest_add(state: &mut AppState) {
 /// Open the editor for one declaration, or a fresh one when it is not there.
 pub fn open_manifest_edit(state: &mut AppState, name: String) {
     let read = manifest_path(state)
-        .map(|path| read_manifest_entry(&path, &name))
+        .map(|path| read_entry(&path, &name))
         .transpose();
     let snapshot = match read {
         Ok(Some(Some(snapshot))) => snapshot,
@@ -2292,7 +1879,7 @@ pub fn apply_manifest_edit(state: &mut AppState) {
         if original != &snapshot.name {
             if let Some(path) = manifest_path(state) {
                 mark_self_write(state);
-                if let Err(error) = drop_manifest_entry(&path, original) {
+                if let Err(error) = remove_entry(&path, original) {
                     state.manifest_state.save_error = Some(error.clone());
                     toast(
                         state,
@@ -2312,7 +1899,7 @@ pub fn apply_manifest_edit(state: &mut AppState) {
     let saved = match manifest_path(state) {
         Some(path) => {
             mark_self_write(state);
-            write_manifest_entry(&path, &snapshot)
+            write_entry(&path, &snapshot)
         }
         None => Err(missing_manifest()),
     };
@@ -2337,7 +1924,7 @@ pub fn remove_manifest_entry(state: &mut AppState, name: String) {
     let removed = match manifest_path(state) {
         Some(path) => {
             mark_self_write(state);
-            drop_manifest_entry(&path, &name)
+            remove_entry(&path, &name)
         }
         None => Err(missing_manifest()),
     };
@@ -3091,8 +2678,8 @@ mod tests {
             pinned: true,
             ..Default::default()
         };
-        super::write_manifest_entry(&path, &written).expect("should write");
-        let read = super::read_manifest_entry(&path, "tool")
+        super::write_entry(&path, &written).expect("should write");
+        let read = crate::manifest_file::read_entry(&path, "tool")
             .expect("should read")
             .expect("should be there");
         assert_eq!(read.version, "1.2.3");
@@ -3105,14 +2692,14 @@ mod tests {
             name: "any".into(),
             ..Default::default()
         };
-        super::write_manifest_entry(&path, &star).expect("should write");
+        super::write_entry(&path, &star).expect("should write");
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()
                 .contains("any = \"*\"")
         );
         assert_eq!(
-            super::read_manifest_entry(&path, "any")
+            crate::manifest_file::read_entry(&path, "any")
                 .unwrap()
                 .unwrap()
                 .version,
@@ -3173,14 +2760,15 @@ mod tests {
         let path = std::env::temp_dir().join("aeris-t20-missing.toml");
         let _ = std::fs::remove_file(&path);
         assert_eq!(
-            super::check_readable(&path),
-            Err("Manifest file is missing".to_string())
+            super::check_readable(&path).unwrap_err().to_string(),
+            "Manifest file is missing"
         );
         let _ = std::fs::write(&path, "not valid [ toml");
         assert!(super::check_readable(&path).is_err());
         assert!(
             !super::check_readable(&path)
                 .unwrap_err()
+                .to_string()
                 .contains("Manifest file is missing")
         );
         let _ = std::fs::remove_file(&path);
