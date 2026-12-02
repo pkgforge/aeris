@@ -8,13 +8,19 @@
 
 use smudge::core::channel::UiSender;
 use smudge::core::element::{AnyElement, for_each};
-use smudge::core::reactive::RwSignal;
+use smudge::core::reactive::{Memo, RwSignal};
+use smudge::image::load_svg_bytes;
 use smudge::prelude::*;
+use smudge::widgets::virtual_list_keyed;
+use std::rc::Rc;
 
 use crate::app::{AppMessage, AppState, ManagerLimit, UiSignals, UpdateLine};
+use crate::assets::CHECK_ICON;
+use crate::components::button::{labeled_button, sized_button, toolbar_button};
+use crate::components::list::{CARD_ESTIMATE, spaced_row};
+use crate::components::shown::shown;
 use crate::core::privilege::PackageMode;
 use crate::styles::{font_size, radius, spacing};
-use crate::theme::current_theme;
 use crate::views::browse::{adapter_badge, format_bytes_pub};
 
 /// Builds the Updates page from the state and its signal mirrors.
@@ -66,15 +72,18 @@ pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement
         );
 
     let note_when = scope_note.clone();
-    title_block = title_block.child(show(
-        move || note_when.get().is_some(),
-        move || {
-            let note_text = scope_note.clone();
-            label(move || note_text.get().unwrap_or_default())
-                .text_size(font_size::CAPTION)
-                .text_color(ColorToken::TEXT_MUTED)
-        },
-    ));
+    title_block = title_block.child(
+        shown(
+            move || note_when.get().is_some(),
+            move || {
+                let note_text = scope_note.clone();
+                label(move || note_text.get().unwrap_or_default())
+                    .text_size(font_size::CAPTION)
+                    .text_color(ColorToken::TEXT_MUTED)
+            },
+        )
+        .column(),
+    );
 
     let busy_loading = loading.clone();
     let busy_updating = updating.clone();
@@ -83,35 +92,33 @@ pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement
     let update_all_sender = sender.clone();
     let update_all_entries = entries.clone();
     let update_all_busy = is_busy.clone();
-    let update_all = show(
-        move || !update_all_entries.get().is_empty() && !update_all_busy(),
-        move || {
-            let update_all_sender = update_all_sender.clone();
-            button("Update All").primary().on_press(move || {
-                if let Some(sender) = &update_all_sender {
-                    let _ = sender.send(AppMessage::ConfirmUpdateAll);
-                }
-            })
-        },
-    );
+    let update_all = sized_button("Update All", font_size::SMALL)
+        .primary()
+        .padding_xy(Size {
+            width: 18.0,
+            height: spacing::SM,
+        })
+        .corner_radius(radius::MD)
+        .on_press(move || {
+            if let Some(sender) = &update_all_sender {
+                let _ = sender.send(AppMessage::ConfirmUpdateAll);
+            }
+        })
+        .hidden(move || update_all_entries.get().is_empty() || update_all_busy());
 
     let check_busy = is_busy.clone();
     let check_sender = sender.clone();
-    let check = show(
-        move || !check_busy(),
-        move || {
-            let check_sender = check_sender.clone();
-            button("Check").on_press(move || {
-                if let Some(sender) = &check_sender {
-                    let _ = sender.send(AppMessage::CheckUpdates);
-                }
-            })
-        },
-    );
+    let check = toolbar_button("Check")
+        .on_press(move || {
+            if let Some(sender) = &check_sender {
+                let _ = sender.send(AppMessage::CheckUpdates);
+            }
+        })
+        .hidden(move || check_busy());
 
     let sync_sender = sender.clone();
     let syncing_label = syncing.clone();
-    let sync = button(move || {
+    let sync = toolbar_button(move || {
         if syncing_label.get() {
             "Syncing...".to_string()
         } else {
@@ -157,6 +164,7 @@ pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement
         .grow(1.0)
         .min_height(px(0.0))
         .width(pct(100.0))
+        .padding(px(spacing::XL))
         .gap(Size {
             width: spacing::MD,
             height: spacing::MD,
@@ -174,38 +182,46 @@ pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement
     let note_updating = updating.clone();
     let when_checked = note_checked.clone();
     let when_limits = note_limits.clone();
-    body = body.child(show(
-        move || when_checked.get() && !when_limits.get().is_empty(),
-        move || {
-            render_notes(
-                &note_sender,
-                &note_checked,
-                &note_limits,
-                &note_progress,
-                &note_open,
-                &note_lines,
-                &note_keys,
-                &note_updating,
-                &note_busy,
-            )
-        },
-    ));
+    body = body.child(
+        shown(
+            move || when_checked.get() && !when_limits.get().is_empty(),
+            move || {
+                render_notes(
+                    &note_sender,
+                    &note_checked,
+                    &note_limits,
+                    &note_progress,
+                    &note_open,
+                    &note_lines,
+                    &note_keys,
+                    &note_updating,
+                    &note_busy,
+                )
+            },
+        )
+        .column(),
+    );
+
+    body = body.child(results);
 
     let selection_when = selection.clone();
     let bar_selection = selection.clone();
     let bar_sender = sender.clone();
-    body = body.child(show(move || !selection_when.get().is_empty(), {
-        move || update_action_bar(bar_selection.clone(), bar_sender.clone())
-    }));
+    body = body.child(
+        shown(move || !selection_when.get().is_empty(), {
+            move || update_action_bar(bar_selection.clone(), bar_sender.clone())
+        })
+        .column(),
+    );
 
-    body.child(results)
+    body
 }
 
 /// Builds the results region, switching between loading, error, empty and
 /// list states as the mirrors report them.
 fn render_results(
     sender: &Option<UiSender<AppMessage>>,
-    entries: &RwSignal<Vec<UpdateLine>>,
+    entries: &RwSignal<Rc<[UpdateLine]>>,
     selection: &RwSignal<Vec<String>>,
     loading: &RwSignal<bool>,
     checked: &RwSignal<bool>,
@@ -218,27 +234,42 @@ fn render_results(
 ) -> AnyElement {
     let loading_entries = entries.clone();
     let loading_flag = loading.clone();
-    let first_load = show(
+    let first_load_grow = entries.clone();
+    let first_load_loading = loading.clone();
+    let first_load = shown(
         move || loading_flag.get() && loading_entries.get().is_empty(),
         || {
             column()
-                .grow(1.0)
+                .width(pct(100.0))
+                .height(pct(100.0))
                 .align_items(Align::Center)
                 .justify_content(Justify::Center)
                 .child(label("Checking for updates...").text_size(font_size::BODY))
         },
-    );
+    )
+    .column()
+    .grow(move || {
+        if first_load_loading.get() && first_load_grow.get().is_empty() {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
     let error_when = error.clone();
     let failed_loading = loading.clone();
-    let failed = show(
+    let failed_grow = error.clone();
+    let failed_load_grow = loading.clone();
+    let failed = shown(
         move || !failed_loading.get() && error_when.get().is_some(),
         {
             let error_text = error.clone();
             move || {
                 let error_text = error_text.clone();
                 column()
-                    .grow(1.0)
+                    .width(pct(100.0))
+                    .height(pct(100.0))
                     .align_items(Align::Center)
                     .justify_content(Justify::Center)
                     .child(
@@ -247,20 +278,33 @@ fn render_results(
                     )
             }
         },
-    );
+    )
+    .column()
+    .grow(move || {
+        if !failed_load_grow.get() && failed_grow.get().is_some() {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
     let empty_entries = entries.clone();
     let empty_loading = loading.clone();
     let empty_error = error.clone();
     let empty_checked = checked.clone();
-    let empty = show(
+    let empty_grow = entries.clone();
+    let empty_load_grow = loading.clone();
+    let empty_error_grow = error.clone();
+    let empty = shown(
         move || {
             !empty_loading.get() && empty_error.get().is_none() && empty_entries.get().is_empty()
         },
         move || {
             let empty_checked = empty_checked.clone();
             column()
-                .grow(1.0)
+                .width(pct(100.0))
+                .height(pct(100.0))
                 .align_items(Align::Center)
                 .justify_content(Justify::Center)
                 .child(
@@ -274,12 +318,25 @@ fn render_results(
                     .text_size(font_size::BODY),
                 )
         },
-    );
+    )
+    .column()
+    .grow(move || {
+        if !empty_load_grow.get() && empty_error_grow.get().is_none() && empty_grow.get().is_empty()
+        {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
     let list_loading = loading.clone();
     let list_error = error.clone();
     let list_entries = entries.clone();
-    let cards = show(
+    let cards_grow = entries.clone();
+    let cards_load_grow = loading.clone();
+    let cards_error_grow = error.clone();
+    let cards = shown(
         move || !list_loading.get() && list_error.get().is_none() && !list_entries.get().is_empty(),
         {
             let sender = sender.clone();
@@ -292,9 +349,10 @@ fn render_results(
             let rows_entries = entries.clone();
             move || {
                 let all_entries = rows_entries.clone();
-                scroll(column().grow(1.0).child(for_each(
-                    { move || all_entries.get() },
+                virtual_list_keyed(
+                    move || all_entries.get(),
                     |line: &UpdateLine| line.key.clone(),
+                    CARD_ESTIMATE,
                     {
                         let sender = sender.clone();
                         let selection = selection.clone();
@@ -304,29 +362,43 @@ fn render_results(
                         let output_lines = output_lines.clone();
                         let output_keys = output_keys.clone();
                         let entries_for_rows = rows_entries.clone();
-                        move |line: UpdateLine| {
-                            update_card(
-                                &line,
+                        move |line: &UpdateLine| {
+                            spaced_row(update_card(
+                                line,
                                 sender.clone(),
-                                entries_for_rows.clone(),
+                                row_entry(&entries_for_rows, &line.key),
                                 selection.clone(),
                                 updating.clone(),
                                 progress.clone(),
                                 output_open.clone(),
                                 output_lines.clone(),
                                 output_keys.clone(),
-                            )
+                            ))
                         }
                     },
-                )))
+                )
                 .grow(1.0)
                 .min_height(px(0.0))
             }
         },
-    );
+    )
+    .column()
+    .grow(move || {
+        if !cards_load_grow.get()
+            && cards_error_grow.get().is_none()
+            && !cards_grow.get().is_empty()
+        {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
     column()
+        .width(pct(100.0))
         .grow(1.0)
+        .min_height(px(0.0))
         .child(first_load)
         .child(failed)
         .child(empty)
@@ -353,7 +425,7 @@ fn render_notes(
 ) -> AnyElement {
     let notes_checked = checked.clone();
     let notes_limits = limits.clone();
-    show(
+    shown(
         move || notes_checked.get() && !notes_limits.get().is_empty(),
         {
             let sender = sender.clone();
@@ -372,33 +444,41 @@ fn render_notes(
                         width: spacing::XS,
                         height: spacing::XS,
                     })
-                    .child(for_each(
-                        { move || all_limits.get() },
-                        |limit: &ManagerLimit| limit.adapter_id.clone(),
-                        {
-                            let sender = sender.clone();
-                            let progress = progress.clone();
-                            let output_open = output_open.clone();
-                            let output_lines = output_lines.clone();
-                            let output_keys = output_keys.clone();
-                            let updating = updating.clone();
-                            let loading = loading.clone();
-                            let limits_for_rows = notes_limits.clone();
-                            move |limit: ManagerLimit| {
-                                manager_note(
-                                    &limit,
-                                    sender.clone(),
-                                    limits_for_rows.clone(),
-                                    progress.clone(),
-                                    output_open.clone(),
-                                    output_lines.clone(),
-                                    output_keys.clone(),
-                                    updating.clone(),
-                                    loading.clone(),
-                                )
-                            }
-                        },
-                    ))
+                    .child(
+                        for_each(
+                            { move || all_limits.get() },
+                            |limit: &ManagerLimit| limit.adapter_id.clone(),
+                            {
+                                let sender = sender.clone();
+                                let progress = progress.clone();
+                                let output_open = output_open.clone();
+                                let output_lines = output_lines.clone();
+                                let output_keys = output_keys.clone();
+                                let updating = updating.clone();
+                                let loading = loading.clone();
+                                let limits_for_rows = notes_limits.clone();
+                                move |limit: ManagerLimit| {
+                                    manager_note(
+                                        &limit,
+                                        sender.clone(),
+                                        limits_for_rows.clone(),
+                                        progress.clone(),
+                                        output_open.clone(),
+                                        output_lines.clone(),
+                                        output_keys.clone(),
+                                        updating.clone(),
+                                        loading.clone(),
+                                    )
+                                }
+                            },
+                        )
+                        .column()
+                        .width(pct(100.0))
+                        .gap(Size {
+                            width: spacing::XS,
+                            height: spacing::XS,
+                        }),
+                    )
             }
         },
     )
@@ -449,84 +529,72 @@ fn manager_note(
                     None => format!("{} {}", name, said),
                 }
             })
+            .grow(1.0)
+            .min_width(px(0.0))
             .text_size(font_size::SMALL)
             .text_color(ColorToken::TEXT_MUTED),
-        )
-        .child(show(
-            {
-                let when_progress = progress.clone();
-                let key = manager_key.clone();
-                move || has_status(&when_progress, &key)
-            },
-            {
-                let pill_sender = sender.clone();
-                let pill_open = output_open.clone();
-                let pill_keys = output_keys.clone();
-                let pill_progress = progress.clone();
-                let key = manager_key.clone();
-                let status_key = key.clone();
-                let output_key = key.clone();
-                let label_key = key.clone();
-                move || {
-                    let keys = pill_keys.clone();
-                    let status_progress = pill_progress.clone();
-                    let has_key = output_key.clone();
-                    let status_key_inner = label_key.clone();
-                    panel().child(crate::views::output::status_pill_reactive(
-                        pill_sender.clone(),
-                        pill_open.clone(),
-                        move || has_output(&keys, &has_key),
-                        &status_key,
-                        move || status_text(&status_progress, &status_key_inner),
-                    ))
-                }
-            },
-        ))
-        .child(show(
-            {
-                let can_limits = limits.clone();
-                let id = adapter_id.clone();
-                let when_progress = progress.clone();
-                let when_updating = updating.clone();
-                let when_loading = loading.clone();
-                let key = manager_key.clone();
-                move || {
-                    limit_from(&can_limits, &id).is_some_and(|limit| limit.can_update_all)
-                        && !has_status(&when_progress, &key)
-                        && when_updating.get().is_none()
-                        && !when_loading.get()
-                }
-            },
-            {
-                let button_sender = sender.clone();
-                let button_limits = limits.clone();
-                let id = adapter_id.clone();
-                let fallback = fallback_name.clone();
-                move || {
-                    let button_sender = button_sender.clone();
-                    let button_limits = button_limits.clone();
-                    let id = id.clone();
-                    let fallback = fallback.clone();
-                    button("Update all").on_press(move || {
-                        if let Some(sender) = &button_sender {
-                            let name = limit_from(&button_limits, &id)
-                                .map(|limit| limit.adapter_name)
-                                .unwrap_or_else(|| fallback.clone());
-                            let _ = sender.send(AppMessage::ConfirmUpdateEverythingIn {
-                                adapter_id: id.clone(),
-                                adapter_name: name,
-                            });
-                        }
-                    })
-                }
-            },
-        ));
+        );
+
+    let pill_sender = sender.clone();
+    let pill_open = output_open.clone();
+    let pill_keys = output_keys.clone();
+    let pill_progress = progress.clone();
+    let pill_key = manager_key.clone();
+    let pill_status_key = pill_key.clone();
+    let pill_output_key = pill_key.clone();
+    let pill_label_key = pill_key.clone();
+    let pill_when_progress = progress.clone();
+    let pill_when_key = manager_key.clone();
+    let pill = panel().hidden(move || !has_status(&pill_when_progress, &pill_when_key));
+    let pill = pill.child(crate::views::output::status_pill_reactive(
+        pill_sender,
+        pill_open,
+        move || has_output(&pill_keys, &pill_output_key),
+        &pill_status_key,
+        move || status_text(&pill_progress, &pill_label_key),
+    ));
+
+    let button_sender = sender.clone();
+    let button_limits = limits.clone();
+    let button_id = adapter_id.clone();
+    let button_fallback = fallback_name.clone();
+    let when_limits = limits.clone();
+    let when_id = adapter_id.clone();
+    let when_progress = progress.clone();
+    let when_key = manager_key.clone();
+    let when_updating = updating.clone();
+    let when_loading = loading.clone();
+    let update_all = toolbar_button("Update all")
+        .shrink(0.0)
+        .on_press(move || {
+            if let Some(sender) = &button_sender {
+                let name = limit_from(&button_limits, &button_id)
+                    .map(|limit| limit.adapter_name)
+                    .unwrap_or_else(|| button_fallback.clone());
+                let _ = sender.send(AppMessage::ConfirmUpdateEverythingIn {
+                    adapter_id: button_id.clone(),
+                    adapter_name: name,
+                });
+            }
+        })
+        .hidden(move || {
+            !limit_from(&when_limits, &when_id).is_some_and(|limit| limit.can_update_all)
+                || has_status(&when_progress, &when_key)
+                || when_updating.get().is_some()
+                || when_loading.get()
+        });
+
+    let note = note.child(pill).child(update_all);
 
     let titled = limit_from(&limits, &adapter_id)
         .map(|limit| format!("{} · {}", limit.adapter_id, limit.adapter_name))
         .unwrap_or_else(|| format!("{} · {}", adapter_id, fallback_name));
     column()
         .width(pct(100.0))
+        .gap(Size {
+            width: spacing::XS,
+            height: spacing::XS,
+        })
         .child(note)
         .child(gated_output_log(
             &sender,
@@ -572,19 +640,43 @@ fn update_action_bar(
                     width: spacing::SM,
                     height: spacing::SM,
                 })
-                .child(button("Clear").on_press(move || {
-                    if let Some(sender) = &clear_sender {
-                        let _ = sender.send(AppMessage::ClearUpdateSelection);
-                    }
-                }))
                 .child(
-                    button(move || format!("Update {}", selection.get().len())).on_press(
-                        move || {
+                    panel()
+                        .padding_xy(Size {
+                            width: 14.0,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(ColorToken::SURFACE)
+                        .border(1.0)
+                        .border_color(ColorToken::BORDER)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &clear_sender {
+                                let _ = sender.send(AppMessage::ClearUpdateSelection);
+                            }
+                        })
+                        .child(label("Clear").text_size(font_size::SMALL)),
+                )
+                .child(
+                    panel()
+                        .padding_xy(Size {
+                            width: 14.0,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(ColorToken::ACCENT)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
                             if let Some(sender) = &update_sender {
                                 let _ = sender.send(AppMessage::ConfirmUpdateBatch);
                             }
-                        },
-                    ),
+                        })
+                        .child(
+                            label(move || format!("Update {}", selection.get().len()))
+                                .text_size(font_size::SMALL)
+                                .text_color(ColorToken::ACCENT_TEXT),
+                        ),
                 ),
         )
         .into_any()
@@ -594,7 +686,7 @@ fn update_action_bar(
 fn update_card(
     line: &UpdateLine,
     sender: Option<UiSender<AppMessage>>,
-    entries: RwSignal<Vec<UpdateLine>>,
+    entry: Memo<Option<UpdateLine>>,
     selection: RwSignal<Vec<String>>,
     updating: RwSignal<Option<String>>,
     progress: RwSignal<Vec<crate::app::PackageLine>>,
@@ -605,9 +697,6 @@ fn update_card(
     let key = line.key.clone();
     let progress_key = line.progress_key.clone();
     let adapter_id = line.adapter_id.clone();
-    let palette = current_theme(crate::app::AppTheme::System);
-    let success_tint = semantic_tint(palette.success, 0.2);
-    let warning_tint = semantic_tint(palette.warning, 0.2);
 
     let tick_sender = sender.clone();
     let bg_signal = selection.clone();
@@ -637,6 +726,8 @@ fn update_card(
             }
         })
         .cursor(Cursor::Pointer)
+        .align_items(Align::Center)
+        .justify_content(Justify::Center)
         .on_press(move || {
             if let Some(sender) = &tick_sender {
                 let _ = sender.send(AppMessage::ToggleUpdateSelection {
@@ -644,12 +735,19 @@ fn update_card(
                 });
             }
         })
-        .child(show(
-            move || check_when.get().contains(&check_key),
-            || label("\u{2713}").text_size(12.0),
-        ));
+        .child(
+            shown(
+                move || check_when.get().contains(&check_key),
+                || {
+                    image(load_svg_bytes(CHECK_ICON, 12.0))
+                        .width(px(12.0))
+                        .height(px(12.0))
+                },
+            )
+            .column(),
+        );
 
-    let mut header = row()
+    let header = row()
         .align_items(Align::Center)
         .gap(Size {
             width: spacing::XS,
@@ -657,19 +755,22 @@ fn update_card(
         })
         .child(
             label({
-                let rows = entries.clone();
-                let id = key.clone();
+                let rows = entry.clone();
                 let fallback = line.name.clone();
                 move || {
-                    update_from(&rows, &id)
+                    rows.get()
                         .map(|update| update.name)
                         .unwrap_or_else(|| fallback.clone())
                 }
             })
-            .text_size(font_size::HEADING),
+            .min_width(px(0.0))
+            .max_lines(Some(1))
+            .text_size(font_size::HEADING)
+            .weight(FontWeight::SEMI_BOLD),
         )
         .child(
             panel()
+                .shrink(0.0)
                 .padding_xy(Size {
                     width: spacing::XS,
                     height: spacing::XXXS,
@@ -680,19 +781,23 @@ fn update_card(
                 .border_color(ColorToken::BORDER)
                 .child(
                     label({
-                        let rows = entries.clone();
-                        let id = key.clone();
+                        let rows = entry.clone();
                         let fallback = line.current_version.clone();
                         move || {
-                            update_from(&rows, &id)
+                            rows.get()
                                 .map(|update| update.current_version)
                                 .unwrap_or_else(|| fallback.clone())
                         }
                     })
-                    .text_size(font_size::CAPTION),
+                    .text_size(font_size::CAPTION)
+                    .text_color(ColorToken::TEXT_MUTED),
                 ),
         )
-        .child(label("\u{2192}").text_size(font_size::SMALL))
+        .child(
+            label("\u{2192}")
+                .text_size(font_size::SMALL)
+                .text_color(ColorToken::TEXT_MUTED),
+        )
         .child(
             panel()
                 .padding_xy(Size {
@@ -700,43 +805,25 @@ fn update_card(
                     height: spacing::XXXS,
                 })
                 .corner_radius(radius::SM)
-                .background(success_tint)
+                .background(ColorToken("success_faint"))
+                .border(1.0)
+                .border_color(ColorToken("success_soft"))
                 .child(
                     label({
-                        let rows = entries.clone();
-                        let id = key.clone();
+                        let rows = entry.clone();
                         let fallback = line.new_version.clone();
                         move || {
-                            update_from(&rows, &id)
+                            rows.get()
                                 .map(|update| update.new_version)
                                 .unwrap_or_else(|| fallback.clone())
                         }
                     })
-                    .text_size(font_size::CAPTION),
+                    .text_size(font_size::CAPTION)
+                    .weight(FontWeight::MEDIUM)
+                    .text_color(ColorToken("success")),
                 ),
         )
         .child(adapter_badge(&adapter_id));
-
-    header = header.child(show(
-        {
-            let rows = entries.clone();
-            let id = key.clone();
-            move || update_from(&rows, &id).is_some_and(|update| update.is_security)
-        },
-        {
-            let tint = warning_tint;
-            move || {
-                panel()
-                    .padding_xy(Size {
-                        width: spacing::XS,
-                        height: spacing::XXXS,
-                    })
-                    .corner_radius(radius::SM)
-                    .background(tint)
-                    .child(label("Security").text_size(font_size::BADGE))
-            }
-        },
-    ));
 
     let mut info_row = row()
         .align_items(Align::Center)
@@ -746,24 +833,18 @@ fn update_card(
         })
         .min_width(px(0.0));
 
-    info_row = info_row.child(show(
+    info_row = info_row.child(shown(
         {
-            let rows = entries.clone();
-            let id = key.clone();
-            move || {
-                update_from(&rows, &id)
-                    .and_then(|update| update.download_size)
-                    .is_some()
-            }
+            let rows = entry.clone();
+            move || rows.get().and_then(|update| update.download_size).is_some()
         },
         {
-            let rows = entries.clone();
-            let id = key.clone();
+            let rows = entry.clone();
             move || {
                 let rows = rows.clone();
-                let id = id.clone();
                 label(move || {
-                    let bytes = update_from(&rows, &id)
+                    let bytes = rows
+                        .get()
                         .and_then(|update| update.download_size)
                         .unwrap_or(0);
                     format!("Download: {}", format_bytes_pub(bytes))
@@ -773,6 +854,29 @@ fn update_card(
             }
         },
     ));
+
+    info_row = info_row.child(
+        panel()
+            .shrink(0.0)
+            .padding_xy(Size {
+                width: spacing::XS,
+                height: spacing::XXXS,
+            })
+            .corner_radius(radius::SM)
+            .background(ColorToken("warning_faint"))
+            .border(1.0)
+            .border_color(ColorToken("warning_soft"))
+            .hidden({
+                let rows = entry.clone();
+                move || !rows.get().is_some_and(|update| update.is_security)
+            })
+            .child(
+                label("Security")
+                    .text_size(font_size::BADGE)
+                    .weight(FontWeight::MEDIUM)
+                    .text_color(ColorToken("warning")),
+            ),
+    );
 
     let bar_progress = progress.clone();
     let bar_key = progress_key.clone();
@@ -785,7 +889,7 @@ fn update_card(
         })
         .child(header)
         .child(info_row)
-        .child(show(
+        .child(shown(
             {
                 let bar_progress = bar_progress.clone();
                 let bar_key = bar_key.clone();
@@ -815,7 +919,7 @@ fn update_card(
     let busy_progress = progress.clone();
     let busy_updating = updating.clone();
     let busy_key = progress_key.clone();
-    left = left.child(show(
+    left = left.child(shown(
         {
             let busy_progress = busy_progress.clone();
             let busy_updating = busy_updating.clone();
@@ -859,11 +963,11 @@ fn update_card(
 
     let update_progress = progress.clone();
     let update_updating = updating.clone();
-    let update_entries = entries.clone();
+    let update_entries = entry.clone();
     let update_key = key.clone();
     let update_sender = sender.clone();
     let update_progress_key = progress_key.clone();
-    buttons = buttons.child(show(
+    buttons = buttons.child(shown(
         {
             let rows = update_entries.clone();
             let id = update_key.clone();
@@ -871,21 +975,32 @@ fn update_card(
             let when_progress = update_progress.clone();
             let when_updating = update_updating.clone();
             move || {
-                update_from(&rows, &id).is_some_and(|update| update.can_update_one)
+                rows.get().is_some_and(|update| update.can_update_one)
                     && !is_busy_key(&when_updating, &when_progress, &id, &pkey)
             }
         },
         {
             let rows = update_entries.clone();
-            let id = update_key.clone();
             let button_sender = update_sender.clone();
             move || {
                 let rows = rows.clone();
-                let id = id.clone();
                 let button_sender = button_sender.clone();
-                button("Update").on_press(move || {
+                labeled_button(
+                    label("Update")
+                        .text_size(font_size::SMALL)
+                        .weight(FontWeight::MEDIUM),
+                )
+                .accessible_label("Update")
+                .primary()
+                .padding_xy(Size {
+                    width: spacing::LG,
+                    height: spacing::XS,
+                })
+                .corner_radius(radius::MD)
+                .border(0.0)
+                .on_press(move || {
                     if let Some(sender) = &button_sender {
-                        if let Some(update) = update_from(&rows, &id) {
+                        if let Some(update) = rows.get() {
                             let _ = sender.send(AppMessage::ConfirmUpdate {
                                 update: update.update.clone(),
                             });
@@ -905,7 +1020,10 @@ fn update_card(
     let card = panel()
         .width(pct(100.0))
         .min_width(px(0.0))
-        .padding(px(spacing::MD))
+        .padding_xy(Size {
+            width: spacing::LG,
+            height: spacing::MD,
+        })
         .corner_radius(radius::MD)
         .background(move || {
             if bg_signal.get().contains(&bg_key) {
@@ -917,7 +1035,7 @@ fn update_card(
         .border(1.0)
         .border_color(move || {
             if border_signal.get().contains(&border_key) {
-                smudge::core::theme::ColorValue::from(ColorToken::ACCENT)
+                smudge::core::theme::ColorValue::from(ColorToken("primary_soft"))
             } else {
                 smudge::core::theme::ColorValue::from(ColorToken::BORDER)
             }
@@ -932,6 +1050,7 @@ fn update_card(
         })
         .child(
             row()
+                .width(pct(100.0))
                 .align_items(Align::Center)
                 .gap(Size {
                     width: spacing::MD,
@@ -942,10 +1061,10 @@ fn update_card(
                 .child(buttons),
         );
 
-    let titled_entities = entries.clone();
-    let titled_id = key.clone();
+    let titled_entities = entry.clone();
     let titled_fallback = format!("{} · {}", adapter_id, line.name);
-    let titled = update_from(&titled_entities, &titled_id)
+    let titled = titled_entities
+        .get()
         .map(|update| format!("{} · {}", update.adapter_id, update.name))
         .unwrap_or(titled_fallback);
     column()
@@ -980,7 +1099,7 @@ fn gated_output_log(
     let build_lines = lines.clone();
     let build_key = key.to_string();
     let build_title = titled.to_string();
-    show(
+    shown(
         move || when_open.get().as_deref() == Some(open_key.as_str()),
         move || {
             crate::views::output::render_output_log_owned(
@@ -996,34 +1115,12 @@ fn gated_output_log(
     .into_any()
 }
 
-/// Turns one palette entry and an alpha fraction into a card tint.
-fn semantic_tint(color: [f32; 4], alpha: f32) -> Color {
-    let [h, s, l, _] = color;
-    let hue = h * 360.0;
-    let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let second = chroma * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
-    let light = l - chroma / 2.0;
-    let (r, g, b) = if hue < 60.0 {
-        (chroma, second, 0.0)
-    } else if hue < 180.0 {
-        (0.0, chroma, second)
-    } else if hue < 300.0 {
-        (second, 0.0, chroma)
-    } else {
-        (chroma, 0.0, second)
-    };
-    let channel = |value: f32| ((value * 255.0 + 0.5).floor()).clamp(0.0, 255.0) as u8;
-    Color::rgba(
-        channel(r + light),
-        channel(g + light),
-        channel(b + light),
-        channel(alpha),
-    )
-}
-
-/// Finds the current form of one update entry by its unique key.
-fn update_from(entries: &RwSignal<Vec<UpdateLine>>, key: &str) -> Option<UpdateLine> {
-    entries.get().into_iter().find(|line| line.key == key)
+/// Follows the update whose unique key is `key`, so a card's bindings read
+/// its own line instead of searching the whole list each time.
+fn row_entry(entries: &RwSignal<Rc<[UpdateLine]>>, key: &str) -> Memo<Option<UpdateLine>> {
+    let entries = entries.clone();
+    let key = key.to_string();
+    Memo::new(move || entries.with(|lines| lines.iter().find(|line| line.key == key).cloned()))
 }
 
 /// Finds the current form of one manager limit by its adapter id.

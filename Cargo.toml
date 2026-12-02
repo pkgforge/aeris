@@ -10,7 +10,7 @@ keywords = ["package-manager", "gui", "soar", "linux"]
 categories = ["gui"]
 
 [dependencies]
-smudge = { path = "/home/qaidvoid/dev/personal/smudge/crates/smudge", features = ["image", "image-svg"] }
+smudge = { path = "/home/qaidvoid/dev/personal/smudge/crates/smudge", features = ["image", "image-svg", "system-fonts"] }
 async-trait = "0.1.89"
 env_logger = "0.11.8"
 log = "0.4.29"

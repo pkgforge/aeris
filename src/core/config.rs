@@ -42,7 +42,7 @@ pub struct ConfigField {
 }
 
 /// The control used to show and edit a configuration field.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub enum ConfigFieldType {
     /// A free text box. This is the default when no type is named.
     #[default]

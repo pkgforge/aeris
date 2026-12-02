@@ -7,10 +7,10 @@
 
 use smudge::commands::{self, ResizeEdge};
 use smudge::core::style::{Edges, Length};
-use smudge::image::load_svg;
+use smudge::image::load_svg_bytes;
 use smudge::prelude::*;
 
-use crate::assets::CLOSE_ICON;
+use crate::assets::{CLOSE_ICON_BYTES, svg_with_color};
 use crate::styles::{radius, spacing};
 
 /// The width of a window edge that can be grabbed to resize it.
@@ -50,25 +50,29 @@ pub fn start_move() {
 /// to offer and mean nothing on a tiled window. The close button takes its
 /// own press so a click on it never starts a header drag.
 pub fn window_controls() -> impl IntoElement {
-    row().margin(px(spacing::SM)).child(
-        panel()
-            .width(px(26.0))
-            .height(px(26.0))
-            .corner_radius(radius::SM)
-            .cursor(Cursor::Pointer)
-            .background(ColorToken::SURFACE)
-            .align_items(Align::Center)
-            .justify_content(Justify::Center)
-            .text_color(ColorToken::TEXT_MUTED)
-            .hover(|style| style.background(ColorToken::SURFACE_HOVER))
-            .on_pointer_down(|_| {})
-            .on_press(commands::close)
-            .child(
-                image(load_svg(CLOSE_ICON, 16.0))
+    row()
+        .child(panel().width(px(spacing::SM)).height(px(1.0)))
+        .child(
+            panel()
+                .width(px(26.0))
+                .height(px(26.0))
+                .corner_radius(radius::SM)
+                .cursor(Cursor::Pointer)
+                .align_items(Align::Center)
+                .justify_content(Justify::Center)
+                .text_color(ColorToken::TEXT_MUTED)
+                .hover(|style| style.background(ColorToken::SURFACE_HOVER))
+                .on_pointer_down(|_| {})
+                .on_press(commands::close)
+                .child(
+                    image(load_svg_bytes(
+                        svg_with_color(CLOSE_ICON_BYTES, "#8A8F98"),
+                        16.0,
+                    ))
                     .width(px(16.0))
                     .height(px(16.0)),
-            ),
-    )
+                ),
+        )
 }
 
 /// The eight resize handles, mounted over everything else in the window.
@@ -391,10 +395,10 @@ mod tests {
         app.frame();
         let mut rects = Vec::new();
         app.visit_nodes(|_, _, rect| rects.push(rect));
-        let button = rects[2];
-        let icon = rects[3];
-        assert_eq!(button, Rect::new(8.0, 8.0, 34.0, 34.0));
-        assert_eq!(icon, Rect::new(13.0, 13.0, 29.0, 29.0));
+        let button = rects[3];
+        let icon = rects[4];
+        assert_eq!(button, Rect::new(8.0, 0.0, 34.0, 26.0));
+        assert_eq!(icon, Rect::new(13.0, 5.0, 29.0, 21.0));
         assert_eq!(icon.x0 - button.x0, button.x1 - icon.x1);
         assert_eq!(icon.y0 - button.y0, button.y1 - icon.y1);
     }

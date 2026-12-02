@@ -13,9 +13,12 @@ use std::collections::HashMap;
 use smudge::core::channel::UiSender;
 use smudge::core::element::{AnyElement, for_each};
 use smudge::core::reactive::RwSignal;
+use smudge::core::style::Edges;
 use smudge::prelude::*;
 
 use crate::app::{AppMessage, AppState, RegistryTest, SettingsState, UiSignals};
+use crate::components::button::{labeled_button, sized_button};
+use crate::components::shown::shown;
 use crate::config::AerisConfig;
 use crate::core::adapter::Adapter;
 use crate::core::config::{ConfigField, ConfigFieldType, ConfigValue};
@@ -69,7 +72,7 @@ impl SettingsState {
 }
 
 /// A stable, cloneable mirror of one registry row.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RegistryLine {
     /// The position in the trust order, which decides who wins a duplicate.
     pub at: usize,
@@ -88,7 +91,7 @@ pub struct RegistryLine {
 }
 
 /// A stable, cloneable mirror of one adapter configuration field.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConfigFieldLine {
     /// The key the setting is stored under.
     pub key: String,
@@ -349,12 +352,12 @@ pub fn render_settings(state: &AppState, signals: &UiSignals) -> impl IntoElemen
         .child(render_aeris_actions(&aeris_dirty, &saving, &sender));
 
     let aeris_error_when = aeris_error.clone();
-    aeris_section = aeris_section.child(show(move || aeris_error_when.get().is_some(), {
+    aeris_section = aeris_section.child(shown(move || aeris_error_when.get().is_some(), {
         let error_text = aeris_error.clone();
         move || banner(error_text.get().unwrap_or_default(), true)
     }));
     let aeris_success_when = aeris_success.clone();
-    aeris_section = aeris_section.child(show(
+    aeris_section = aeris_section.child(shown(
         move || aeris_success_when.get(),
         || banner("Saved".to_string(), false),
     ));
@@ -362,7 +365,7 @@ pub fn render_settings(state: &AppState, signals: &UiSignals) -> impl IntoElemen
     let adapter_name = adapter_id.clone();
     let adapter_name_when = adapter_name.clone();
     let adapter_mode = mode.clone();
-    let adapter_heading = show(
+    let adapter_heading = shown(
         move || adapter_name_when.get().is_some(),
         move || {
             let name_signal = adapter_name.clone();
@@ -401,13 +404,13 @@ pub fn render_settings(state: &AppState, signals: &UiSignals) -> impl IntoElemen
     let adapter_state = fields.clone();
     let adapter_state_when = adapter_state.clone();
     let fields_sender = sender.clone();
-    let adapter_card = show(
+    let adapter_card = shown(
         move || !adapter_state_when.get().is_empty(),
         move || render_adapter_fields(&adapter_state.clone(), &fields_sender.clone()),
     );
     let adapter_actions_sender = sender.clone();
-    let adapter_actions = show(
-        move || adapter_id.read(|id| id.is_some()),
+    let adapter_actions = shown(
+        move || adapter_id.with(|id| id.is_some()),
         move || {
             render_adapter_actions(
                 &adapter_dirty.clone(),
@@ -427,12 +430,12 @@ pub fn render_settings(state: &AppState, signals: &UiSignals) -> impl IntoElemen
         .child(adapter_actions);
 
     let adapter_error_when = adapter_error.clone();
-    adapter_section = adapter_section.child(show(move || adapter_error_when.get().is_some(), {
+    adapter_section = adapter_section.child(shown(move || adapter_error_when.get().is_some(), {
         let error_text = adapter_error.clone();
         move || banner(error_text.get().unwrap_or_default(), true)
     }));
     let adapter_success_when = adapter_success.clone();
-    adapter_section = adapter_section.child(show(
+    adapter_section = adapter_section.child(shown(
         move || adapter_success_when.get(),
         || banner("Saved".to_string(), false),
     ));
@@ -459,6 +462,10 @@ pub fn render_settings(state: &AppState, signals: &UiSignals) -> impl IntoElemen
             )
             .child(adapter_section),
     )
+    .width(pct(100.0))
+    .grow(1.0)
+    .min_width(px(0.0))
+    .min_height(px(0.0))
 }
 
 /// Builds a labeled card with a header and one row per setting.
@@ -481,9 +488,17 @@ fn section_card(title: &str, description: Option<&str>, rows: Vec<AnyElement>) -
     }
 
     let count = rows.len();
-    let mut body = column();
+    let mut body = column().width(pct(100.0));
     for (index, row) in rows.into_iter().enumerate() {
-        body = body.child(panel().padding(px(spacing::SM)).child(row));
+        body = body.child(
+            column()
+                .width(pct(100.0))
+                .padding_xy(Size {
+                    width: 0.0,
+                    height: spacing::SM,
+                })
+                .child(row),
+        );
         if index + 1 < count {
             body = body.child(
                 panel()
@@ -506,9 +521,24 @@ fn section_card(title: &str, description: Option<&str>, rows: Vec<AnyElement>) -
                     width: spacing::LG,
                     height: spacing::MD,
                 })
+                .border_edges(Edges {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 1.0,
+                    left: 0.0,
+                })
+                .border_color(ColorToken::BORDER)
                 .child(header),
         )
-        .child(column().padding(px(spacing::LG)).child(body))
+        .child(
+            column()
+                .width(pct(100.0))
+                .padding_xy(Size {
+                    width: spacing::LG,
+                    height: 0.0,
+                })
+                .child(body),
+        )
         .into_any()
 }
 
@@ -560,35 +590,45 @@ fn render_theme_selector(
         .border_color(ColorToken::BORDER);
 
     for choice in AppTheme::ALL {
-        let chosen = selected.clone();
-        let bg_chosen = chosen.clone();
-        let choice_sender = sender.clone();
-        let mode = choice;
-        let name = choice.to_string();
-        choices = choices.child(
-            button(name.clone())
-                .background(move || {
-                    if bg_chosen.get() == mode {
-                        smudge::core::theme::ColorValue::from(ColorToken::ACCENT)
-                    } else {
-                        smudge::core::theme::ColorValue::from(ColorToken::SURFACE)
-                    }
-                })
-                .text_color(move || {
-                    if chosen.get() == mode {
-                        smudge::core::theme::ColorValue::from(ColorToken::ACCENT_TEXT)
-                    } else {
-                        smudge::core::theme::ColorValue::from(ColorToken::TEXT)
-                    }
-                })
-                .on_press(move || {
-                    if let Some(sender) = &choice_sender {
-                        let _ = sender.send(AppMessage::SetTheme { theme: mode });
-                    }
-                }),
-        );
+        let active = selected.clone();
+        let inactive = selected.clone();
+        let active_sender = sender.clone();
+        let inactive_sender = sender.clone();
+        choices = choices
+            .child(shown(
+                move || active.get() == choice,
+                move || {
+                    theme_choice(choice, &active_sender)
+                        .background(ColorToken::ACCENT)
+                        .text_color(ColorToken::ACCENT_TEXT)
+                },
+            ))
+            .child(shown(
+                move || inactive.get() != choice,
+                move || {
+                    theme_choice(choice, &inactive_sender)
+                        .background(Color::TRANSPARENT)
+                        .hover(|style| style.background(ColorToken::SURFACE_HOVER))
+                },
+            ));
     }
     choices.into_any()
+}
+
+/// Builds one segment of the theme selector, which picks `choice` when pressed.
+fn theme_choice(choice: AppTheme, sender: &Option<UiSender<AppMessage>>) -> Element<Panel> {
+    let sender = sender.clone();
+    sized_button(choice.to_string(), font_size::SMALL)
+        .padding_xy(Size {
+            width: spacing::MD,
+            height: spacing::XXS,
+        })
+        .corner_radius(radius::MD)
+        .on_press(move || {
+            if let Some(sender) = &sender {
+                let _ = sender.send(AppMessage::SetTheme { theme: choice });
+            }
+        })
 }
 
 /// Builds the inert notifications switch from its mirror.
@@ -627,6 +667,7 @@ fn render_notifications_toggle(
         .corner_radius(radius::FULL)
         .background(Color::WHITE);
     let thumb = row()
+        .width(pct(100.0))
         .justify_content(move || {
             if on.get() {
                 Justify::End
@@ -656,21 +697,56 @@ fn render_registries(
             height: spacing::XS,
         })
         .width(pct(100.0))
-        .child(for_each(
-            move || rows.get(),
-            |line: &RegistryLine| line.url.clone(),
-            {
-                let rows = registries.clone();
-                let sender = sender.clone();
-                move |line: RegistryLine| render_registry_row(&line.url, &rows, &sender.clone())
+        .child(
+            for_each(
+                move || rows.get(),
+                |line: &RegistryLine| line.url.clone(),
+                {
+                    let rows = registries.clone();
+                    let sender = sender.clone();
+                    move |line: RegistryLine| render_registry_row(&line.url, &rows, &sender.clone())
+                },
+            )
+            .column()
+            .width(pct(100.0))
+            .gap(Size {
+                width: spacing::XS,
+                height: spacing::XS,
+            }),
+        )
+        .child(row().child(action_button(
+            "Add registry",
+            always_enabled(),
+            false,
+            move || {
+                if let Some(sender) = &add_sender {
+                    let _ = sender.send(AppMessage::AddRegistry);
+                }
             },
-        ))
-        .child(button("Add registry").on_press(move || {
-            if let Some(sender) = &add_sender {
-                let _ = sender.send(AppMessage::AddRegistry);
-            }
-        }))
+        )))
         .into_any()
+}
+
+/// A flag that is always set, for an action button that is never disabled.
+fn always_enabled() -> Memo<bool> {
+    Memo::new(|| true)
+}
+
+/// Reads `flag` from the registry row whose address is `url`, false while
+/// that row is gone.
+fn row_flag(
+    registries: &RwSignal<Vec<RegistryLine>>,
+    url: &str,
+    flag: fn(&RegistryLine) -> bool,
+) -> Memo<bool> {
+    let registries = registries.clone();
+    let url = url.to_string();
+    Memo::new(move || {
+        registries
+            .get()
+            .iter()
+            .any(|line| line.url == url && flag(line))
+    })
 }
 
 /// Builds one registry row bound to its URL rather than its position.
@@ -698,6 +774,10 @@ fn render_registry_row(
     let down_key = key.clone();
     let remove_sender = sender.clone();
     let remove_key = key.clone();
+
+    let test_enabled = row_flag(registries, &key, |line| !line.probing);
+    let up_enabled = row_flag(registries, &key, |line| line.at > 0);
+    let down_enabled = row_flag(registries, &key, |line| !line.is_last);
 
     let probe_text = registries.clone();
     let probe_key = key.clone();
@@ -755,33 +835,48 @@ fn render_registry_row(
                             width: spacing::XXXS,
                             height: spacing::XXXS,
                         })
-                        .child(button(name.clone()).on_press(move || {
-                            if let Some(sender) = &name_sender {
-                                let _ = sender.send(AppMessage::EditRegistryByName {
-                                    url: name_key_sender.clone(),
-                                });
-                            }
-                        }))
+                        .child(
+                            labeled_button(
+                                label(name.clone())
+                                    .text_size(font_size::BODY)
+                                    .max_lines(Some(1)),
+                            )
+                            .accessible_label(name.clone())
+                            .padding(px(0.0))
+                            .background(Color::TRANSPARENT)
+                            .hover(|style| style.text_color(ColorToken::ACCENT))
+                            .on_press(move || {
+                                if let Some(sender) = &name_sender {
+                                    let _ = sender.send(AppMessage::EditRegistryByName {
+                                        url: name_key_sender.clone(),
+                                    });
+                                }
+                            }),
+                        )
                         .child(
                             label(url_text)
+                                .width(pct(100.0))
+                                .min_width(px(0.0))
+                                .max_lines(Some(1))
                                 .text_size(font_size::SMALL)
                                 .text_color(ColorToken::TEXT_MUTED),
                         ),
                 )
                 .child(
                     row()
+                        .shrink(0.0)
                         .gap(Size {
                             width: spacing::XXS,
                             height: spacing::XXS,
                         })
-                        .child(button("Test").on_press(move || {
+                        .child(action_button("Test", test_enabled, false, move || {
                             if let Some(sender) = &test_sender {
                                 let _ = sender.send(AppMessage::TestRegistryByUrl {
                                     url: test_key.clone(),
                                 });
                             }
                         }))
-                        .child(button("\u{2191}").on_press(move || {
+                        .child(action_button("\u{2191}", up_enabled, false, move || {
                             if let Some(sender) = &up_sender {
                                 let _ = sender.send(AppMessage::MoveRegistryByUrl {
                                     url: up_key.clone(),
@@ -789,7 +884,7 @@ fn render_registry_row(
                                 });
                             }
                         }))
-                        .child(button("\u{2193}").on_press(move || {
+                        .child(action_button("\u{2193}", down_enabled, false, move || {
                             if let Some(sender) = &down_sender {
                                 let _ = sender.send(AppMessage::MoveRegistryByUrl {
                                     url: down_key.clone(),
@@ -797,17 +892,22 @@ fn render_registry_row(
                                 });
                             }
                         }))
-                        .child(button("Remove").on_press(move || {
-                            if let Some(sender) = &remove_sender {
-                                let _ = sender.send(AppMessage::RemoveRegistryByUrl {
-                                    url: remove_key.clone(),
-                                });
-                            }
-                        })),
+                        .child(action_button(
+                            "Remove",
+                            always_enabled(),
+                            false,
+                            move || {
+                                if let Some(sender) = &remove_sender {
+                                    let _ = sender.send(AppMessage::RemoveRegistryByUrl {
+                                        url: remove_key.clone(),
+                                    });
+                                }
+                            },
+                        )),
                 ),
         );
 
-    row = row.child(show(
+    row = row.child(shown(
         move || {
             probe_shown
                 .get()
@@ -851,20 +951,21 @@ fn render_aeris_actions(
     saving: &RwSignal<bool>,
     sender: &Option<UiSender<AppMessage>>,
 ) -> AnyElement {
-    let enabled = dirty.clone();
-    let busy = saving.clone();
+    let dirty_signal = dirty.clone();
+    let saving_signal = saving.clone();
+    let enabled = Memo::new(move || dirty_signal.get() && !saving_signal.get());
     let save_sender = sender.clone();
     row()
-        .child(
-            button("Save Aeris Settings")
-                .primary()
-                .disabled(move || !enabled.get() || busy.get())
-                .on_press(move || {
-                    if let Some(sender) = &save_sender {
-                        let _ = sender.send(AppMessage::SaveAerisSettings);
-                    }
-                }),
-        )
+        .child(action_button(
+            "Save Aeris Settings",
+            enabled,
+            true,
+            move || {
+                if let Some(sender) = &save_sender {
+                    let _ = sender.send(AppMessage::SaveAerisSettings);
+                }
+            },
+        ))
         .into_any()
 }
 
@@ -876,30 +977,94 @@ fn render_adapter_actions(
 ) -> AnyElement {
     let save_dirty = dirty.clone();
     let save_busy = saving.clone();
+    let save_enabled = Memo::new(move || save_dirty.get() && !save_busy.get());
     let save_sender = sender.clone();
     let revert_dirty = dirty.clone();
+    let revert_enabled = Memo::new(move || revert_dirty.get());
     let revert_sender = sender.clone();
     row()
         .gap(Size {
             width: spacing::SM,
             height: spacing::SM,
         })
-        .child(
-            button("Save Adapter Settings")
-                .primary()
-                .disabled(move || !save_dirty.get() || save_busy.get())
-                .on_press(move || {
-                    if let Some(sender) = &save_sender {
-                        let _ = sender.send(AppMessage::SaveAdapterSettings);
-                    }
-                }),
+        .child(action_button(
+            "Save Adapter Settings",
+            save_enabled,
+            true,
+            move || {
+                if let Some(sender) = &save_sender {
+                    let _ = sender.send(AppMessage::SaveAdapterSettings);
+                }
+            },
+        ))
+        .child(action_button("Revert", revert_enabled, false, move || {
+            if let Some(sender) = &revert_sender {
+                let _ = sender.send(AppMessage::RevertAdapterSettings);
+            }
+        }))
+        .into_any()
+}
+
+/// Builds a settings action button whose colour says whether it can be used.
+fn action_button(
+    text: &'static str,
+    enabled: Memo<bool>,
+    primary: bool,
+    mut on_press: impl FnMut() + 'static,
+) -> AnyElement {
+    let background_enabled = enabled.clone();
+    let border_enabled = enabled.clone();
+    let text_enabled = enabled.clone();
+    let disabled = enabled;
+    let (on_background, on_border, on_text, hovered) = if primary {
+        (
+            ColorToken::ACCENT,
+            ColorToken::ACCENT,
+            ColorToken::ACCENT_TEXT,
+            ColorToken::ACCENT,
         )
+    } else {
+        (
+            ColorToken::SURFACE,
+            ColorToken::BORDER,
+            ColorToken::TEXT,
+            ColorToken::SURFACE_HOVER,
+        )
+    };
+    panel()
+        .padding_xy(Size {
+            width: spacing::LG,
+            height: spacing::XS,
+        })
+        .corner_radius(radius::MD)
+        .border(1.0)
+        .background(move || {
+            if background_enabled.get() {
+                on_background.into()
+            } else {
+                ColorToken::SURFACE.into()
+            }
+        })
+        .border_color(move || {
+            if border_enabled.get() {
+                on_border.into()
+            } else {
+                ColorToken::BORDER.into()
+            }
+        })
+        .cursor(Cursor::Pointer)
+        .hover(move |style| style.background(hovered))
+        .disabled(move || !disabled.get())
+        .on_press(move || on_press())
         .child(
-            button("Revert")
-                .disabled(move || !revert_dirty.get())
-                .on_press(move || {
-                    if let Some(sender) = &revert_sender {
-                        let _ = sender.send(AppMessage::RevertAdapterSettings);
+            label(text)
+                .text_size(font_size::SMALL)
+                .weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if text_enabled.get() {
+                        on_text.into()
+                    } else {
+                        ColorToken::TEXT_MUTED.into()
                     }
                 }),
         )
@@ -922,15 +1087,23 @@ fn render_adapter_fields(
         .background(ColorToken::SURFACE)
         .border(1.0)
         .border_color(ColorToken::BORDER)
-        .child(for_each(
-            move || rows.get(),
-            |line: &ConfigFieldLine| line.key.clone(),
-            {
-                let rows = fields.clone();
-                let sender = sender.clone();
-                move |line: ConfigFieldLine| render_config_field_row(&line.key, &rows, &sender)
-            },
-        ))
+        .padding_xy(Size {
+            width: spacing::LG,
+            height: 0.0,
+        })
+        .child(
+            for_each(
+                move || rows.get(),
+                |line: &ConfigFieldLine| line.key.clone(),
+                {
+                    let rows = fields.clone();
+                    let sender = sender.clone();
+                    move |line: ConfigFieldLine| render_config_field_row(&line.key, &rows, &sender)
+                },
+            )
+            .column()
+            .width(pct(100.0)),
+        )
         .into_any()
 }
 
@@ -960,43 +1133,23 @@ fn render_config_field_row(
         checked: false,
         options: Vec::new(),
     });
-    let mut value: AnyElement = match field.field_type {
+    let value: AnyElement = match field.field_type {
         ConfigFieldType::Toggle => render_toggle(key, fields, sender, field.aeris_managed),
-        ConfigFieldType::Select(_) => render_select(key, fields, sender, field.aeris_managed),
-        ConfigFieldType::Text | ConfigFieldType::Number => {
+        ConfigFieldType::Text
+        | ConfigFieldType::PathList
+        | ConfigFieldType::ExecutablePath
+        | ConfigFieldType::Number
+        | ConfigFieldType::Select(_) => {
             render_editable_value(key, fields, sender, field.aeris_managed)
         }
-        ConfigFieldType::PathList | ConfigFieldType::ExecutablePath => render_path_value(
-            key,
-            fields,
-            sender,
-            field.aeris_managed,
-            matches!(field.field_type, ConfigFieldType::PathList),
-        ),
     };
 
-    let section_signal = fields.clone();
-    let section_key = key.to_string();
-    if field.section.is_some() {
-        value = row()
-            .gap(Size {
-                width: spacing::XS,
-                height: spacing::XS,
-            })
-            .child(
-                label(move || {
-                    field_line(&section_signal, &section_key)
-                        .and_then(|line| line.section)
-                        .unwrap_or_default()
-                        .to_uppercase()
-                })
-                .text_size(font_size::CAPTION)
-                .text_color(ColorToken::TEXT_MUTED)
-                .weight(FontWeight::SEMI_BOLD),
-            )
-            .child(value)
-            .into_any();
-    }
+    let field_list = fields.get();
+    let position = field_list.iter().position(|line| line.key == key);
+    let section = field.section.clone();
+    let first_in_section = position.is_some_and(|index| {
+        section.is_some() && (index == 0 || field_list[index - 1].section != section)
+    });
 
     let label_signal = fields.clone();
     let label_key = key.to_string();
@@ -1023,7 +1176,7 @@ fn render_config_field_row(
 
     let managed_signal = fields.clone();
     let managed_key = key.to_string();
-    result = result.child(show(
+    result = result.child(shown(
         move || field_line(&managed_signal, &managed_key).is_some_and(|line| line.aeris_managed),
         || {
             label("aeris")
@@ -1031,7 +1184,26 @@ fn render_config_field_row(
                 .text_color(ColorToken::ACCENT)
         },
     ));
-    result.child(value).into_any()
+    let mut block = column().width(pct(100.0));
+    if first_in_section {
+        if let Some(section) = section {
+            block = block.child(
+                column()
+                    .width(pct(100.0))
+                    .padding_xy(Size {
+                        width: 0.0,
+                        height: spacing::SM,
+                    })
+                    .child(
+                        label(section.to_uppercase())
+                            .text_size(font_size::CAPTION)
+                            .text_color(ColorToken::TEXT_MUTED)
+                            .weight(FontWeight::SEMI_BOLD),
+                    ),
+            );
+        }
+    }
+    block.child(result.child(value)).into_any()
 }
 
 /// Builds the on/off switch for a boolean field.
@@ -1068,6 +1240,7 @@ fn render_toggle(
         .corner_radius(radius::FULL)
         .background(Color::WHITE);
     let thumb = row()
+        .width(pct(100.0))
         .justify_content(move || {
             if field_line(&thumb_signal, &thumb_key).is_some_and(|line| line.checked) {
                 Justify::End
@@ -1132,7 +1305,7 @@ fn render_editable_value(
                 }
             }),
         );
-    cell = cell.child(show(
+    cell = cell.child(shown(
         move || {
             field_line(&default_signal, &default_key)
                 .is_some_and(|line| line.origin == ValueOrigin::Default)
@@ -1153,127 +1326,6 @@ fn render_editable_value(
         });
     }
     cell.into_any()
-}
-
-/// Builds a path field's value row with a native picker button.
-///
-/// A press on Browse sends a `PickPath` message so the dialog runs in the
-/// message handler rather than during render. The chosen path comes back as
-/// `ApplyPickedPath` and writes the field through the pump.
-fn render_path_value(
-    key: &str,
-    fields: &RwSignal<Vec<ConfigFieldLine>>,
-    sender: &Option<UiSender<AppMessage>>,
-    aeris_managed: bool,
-    folder: bool,
-) -> AnyElement {
-    let mut value = render_editable_value(key, fields, sender, aeris_managed);
-    if aeris_managed {
-        return value;
-    }
-    let type_signal = fields.clone();
-    let type_key = key.to_string();
-    let browse_sender = sender.clone();
-    let browse_key = key.to_string();
-    value = row()
-        .align_items(Align::Center)
-        .gap(Size {
-            width: spacing::XS,
-            height: spacing::XS,
-        })
-        .child(value)
-        .child(
-            button(move || {
-                if field_line(&type_signal, &type_key)
-                    .is_some_and(|line| matches!(line.field_type, ConfigFieldType::PathList))
-                {
-                    "Browse folder…".to_string()
-                } else {
-                    "Browse file…".to_string()
-                }
-            })
-            .on_press(move || {
-                if let Some(sender) = &browse_sender {
-                    let _ = sender.send(AppMessage::PickPath {
-                        key: browse_key.clone(),
-                        folder,
-                    });
-                }
-            }),
-        )
-        .into_any();
-    value
-}
-
-/// Builds the choices of a Select field as clickable rows.
-///
-/// The options and current value are read from the mirror inside bindings,
-/// so picking one repaints the row without a rebuild. Each press sends the
-/// chosen value to the message pump.
-fn render_select(
-    key: &str,
-    fields: &RwSignal<Vec<ConfigFieldLine>>,
-    sender: &Option<UiSender<AppMessage>>,
-    aeris_managed: bool,
-) -> AnyElement {
-    let options_signal = fields.clone();
-    let options_key = key.to_string();
-    let display_signal = fields.clone();
-    let display_key = key.to_string();
-    let mut list = column().gap(Size {
-        width: spacing::XXS,
-        height: spacing::XXS,
-    });
-    list = list.child(
-        label(move || {
-            field_line(&display_signal, &display_key)
-                .map(|line| line.display)
-                .unwrap_or_default()
-        })
-        .text_size(font_size::SMALL)
-        .text_color(ColorToken::TEXT_MUTED),
-    );
-    if !aeris_managed {
-        let when_options = options_signal.clone();
-        let when_key = options_key.clone();
-        let rows = show(
-            move || {
-                field_line(&when_options, &when_key)
-                    .map(|line| !line.options.is_empty())
-                    .unwrap_or(false)
-            },
-            {
-                let build_signal = options_signal.clone();
-                let build_key = options_key.clone();
-                let sender = sender.clone();
-                let key = key.to_string();
-                move || {
-                    let options = field_line(&build_signal, &build_key)
-                        .map(|line| line.options)
-                        .unwrap_or_default();
-                    let mut choices = row().gap(Size {
-                        width: spacing::XXS,
-                        height: spacing::XXS,
-                    });
-                    for option in options {
-                        let option_sender = sender.clone();
-                        let key = key.clone();
-                        choices = choices.child(button(option.clone()).on_press(move || {
-                            if let Some(sender) = &option_sender {
-                                let _ = sender.send(AppMessage::SelectAdapterValue {
-                                    key: key.clone(),
-                                    value: option.clone(),
-                                });
-                            }
-                        }));
-                    }
-                    choices
-                }
-            },
-        );
-        list = list.child(rows);
-    }
-    list.into_any()
 }
 
 /// Builds one error or success banner with the source's exact prefix.

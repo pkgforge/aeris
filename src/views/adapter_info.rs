@@ -14,10 +14,13 @@ use std::rc::Rc;
 use smudge::core::channel::UiSender;
 use smudge::core::element::{AnyElement, for_each};
 use smudge::core::reactive::RwSignal;
+use smudge::core::style::Edges;
 use smudge::core::theme::ColorValue;
 use smudge::prelude::*;
 
 use crate::app::{AppMessage, AppState, RepoInfo, UiSignals};
+use crate::components::button::{outlined_button, sized_button};
+use crate::components::shown::shown;
 use crate::core::adapter::{AdapterInfo, HealthStatus};
 use crate::core::capabilities::Capabilities;
 use crate::core::privilege::PackageMode;
@@ -46,20 +49,15 @@ pub fn render_adapter_info(state: &AppState, signals: &UiSignals) -> impl IntoEl
     });
 
     let header = column()
-        .gap(Size {
-            width: spacing::XXS,
-            height: spacing::XXS,
+        .width(pct(100.0))
+        .shrink(0.0)
+        .padding_edges(Edges {
+            top: spacing::XL,
+            right: spacing::XL,
+            bottom: spacing::MD,
+            left: spacing::XL,
         })
-        .child(
-            label("Adapters")
-                .text_size(font_size::TITLE)
-                .weight(FontWeight::SEMI_BOLD),
-        )
-        .child(
-            label("Managers and the plugins offered by your registries.")
-                .text_size(font_size::SMALL)
-                .text_color(ColorToken::TEXT_MUTED),
-        );
+        .child(label("Adapters").text_size(font_size::TITLE));
 
     let mode = signals.current_mode.clone();
     let cards = signals.adapter_cards.clone();
@@ -75,15 +73,11 @@ pub fn render_adapter_info(state: &AppState, signals: &UiSignals) -> impl IntoEl
 
     let mut content = column()
         .gap(Size {
-            width: spacing::MD,
-            height: spacing::MD,
+            width: spacing::LG,
+            height: spacing::LG,
         })
         .width(pct(100.0))
-        .child(
-            label("Installed Adapters")
-                .text_size(font_size::HEADING)
-                .weight(FontWeight::SEMI_BOLD),
-        )
+        .child(label("Installed Adapters").text_size(font_size::HEADING))
         .child(adapter_cards(
             state.paths.clone(),
             cards.clone(),
@@ -102,31 +96,32 @@ pub fn render_adapter_info(state: &AppState, signals: &UiSignals) -> impl IntoEl
 
     let unavailable = signals.unavailable_adapters.clone();
     let unavailable_enabled = signals.unusable_enabled.clone();
-    let unavailable_when = unavailable.clone();
+    let unavailable_hidden = unavailable.clone();
     let unavailable_sender = sender.clone();
     let unavailable_flags = unavailable_enabled.clone();
-    content = content.child(show(
-        move || !unavailable_when.get().is_empty(),
-        move || {
-            let mut section = column()
-                .gap(Size {
-                    width: spacing::MD,
-                    height: spacing::MD,
-                })
-                .width(pct(100.0))
-                .child(
-                    panel()
-                        .height(px(2.0))
-                        .width(pct(100.0))
-                        .background(ColorToken::BORDER),
-                );
-            section = section.child(unavailable_cards(
-                unavailable.clone(),
-                unavailable_flags.clone(),
-                unavailable_sender.clone(),
-            ));
-            section
-        },
+    let unavailable_section = {
+        let mut section = column()
+            .gap(Size {
+                width: spacing::MD,
+                height: spacing::MD,
+            })
+            .width(pct(100.0))
+            .child(
+                panel()
+                    .height(px(2.0))
+                    .width(pct(100.0))
+                    .background(ColorToken::BORDER),
+            );
+        section = section.child(unavailable_cards(
+            unavailable.clone(),
+            unavailable_flags.clone(),
+            unavailable_sender.clone(),
+        ));
+        section
+    };
+    content = content.child(hidden_section(
+        move || !unavailable_hidden.get().is_empty(),
+        unavailable_section,
     ));
 
     let plugins = signals.registry_plugins.clone();
@@ -135,123 +130,153 @@ pub fn render_adapter_info(state: &AppState, signals: &UiSignals) -> impl IntoEl
     let installing = signals.installing_plugin.clone();
     let count = signals.registry_count.clone();
 
-    let plugins_when = plugins.clone();
-    let loading_when = loading.clone();
+    let plugins_hidden = plugins.clone();
+    let plugins_loading_hidden = loading.clone();
     let refresh_sender = sender.clone();
-    content = content.child(show(
-        move || !plugins_when.get().is_empty() || loading_when.get(),
-        move || {
-            let refresh_sender = refresh_sender.clone();
-            row()
-                .width(pct(100.0))
-                .align_items(Align::Center)
-                .justify_content(Justify::SpaceBetween)
-                .child(
-                    label("Available Plugins")
-                        .text_size(font_size::HEADING)
-                        .weight(FontWeight::SEMI_BOLD),
-                )
-                .child(button("Refresh").on_press(move || {
+    let plugins_header = row()
+        .width(pct(100.0))
+        .align_items(Align::Center)
+        .justify_content(Justify::SpaceBetween)
+        .child(label("Available Plugins").text_size(font_size::HEADING))
+        .child(
+            panel()
+                .padding_xy(Size {
+                    width: 14.0,
+                    height: spacing::XS,
+                })
+                .corner_radius(radius::MD)
+                .background(ColorToken::SURFACE)
+                .border(1.0)
+                .border_color(ColorToken::BORDER)
+                .cursor(Cursor::Pointer)
+                .on_press(move || {
                     if let Some(sender) = &refresh_sender {
                         let _ = sender.send(AppMessage::FetchPlugins);
                     }
-                }))
-        },
+                })
+                .child(label("Refresh").text_size(font_size::SMALL)),
+        );
+    content = content.child(hidden_section(
+        move || !plugins_hidden.get().is_empty() || plugins_loading_hidden.get(),
+        plugins_header,
     ));
 
-    let fetch_when = plugins.clone();
+    let fetch_plugins = plugins.clone();
     let fetch_loading = loading.clone();
     let fetch_sender = sender.clone();
-    let fetch_error = error.clone();
-    content = content.child(show(
-        move || fetch_when.get().is_empty() && !fetch_loading.get(),
-        move || {
-            let fetch_sender = fetch_sender.clone();
-            let fetch_error = fetch_error.clone();
-            column()
-                .gap(Size {
-                    width: spacing::SM,
+    let fetch_error_hidden = error.clone();
+    let fetch_error_text = error.clone();
+    let fetch_section = column()
+        .gap(Size {
+            width: spacing::SM,
+            height: spacing::SM,
+        })
+        .child(
+            sized_button("Fetch Plugins", font_size::BODY)
+                .primary()
+                .padding_xy(Size {
+                    width: spacing::LG,
                     height: spacing::SM,
                 })
-                .child(button("Fetch Plugins").primary().on_press(move || {
+                .corner_radius(radius::MD)
+                .border(0.0)
+                .on_press(move || {
                     if let Some(sender) = &fetch_sender {
                         let _ = sender.send(AppMessage::FetchPlugins);
                     }
-                }))
-                .child(show(
-                    {
-                        let when = fetch_error.clone();
-                        move || when.get().is_some()
-                    },
-                    move || {
-                        let text = fetch_error.clone();
-                        label(move || text.get().unwrap_or_default())
-                            .text_size(font_size::SMALL)
-                            .text_color(ColorToken::ERROR)
-                    },
-                ))
-        },
+                }),
+        )
+        .child(
+            label(move || fetch_error_text.get().unwrap_or_default())
+                .text_size(font_size::SMALL)
+                .text_color(ColorToken::ERROR)
+                .hidden(move || fetch_error_hidden.get().is_none()),
+        );
+    content = content.child(hidden_section(
+        move || fetch_plugins.get().is_empty() && !fetch_loading.get(),
+        fetch_section,
     ));
 
-    let loading_when = loading.clone();
-    content = content.child(show(
-        move || loading_when.get(),
-        || label("Fetching plugin registry...").text_size(font_size::BODY),
+    let loading_hidden = loading.clone();
+    let loading_section = panel()
+        .width(pct(100.0))
+        .child(label("Fetching plugin registry...").text_size(font_size::BODY));
+    content = content.child(hidden_section(
+        move || loading_hidden.get(),
+        loading_section,
     ));
 
     let plugin_rows = plugins.clone();
     let plugin_installing = installing.clone();
     let plugin_count = count.clone();
     let plugin_sender = sender.clone();
-    content = content.child(show(
-        {
-            let when = plugin_rows.clone();
-            move || !when.get().is_empty()
-        },
-        move || {
-            column()
-                .gap(Size {
-                    width: spacing::MD,
-                    height: spacing::MD,
-                })
-                .child(plugin_cards(
-                    plugin_rows.clone(),
-                    plugin_installing.clone(),
-                    plugin_count.clone(),
-                    plugin_sender.clone(),
-                ))
-        },
+    let plugin_section = column().gap(Size {
+        width: spacing::MD,
+        height: spacing::MD,
+    });
+    let plugin_section = plugin_section.child(plugin_cards(
+        plugin_rows.clone(),
+        plugin_installing.clone(),
+        plugin_count.clone(),
+        plugin_sender.clone(),
+    ));
+    let plugin_rows_hidden = plugins.clone();
+    content = content.child(hidden_section(
+        move || !plugin_rows_hidden.get().is_empty(),
+        plugin_section,
     ));
 
-    let listed_when = plugins.clone();
+    let listed_plugins = plugins.clone();
     let listed_loading = loading.clone();
-    content = content.child(show(
-        move || !listed_when.get().is_empty() && !listed_loading.get(),
-        || label("All available plugins are installed.").text_size(font_size::BODY),
+    let listed = label("All available plugins are installed.").text_size(font_size::BODY);
+    content = content.child(hidden_section(
+        move || !listed_plugins.get().is_empty() && !listed_loading.get(),
+        listed,
     ));
 
-    let registry_error_when = error.clone();
-    content = content.child(show(
-        {
-            let when = registry_error_when.clone();
-            move || when.get().is_some()
-        },
-        move || {
-            let text = registry_error_when.clone();
-            label(move || text.get().unwrap_or_default())
-                .text_size(font_size::SMALL)
-                .text_color(ColorToken::ERROR)
-        },
+    let error_hidden = error.clone();
+    let error_text = error.clone();
+    let error_label = label(move || error_text.get().unwrap_or_default())
+        .text_size(font_size::SMALL)
+        .text_color(ColorToken::ERROR);
+    content = content.child(hidden_section(
+        move || error_hidden.get().is_some(),
+        error_label,
     ));
 
-    scroll(
-        column()
+    column()
+        .width(pct(100.0))
+        .grow(1.0)
+        .min_width(px(0.0))
+        .min_height(px(0.0))
+        .child(header)
+        .child(
+            scroll(
+                column()
+                    .width(pct(100.0))
+                    .min_width(px(0.0))
+                    .padding_edges(Edges {
+                        top: 0.0,
+                        right: spacing::XL,
+                        bottom: spacing::XL,
+                        left: spacing::XL,
+                    })
+                    .child(content),
+            )
             .width(pct(100.0))
+            .grow(1.0)
             .min_width(px(0.0))
-            .padding(px(spacing::XL))
-            .child(header)
-            .child(content),
-    )
+            .min_height(px(0.0)),
+        )
+}
+
+/// Wraps a section so it leaves the layout entirely while it is not shown.
+fn hidden_section(visible: impl Fn() -> bool + 'static, child: impl IntoElement) -> AnyElement {
+    column()
+        .width(pct(100.0))
+        .hidden(move || !visible())
+        .child(child)
+        .into_any()
 }
 
 /// Builds the installed manager cards from the mirror inside a keyed list.
@@ -281,74 +306,90 @@ fn adapter_cards(
             width: spacing::MD,
             height: spacing::MD,
         })
-        .child(for_each(
-            {
-                let rows = cards.clone();
-                move || rows.get()
-            },
-            |(info, _): &(AdapterInfo, bool)| info.id.clone(),
-            move |(info, enabled): (AdapterInfo, bool)| {
-                let has_profiles = info.capabilities.has_profiles;
-                let can_list_repos = info.capabilities.can_list_repos;
-                let enabled_signal = RwSignal::new(enabled);
-                let enabled_rows = cards.clone();
-                let enabled_id = info.id.clone();
-                let watch_enabled = enabled_signal.clone();
-                smudge::core::reactive::RenderEffect::new(move || {
-                    let live = enabled_rows
-                        .get()
-                        .into_iter()
-                        .find(|(entry, _)| entry.id == enabled_id)
-                        .map(|(_, flag)| flag)
-                        .unwrap_or(false);
-                    if watch_enabled.get() != live {
-                        watch_enabled.set(live);
-                    }
-                });
-                let card =
-                    render_adapter_card(&info, enabled_signal.clone(), &paths, &sender.clone());
-                let mut section = column()
-                    .width(pct(100.0))
-                    .gap(Size {
+        .child(
+            for_each(
+                {
+                    let rows = cards.clone();
+                    move || rows.get().into_iter().enumerate().collect::<Vec<_>>()
+                },
+                |(_, (info, _)): &(usize, (AdapterInfo, bool))| info.id.clone(),
+                move |(index, (info, enabled)): (usize, (AdapterInfo, bool))| {
+                    let has_profiles = info.capabilities.has_profiles;
+                    let can_list_repos = info.capabilities.can_list_repos;
+                    let enabled_signal = RwSignal::new(enabled);
+                    let enabled_rows = cards.clone();
+                    let enabled_id = info.id.clone();
+                    let watch_enabled = enabled_signal.clone();
+                    smudge::core::reactive::RenderEffect::new(move || {
+                        let live = enabled_rows
+                            .get()
+                            .into_iter()
+                            .find(|(entry, _)| entry.id == enabled_id)
+                            .map(|(_, flag)| flag)
+                            .unwrap_or(false);
+                        if watch_enabled.get() != live {
+                            watch_enabled.set(live);
+                        }
+                    });
+                    let card =
+                        render_adapter_card(&info, enabled_signal.clone(), &paths, &sender.clone());
+                    let mut section = column().width(pct(100.0)).gap(Size {
                         width: spacing::MD,
                         height: spacing::MD,
-                    })
-                    .child(card);
-                if has_profiles {
-                    let id = info.id.clone();
-                    let when = enabled_signal.clone();
-                    let (p, pl, pe, sw, se) = (
-                        profiles.clone(),
-                        profiles_loading.clone(),
-                        profiles_error.clone(),
-                        switching.clone(),
-                        sender.clone(),
-                    );
-                    section = section.child(show(
-                        move || when.get(),
-                        move || render_profiles_section(&id, &p, &pl, &pe, &sw, &se),
-                    ));
-                }
-                if can_list_repos {
-                    let id = info.id.clone();
-                    let when = enabled_signal.clone();
-                    let (m, r, rl, re, sy, se, sn) = (
-                        mode.clone(),
-                        repos.clone(),
-                        repos_loading.clone(),
-                        repos_error.clone(),
-                        syncing.clone(),
-                        sync_error.clone(),
-                        sender.clone(),
-                    );
-                    section = section.child(show(
-                        move || when.get(),
-                        move || render_repos_section(&id, m.clone(), &r, &rl, &re, &sy, &se, &sn),
-                    ));
-                }
-                section
-            },
-        ))
+                    });
+                    if index > 0 {
+                        section = section.child(
+                            panel()
+                                .width(pct(100.0))
+                                .height(px(1.0))
+                                .background(ColorToken::BORDER),
+                        );
+                    }
+                    section = section.child(card);
+                    if has_profiles {
+                        let id = info.id.clone();
+                        let when = enabled_signal.clone();
+                        let (p, pl, pe, sw, se) = (
+                            profiles.clone(),
+                            profiles_loading.clone(),
+                            profiles_error.clone(),
+                            switching.clone(),
+                            sender.clone(),
+                        );
+                        section = section.child(shown(
+                            move || when.get(),
+                            move || render_profiles_section(&id, &p, &pl, &pe, &sw, &se),
+                        ));
+                    }
+                    if can_list_repos {
+                        let id = info.id.clone();
+                        let when = enabled_signal.clone();
+                        let (m, r, rl, re, sy, se, sn) = (
+                            mode.clone(),
+                            repos.clone(),
+                            repos_loading.clone(),
+                            repos_error.clone(),
+                            syncing.clone(),
+                            sync_error.clone(),
+                            sender.clone(),
+                        );
+                        section = section.child(shown(
+                            move || when.get(),
+                            move || {
+                                render_repos_section(&id, m.clone(), &r, &rl, &re, &sy, &se, &sn)
+                            },
+                        ));
+                    }
+                    section
+                },
+            )
+            .column()
+            .width(pct(100.0))
+            .gap(Size {
+                width: spacing::LG,
+                height: spacing::LG,
+            }),
+        )
         .into_any()
 }
 
@@ -362,7 +403,7 @@ fn adapter_cards(
 pub fn render_adapter_card(
     info: &AdapterInfo,
     enabled: RwSignal<bool>,
-    paths: &HashMap<String, String>,
+    _paths: &HashMap<String, String>,
     sender: &Option<UiSender<AppMessage>>,
 ) -> AnyElement {
     let type_label = if info.is_builtin {
@@ -392,57 +433,103 @@ pub fn render_adapter_card(
         );
     }
 
+    let type_color = crate::views::browse::adapter_color(&info.id);
+    name_row = name_row.child(
+        panel()
+            .padding_xy(Size {
+                width: spacing::XS,
+                height: spacing::XXXS,
+            })
+            .corner_radius(radius::SM)
+            .background(crate::theme::with_alpha(type_color, 0.2))
+            .border(1.0)
+            .border_color(crate::theme::with_alpha(type_color, 0.4))
+            .child(
+                label(type_label)
+                    .text_size(font_size::CAPTION)
+                    .text_color(type_color),
+            ),
+    );
+
     let toggle_sender = sender.clone();
     let toggle_id = info.id.clone();
     let toggle_when = enabled.clone();
-    let toggle = button({
-        let when = enabled.clone();
-        move || {
-            if when.get() {
-                "Disable".to_string()
-            } else {
-                "Enable".to_string()
-            }
-        }
-    })
-    .on_press(move || {
-        if let Some(sender) = &toggle_sender {
-            let _ = sender.send(AppMessage::ToggleAdapterAvailability {
-                adapter_id: toggle_id.clone(),
-                enabled: !toggle_when.get(),
-            });
-        }
-    });
-
-    let state_when = enabled.clone();
-    let mut actions = row()
-        .align_items(Align::Center)
-        .gap(Size {
+    let toggle_color_when = enabled.clone();
+    let toggle_background_when = enabled.clone();
+    let toggle_label_when = enabled.clone();
+    let toggle = panel()
+        .padding_xy(Size {
             width: spacing::SM,
-            height: spacing::SM,
+            height: spacing::XXS,
+        })
+        .corner_radius(radius::SM)
+        .border(1.0)
+        .cursor(Cursor::Pointer)
+        .hover(|style| style.background(ColorToken::SURFACE_HOVER))
+        .background(move || {
+            if toggle_background_when.get() {
+                ColorToken("success_faint").into()
+            } else {
+                ColorToken::SURFACE.into()
+            }
+        })
+        .border_color(move || {
+            if toggle_color_when.get() {
+                ColorToken("success_soft").into()
+            } else {
+                ColorToken::BORDER.into()
+            }
+        })
+        .on_press(move || {
+            if let Some(sender) = &toggle_sender {
+                let _ = sender.send(AppMessage::ToggleAdapterAvailability {
+                    adapter_id: toggle_id.clone(),
+                    enabled: !toggle_when.get(),
+                });
+            }
         })
         .child(
             label(move || {
-                if state_when.get() {
+                if toggle_label_when.get() {
                     "Enabled".to_string()
                 } else {
                     "Disabled".to_string()
                 }
             })
             .text_size(font_size::SMALL),
-        )
+        );
+
+    let mut actions = row()
+        .align_items(Align::Center)
+        .gap(Size {
+            width: spacing::SM,
+            height: spacing::SM,
+        })
         .child(toggle);
 
     if !info.is_builtin {
         let remove_sender = sender.clone();
         let remove_id = info.id.clone();
-        actions = actions.child(button("Remove").on_press(move || {
-            if let Some(sender) = &remove_sender {
-                let _ = sender.send(AppMessage::RemovePlugin {
-                    adapter_id: remove_id.clone(),
-                });
-            }
-        }));
+        actions = actions.child(
+            sized_button("Remove", font_size::SMALL)
+                .padding_xy(Size {
+                    width: spacing::SM,
+                    height: spacing::XS,
+                })
+                .corner_radius(radius::MD)
+                .border(0.0)
+                .background(ColorToken("danger"))
+                .style_children(|style| {
+                    style.paint.text_color = Some(Color::WHITE.into());
+                })
+                .on_press(move || {
+                    if let Some(sender) = &remove_sender {
+                        let _ = sender.send(AppMessage::RemovePlugin {
+                            adapter_id: remove_id.clone(),
+                        });
+                    }
+                }),
+        );
     }
 
     let mut card = column()
@@ -459,29 +546,6 @@ pub fn render_adapter_card(
         .border_color(ColorToken::BORDER)
         .child(name_row)
         .child(
-            row()
-                .gap(Size {
-                    width: spacing::XS,
-                    height: spacing::XS,
-                })
-                .wrap(true)
-                .child(badge(type_label, ColorToken("accent")))
-                .child(show(
-                    {
-                        let when = enabled.clone();
-                        move || when.get()
-                    },
-                    || badge("Healthy", ColorToken("success")),
-                ))
-                .child(show(
-                    {
-                        let when = enabled.clone();
-                        move || !when.get()
-                    },
-                    || badge("Unhealthy", ColorToken("text_muted")),
-                )),
-        )
-        .child(
             label(info.description.clone())
                 .text_size(font_size::SMALL)
                 .text_color(ColorToken::TEXT_MUTED),
@@ -489,13 +553,6 @@ pub fn render_adapter_card(
         .child(render_capabilities(info.capabilities))
         .child(actions);
 
-    for line in path_lines(paths) {
-        card = card.child(
-            label(line)
-                .text_size(font_size::CAPTION)
-                .text_color(ColorToken::TEXT_MUTED),
-        );
-    }
     card.into_any()
 }
 
@@ -562,16 +619,12 @@ pub fn render_profiles_section(
             width: spacing::LG,
             height: spacing::MD,
         })
-        .child(
-            label("Profiles")
-                .text_size(font_size::HEADING)
-                .weight(FontWeight::SEMI_BOLD),
-        )
-        .child(show(
+        .child(label("Profiles").text_size(font_size::HEADING))
+        .child(shown(
             move || loading_when.get().contains(&loading_key),
             || label("Loading profiles...").text_size(font_size::CAPTION),
         ))
-        .child(show(
+        .child(shown(
             {
                 let when = errors_when.clone();
                 let key = errors_key.clone();
@@ -592,7 +645,7 @@ pub fn render_profiles_section(
                 .text_color(ColorToken::ERROR)
             },
         ))
-        .child(show(
+        .child(shown(
             move || {
                 empty_when
                     .get()
@@ -643,8 +696,7 @@ pub fn render_repos_section(
                 PackageMode::User => "Repositories (User)".to_string(),
                 PackageMode::System => "Repositories (System)".to_string(),
             })
-            .text_size(font_size::HEADING)
-            .weight(FontWeight::SEMI_BOLD),
+            .text_size(font_size::HEADING),
         )
         .child(
             row()
@@ -653,32 +705,57 @@ pub fn render_repos_section(
                     height: spacing::SM,
                 })
                 .child(
-                    button(move || {
-                        if sync_when.get().is_some() {
-                            "Syncing...".to_string()
-                        } else {
-                            "Sync All".to_string()
-                        }
-                    })
-                    .on_press(move || {
-                        if let Some(sender) = &sync_sender {
-                            let _ = sender.send(AppMessage::SyncRepos);
-                        }
-                    }),
+                    panel()
+                        .padding_xy(Size {
+                            width: 14.0,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(ColorToken::ACCENT)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &sync_sender {
+                                let _ = sender.send(AppMessage::SyncRepos);
+                            }
+                        })
+                        .child(
+                            label(move || {
+                                if sync_when.get().is_some() {
+                                    "Syncing...".to_string()
+                                } else {
+                                    "Sync All".to_string()
+                                }
+                            })
+                            .text_size(font_size::SMALL)
+                            .text_color(ColorToken::ACCENT_TEXT),
+                        ),
                 )
                 .child(
-                    button(move || {
-                        if loading_when.get().contains(&loading_key) {
-                            "Loading...".to_string()
-                        } else {
-                            "Refresh".to_string()
-                        }
-                    })
-                    .on_press(move || {
-                        if let Some(sender) = &refresh_sender {
-                            let _ = sender.send(AppMessage::ReloadRepos);
-                        }
-                    }),
+                    panel()
+                        .padding_xy(Size {
+                            width: 14.0,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(ColorToken::SURFACE)
+                        .border(1.0)
+                        .border_color(ColorToken::BORDER)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &refresh_sender {
+                                let _ = sender.send(AppMessage::ReloadRepos);
+                            }
+                        })
+                        .child(
+                            label(move || {
+                                if loading_when.get().contains(&loading_key) {
+                                    "Loading...".to_string()
+                                } else {
+                                    "Refresh".to_string()
+                                }
+                            })
+                            .text_size(font_size::SMALL),
+                        ),
                 ),
         );
 
@@ -693,73 +770,118 @@ pub fn render_repos_section(
             height: spacing::MD,
         })
         .width(pct(100.0))
-        .child(header)
-        .child(show(
-            move || loading_when.get().contains(&loading_key),
-            || label("Loading repositories...").text_size(font_size::BODY),
-        ))
-        .child(show(
-            {
-                let when = errors_when.clone();
-                let key = errors_key.clone();
-                move || when.get().iter().any(|(owner, _)| owner == &key)
-            },
-            move || {
-                let errors_text = errors_when.clone();
-                let key = errors_key.clone();
+        .child(header);
+
+    let loading_flag = loading.clone();
+    let loading_flag_key = id.clone();
+    section = section.child(
+        panel()
+            .width(pct(100.0))
+            .hidden(move || !loading_flag.get().contains(&loading_flag_key))
+            .child(label("Loading repositories...").text_size(font_size::BODY)),
+    );
+
+    let error_flag = errors.clone();
+    let error_flag_key = id.clone();
+    let error_text = errors.clone();
+    let error_text_key = id.clone();
+    section = section.child(
+        panel()
+            .width(pct(100.0))
+            .hidden(move || {
+                !error_flag
+                    .get()
+                    .iter()
+                    .any(|(owner, _)| owner == &error_flag_key)
+            })
+            .child(
                 label(move || {
-                    errors_text
+                    error_text
                         .get()
                         .into_iter()
-                        .find(|(owner, _)| owner == &key)
+                        .find(|(owner, _)| owner == &error_text_key)
                         .map(|(_, error)| format!("Failed to load: {error}"))
                         .unwrap_or_default()
                 })
-                .text_size(font_size::BODY)
-            },
-        ));
+                .text_size(font_size::BODY),
+            ),
+    );
 
-    let empty_when = repos.clone();
+    let empty_repos = repos.clone();
     let empty_loading = loading.clone();
     let empty_key = id.clone();
     let empty_errors = errors.clone();
-    section = section.child(show(
-        move || {
-            !empty_loading.get().contains(&empty_key)
-                && !empty_errors
+    section = section.child(
+        panel()
+            .width(pct(100.0))
+            .hidden(move || {
+                !(!empty_loading.get().contains(&empty_key)
+                    && !empty_errors
+                        .get()
+                        .iter()
+                        .any(|(owner, _)| owner == &empty_key)
+                    && empty_repos
+                        .get()
+                        .into_iter()
+                        .find(|(owner, _)| owner == &empty_key)
+                        .is_none_or(|(_, rows)| rows.is_empty()))
+            })
+            .child(label("No repositories configured").text_size(font_size::BODY)),
+    );
+
+    let rows_repos = repos.clone();
+    let rows_loading = loading.clone();
+    let rows_key = id.clone();
+    let rows_errors = errors.clone();
+    let rows_visible_repos = rows_repos.clone();
+    let rows_visible_loading = rows_loading.clone();
+    let rows_visible_key = rows_key.clone();
+    let rows_visible_errors = rows_errors.clone();
+    section = section.child(
+        column()
+            .width(pct(100.0))
+            .hidden(move || {
+                let loading = rows_visible_loading.get().contains(&rows_visible_key);
+                let errored = rows_visible_errors
                     .get()
                     .iter()
-                    .any(|(owner, _)| owner == &empty_key)
-                && empty_when
+                    .any(|(owner, _)| owner == &rows_visible_key);
+                let empty = rows_visible_repos
                     .get()
                     .into_iter()
-                    .find(|(owner, _)| owner == &empty_key)
-                    .is_none_or(|(_, rows)| rows.is_empty())
-        },
-        || label("No repositories configured").text_size(font_size::BODY),
-    ));
+                    .find(|(owner, _)| owner == &rows_visible_key)
+                    .is_none_or(|(_, rows)| rows.is_empty());
+                loading || errored || empty
+            })
+            .child(repo_rows(
+                rows_key,
+                mode.clone(),
+                rows_repos,
+                syncing.clone(),
+                sender.clone(),
+            )),
+    );
 
-    section = section.child(repo_rows(
-        id.clone(),
-        mode.clone(),
-        repos.clone(),
-        syncing.clone(),
-        sender.clone(),
-    ));
-
-    let sync_error_when = sync_error.clone();
-    section = section.child(show(
-        {
-            let when = sync_error_when.clone();
-            move || when.get().is_some()
-        },
-        move || {
-            let text = sync_error_when.clone();
-            label(move || format!("Sync error: {}", text.get().unwrap_or_default()))
-                .text_size(font_size::SMALL)
-                .text_color(ColorToken::ERROR)
-        },
-    ));
+    let sync_error_flag = sync_error.clone();
+    let sync_error_text = sync_error.clone();
+    section = section.child(
+        panel()
+            .width(pct(100.0))
+            .padding_xy(Size {
+                width: spacing::MD,
+                height: spacing::XS,
+            })
+            .corner_radius(radius::MD)
+            .background(ColorToken("danger_faint"))
+            .border(1.0)
+            .border_color(ColorToken("danger_soft"))
+            .hidden(move || sync_error_flag.get().is_none())
+            .child(
+                label(move || format!("Sync error: {}", sync_error_text.get().unwrap_or_default()))
+                    .text_size(font_size::SMALL)
+                    .text_color(ColorToken::ERROR),
+            ),
+    );
 
     column()
         .width(pct(100.0))
@@ -788,7 +910,7 @@ pub fn render_repo_card(
     if repo.enabled {
         tags.push(badge("Enabled", ColorToken("success")));
     } else {
-        tags.push(badge("Disabled", ColorToken("error")));
+        tags.push(badge("Disabled", ColorToken("danger")));
     }
     if repo.desktop_integration {
         tags.push(badge_neutral("Desktop"));
@@ -807,7 +929,19 @@ pub fn render_repo_card(
     let toggle_name = repo.name.clone();
     let toggle_id = adapter_id.to_string();
     let new_enabled = !repo.enabled;
-    let toggle = button(if repo.enabled { "Disable" } else { "Enable" }).on_press(move || {
+    let toggle = sized_button(
+        if repo.enabled { "Disable" } else { "Enable" },
+        font_size::SMALL,
+    )
+    .padding_xy(Size {
+        width: 10.0,
+        height: spacing::XXS,
+    })
+    .corner_radius(radius::MD)
+    .border(1.0)
+    .border_color(ColorToken::BORDER)
+    .background(ColorToken::SURFACE)
+    .on_press(move || {
         if let Some(sender) = &toggle_sender {
             let _ = sender.send(AppMessage::ToggleRepoEnabled {
                 adapter_id: toggle_id.clone(),
@@ -822,23 +956,69 @@ pub fn render_repo_card(
     let sync_name = repo.name.clone();
     let sync_id = adapter_id.to_string();
     let sync_key = repo.name.clone();
-    let sync = button(move || {
-        if syncing.get().as_deref() == Some(sync_key.as_str())
-            || syncing.get().as_deref() == Some("__all__")
-        {
-            "Syncing...".to_string()
-        } else {
-            "Sync".to_string()
-        }
-    })
-    .on_press(move || {
-        if let Some(sender) = &sync_sender {
-            let _ = sender.send(AppMessage::SyncRepo {
-                adapter_id: sync_id.clone(),
-                name: sync_name.clone(),
-            });
-        }
-    });
+    let sync_busy = syncing.clone();
+    let sync_busy_key = repo.name.clone();
+    let sync_background = syncing.clone();
+    let sync_background_key = repo.name.clone();
+    let sync_border = syncing.clone();
+    let sync_border_key = repo.name.clone();
+    let sync_text = syncing.clone();
+    let sync_text_key = repo.name.clone();
+    let sync = panel()
+        .padding_xy(Size {
+            width: 10.0,
+            height: spacing::XXS,
+        })
+        .corner_radius(radius::MD)
+        .border(1.0)
+        .cursor(Cursor::Pointer)
+        .border_color(move || {
+            if sync_border.get().as_deref() == Some(sync_border_key.as_str())
+                || sync_border.get().as_deref() == Some("__all__")
+            {
+                ColorToken::BORDER.into()
+            } else {
+                ColorToken::ACCENT.into()
+            }
+        })
+        .background(move || {
+            if sync_background.get().as_deref() == Some(sync_background_key.as_str())
+                || sync_background.get().as_deref() == Some("__all__")
+            {
+                ColorToken::SURFACE.into()
+            } else {
+                ColorToken::ACCENT.into()
+            }
+        })
+        .on_press(move || {
+            if let Some(sender) = &sync_sender {
+                let _ = sender.send(AppMessage::SyncRepo {
+                    adapter_id: sync_id.clone(),
+                    name: sync_name.clone(),
+                });
+            }
+        })
+        .child(
+            label(move || {
+                if sync_busy.get().as_deref() == Some(sync_busy_key.as_str())
+                    || sync_busy.get().as_deref() == Some("__all__")
+                {
+                    "Syncing...".to_string()
+                } else {
+                    "Sync".to_string()
+                }
+            })
+            .text_size(font_size::SMALL)
+            .text_color(move || {
+                if sync_text.get().as_deref() == Some(sync_text_key.as_str())
+                    || sync_text.get().as_deref() == Some("__all__")
+                {
+                    ColorToken::TEXT.into()
+                } else {
+                    ColorToken::ACCENT_TEXT.into()
+                }
+            }),
+        );
 
     let mut tags_row = row()
         .gap(Size {
@@ -874,6 +1054,9 @@ pub fn render_repo_card(
                 .child(label(repo.name.clone()).text_size(font_size::HEADING))
                 .child(
                     label(repo.url.clone())
+                        .width(pct(100.0))
+                        .min_width(px(0.0))
+                        .max_lines(Some(1))
                         .text_size(font_size::SMALL)
                         .text_color(ColorToken::TEXT_MUTED),
                 )
@@ -932,15 +1115,26 @@ pub fn render_unusable_card(
             width: spacing::SM,
             height: spacing::SM,
         })
-        .child(button("Check again").on_press(move || {
-            if let Some(sender) = &retry_sender {
-                let _ = sender.send(AppMessage::RetryAdapter {
-                    adapter_id: retry_id.clone(),
-                });
-            }
-        }))
         .child(
-            button({
+            outlined_button("Check again")
+                .padding_xy(Size {
+                    width: spacing::SM,
+                    height: spacing::XS,
+                })
+                .corner_radius(radius::MD)
+                .border(1.0)
+                .border_color(ColorToken::BORDER)
+                .background(ColorToken::SURFACE)
+                .on_press(move || {
+                    if let Some(sender) = &retry_sender {
+                        let _ = sender.send(AppMessage::RetryAdapter {
+                            adapter_id: retry_id.clone(),
+                        });
+                    }
+                }),
+        )
+        .child(
+            outlined_button({
                 let when = toggle_when.clone();
                 move || {
                     if when.get() {
@@ -950,6 +1144,14 @@ pub fn render_unusable_card(
                     }
                 }
             })
+            .padding_xy(Size {
+                width: spacing::SM,
+                height: spacing::XS,
+            })
+            .corner_radius(radius::MD)
+            .border(1.0)
+            .border_color(ColorToken::BORDER)
+            .background(ColorToken::SURFACE)
             .on_press(move || {
                 if let Some(sender) = &toggle_sender {
                     let _ = sender.send(AppMessage::ToggleAdapterAvailability {
@@ -960,13 +1162,24 @@ pub fn render_unusable_card(
             }),
         );
     if !info.is_builtin {
-        actions = actions.child(button("Remove").on_press(move || {
-            if let Some(sender) = &forget_sender {
-                let _ = sender.send(AppMessage::ForgetAdapter {
-                    adapter_id: forget_id.clone(),
-                });
-            }
-        }));
+        actions = actions.child(
+            outlined_button("Remove")
+                .padding_xy(Size {
+                    width: spacing::SM,
+                    height: spacing::XS,
+                })
+                .corner_radius(radius::MD)
+                .border(1.0)
+                .border_color(ColorToken::BORDER)
+                .background(ColorToken::SURFACE)
+                .on_press(move || {
+                    if let Some(sender) = &forget_sender {
+                        let _ = sender.send(AppMessage::ForgetAdapter {
+                            adapter_id: forget_id.clone(),
+                        });
+                    }
+                }),
+        );
     }
 
     column()
@@ -983,13 +1196,16 @@ pub fn render_unusable_card(
         .border_color(ColorToken::BORDER)
         .child(
             row()
+                .align_items(Align::Center)
                 .gap(Size {
-                    width: spacing::XS,
-                    height: spacing::XS,
+                    width: spacing::SM,
+                    height: spacing::SM,
                 })
-                .wrap(true)
                 .child(label(info.name.clone()).text_size(font_size::HEADING))
-                .child(badge_neutral(&format!("v{}", info.version)))
+                .children(
+                    (!info.version.is_empty())
+                        .then(|| badge_neutral(&format!("v{}", info.version))),
+                )
                 .child(badge_neutral(if info.is_builtin {
                     "Built-in"
                 } else {
@@ -997,11 +1213,7 @@ pub fn render_unusable_card(
                 }))
                 .child(badge_neutral("unavailable")),
         )
-        .child(
-            label(info.description.clone())
-                .text_size(font_size::BODY)
-                .text_color(ColorToken::TEXT_MUTED),
-        )
+        .child(label(info.description.clone()).text_size(font_size::BODY))
         .child(
             label(said)
                 .text_size(font_size::SMALL)
@@ -1040,7 +1252,7 @@ pub fn render_registry_card(
     let source = entry.source.clone();
     let source_when = sources_count.clone();
     let source_for_when = source.clone();
-    header = header.child(show(
+    header = header.child(shown(
         move || source_when.get() > 1 && !source_for_when.is_empty(),
         move || badge_neutral(&source),
     ));
@@ -1054,7 +1266,7 @@ pub fn render_registry_card(
         (None, None) => "Install".to_string(),
     };
     let action = column()
-        .child(show(
+        .child(shown(
             {
                 let when = button_when.clone();
                 move || !when.get()
@@ -1064,7 +1276,7 @@ pub fn render_registry_card(
                 move || {
                     let install_sender = install_sender.clone();
                     let wanted = wanted.clone();
-                    button(text.clone())
+                    sized_button(text.clone(), font_size::SMALL)
                         .primary()
                         .on_press(move || {
                             if let Some(sender) = &install_sender {
@@ -1077,7 +1289,7 @@ pub fn render_registry_card(
                 }
             },
         ))
-        .child(show(
+        .child(shown(
             move || button_when.get(),
             || {
                 label("Installing...")
@@ -1146,13 +1358,26 @@ pub fn render_capabilities(caps: Capabilities) -> AnyElement {
     .collect();
 
     let mut badges = row()
+        .align_items(Align::Center)
         .gap(Size {
             width: spacing::XS,
             height: spacing::XS,
         })
         .wrap(true);
     for name in entries {
-        badges = badges.child(badge(name, ColorToken("success")));
+        badges = badges.child(
+            panel()
+                .shrink(0.0)
+                .padding_xy(Size {
+                    width: spacing::SM,
+                    height: 3.0,
+                })
+                .corner_radius(radius::SM)
+                .background(ColorToken("success_faint"))
+                .border(1.0)
+                .border_color(ColorToken("success_soft"))
+                .child(label(name).text_size(font_size::CAPTION).max_lines(Some(1))),
+        );
     }
     badges.into_any()
 }
@@ -1172,37 +1397,40 @@ fn unavailable_cards(
             height: spacing::SM,
         })
         .width(pct(100.0))
-        .child(for_each(
-            move || unavailable.get(),
-            |(info, _): &(AdapterInfo, String)| info.id.clone(),
-            move |(info, reason): (AdapterInfo, String)| {
-                let flags = enabled.clone();
-                let id = info.id.clone();
-                let flag = RwSignal::new(
-                    flags
-                        .get()
-                        .into_iter()
-                        .find(|(owner, _)| owner == &id)
-                        .map(|(_, value)| value)
-                        .unwrap_or(false),
-                );
-                let read_flags = flags.clone();
-                let read_id = id.clone();
-                let read_flag = flag.clone();
-                smudge::core::reactive::RenderEffect::new(move || {
-                    let live = read_flags
-                        .get()
-                        .into_iter()
-                        .find(|(owner, _)| owner == &read_id)
-                        .map(|(_, value)| value)
-                        .unwrap_or(false);
-                    if read_flag.get() != live {
-                        read_flag.set(live);
-                    }
-                });
-                render_unusable_card(&info, &reason, flag, &sender.clone())
-            },
-        ))
+        .child(
+            for_each(
+                move || unavailable.get(),
+                |(info, _): &(AdapterInfo, String)| info.id.clone(),
+                move |(info, reason): (AdapterInfo, String)| {
+                    let flags = enabled.clone();
+                    let id = info.id.clone();
+                    let flag = RwSignal::new(
+                        flags
+                            .get()
+                            .into_iter()
+                            .find(|(owner, _)| owner == &id)
+                            .map(|(_, value)| value)
+                            .unwrap_or(false),
+                    );
+                    let read_flags = flags.clone();
+                    let read_id = id.clone();
+                    let read_flag = flag.clone();
+                    smudge::core::reactive::RenderEffect::new(move || {
+                        let live = read_flags
+                            .get()
+                            .into_iter()
+                            .find(|(owner, _)| owner == &read_id)
+                            .map(|(_, value)| value)
+                            .unwrap_or(false);
+                        if read_flag.get() != live {
+                            read_flag.set(live);
+                        }
+                    });
+                    render_unusable_card(&info, &reason, flag, &sender.clone())
+                },
+            )
+            .column(),
+        )
         .into_any()
 }
 
@@ -1220,73 +1448,76 @@ fn profile_rows(
             height: spacing::XS,
         })
         .width(pct(100.0))
-        .child(for_each(
-            {
-                let key = id.clone();
-                move || {
-                    profiles
-                        .get()
-                        .into_iter()
-                        .find(|(owner, _)| owner == &key)
-                        .map(|(_, rows)| rows)
-                        .unwrap_or_default()
-                }
-            },
-            |profile: &Profile| profile.id.clone(),
-            move |profile: Profile| {
-                let switching_when = switching.clone();
-                let profile_id = profile.id.clone();
-                let label_id = profile_id.clone();
-                let sender = sender.clone();
-                let adapter_id = id.clone();
-                let active = profile.is_active;
-                let name = profile.name.clone();
-                let label_text = move || {
-                    let chosen = switching_when.get().as_deref() == Some(label_id.as_str());
-                    if chosen {
-                        format!("{name} (switching...)")
-                    } else if active {
-                        format!("{name} (active)")
-                    } else {
-                        name.clone()
+        .child(
+            for_each(
+                {
+                    let key = id.clone();
+                    move || {
+                        profiles
+                            .get()
+                            .into_iter()
+                            .find(|(owner, _)| owner == &key)
+                            .map(|(_, rows)| rows)
+                            .unwrap_or_default()
                     }
-                };
-                let row = row()
-                    .width(pct(100.0))
-                    .align_items(Align::Center)
-                    .justify_content(Justify::SpaceBetween)
-                    .padding_xy(Size {
-                        width: spacing::MD,
-                        height: spacing::XS,
-                    })
-                    .corner_radius(radius::MD)
-                    .background(if active {
-                        ColorToken("accent")
-                    } else {
-                        ColorToken::SURFACE
-                    })
-                    .border(1.0)
-                    .border_color(if active {
-                        ColorToken("accent")
-                    } else {
-                        ColorToken::BORDER
-                    })
-                    .child(label(label_text).text_size(font_size::SMALL));
-                let row = if active {
-                    row.child(label("\u{2713}").text_size(font_size::CAPTION))
-                } else {
-                    row.cursor(Cursor::Pointer).on_press(move || {
-                        if let Some(sender) = &sender {
-                            let _ = sender.send(AppMessage::SwitchProfile {
-                                adapter_id: adapter_id.clone(),
-                                profile_id: profile_id.clone(),
-                            });
+                },
+                |profile: &Profile| profile.id.clone(),
+                move |profile: Profile| {
+                    let switching_when = switching.clone();
+                    let profile_id = profile.id.clone();
+                    let label_id = profile_id.clone();
+                    let sender = sender.clone();
+                    let adapter_id = id.clone();
+                    let active = profile.is_active;
+                    let name = profile.name.clone();
+                    let label_text = move || {
+                        let chosen = switching_when.get().as_deref() == Some(label_id.as_str());
+                        if chosen {
+                            format!("{name} (switching...)")
+                        } else if active {
+                            format!("{name} (active)")
+                        } else {
+                            name.clone()
                         }
-                    })
-                };
-                row.into_any()
-            },
-        ))
+                    };
+                    let row = row()
+                        .width(pct(100.0))
+                        .align_items(Align::Center)
+                        .justify_content(Justify::SpaceBetween)
+                        .padding_xy(Size {
+                            width: spacing::MD,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(if active {
+                            ColorToken("accent")
+                        } else {
+                            ColorToken::SURFACE
+                        })
+                        .border(1.0)
+                        .border_color(if active {
+                            ColorToken("accent")
+                        } else {
+                            ColorToken::BORDER
+                        })
+                        .child(label(label_text).text_size(font_size::SMALL));
+                    let row = if active {
+                        row.child(label("\u{2713}").text_size(font_size::CAPTION))
+                    } else {
+                        row.cursor(Cursor::Pointer).on_press(move || {
+                            if let Some(sender) = &sender {
+                                let _ = sender.send(AppMessage::SwitchProfile {
+                                    adapter_id: adapter_id.clone(),
+                                    profile_id: profile_id.clone(),
+                                });
+                            }
+                        })
+                    };
+                    row.into_any()
+                },
+            )
+            .column(),
+        )
         .into_any()
 }
 
@@ -1305,23 +1536,26 @@ fn repo_rows(
             height: spacing::SM,
         })
         .width(pct(100.0))
-        .child(for_each(
-            {
-                let key = id.clone();
-                move || {
-                    repos
-                        .get()
-                        .into_iter()
-                        .find(|(owner, _)| owner == &key)
-                        .map(|(_, rows)| rows)
-                        .unwrap_or_default()
-                }
-            },
-            |repo: &RepoInfo| repo.name.clone(),
-            move |repo: RepoInfo| {
-                render_repo_card(&repo, &id, mode.clone(), syncing.clone(), &sender.clone())
-            },
-        ))
+        .child(
+            for_each(
+                {
+                    let key = id.clone();
+                    move || {
+                        repos
+                            .get()
+                            .into_iter()
+                            .find(|(owner, _)| owner == &key)
+                            .map(|(_, rows)| rows)
+                            .unwrap_or_default()
+                    }
+                },
+                |repo: &RepoInfo| repo.name.clone(),
+                move |repo: RepoInfo| {
+                    render_repo_card(&repo, &id, mode.clone(), syncing.clone(), &sender.clone())
+                },
+            )
+            .column(),
+        )
         .into_any()
 }
 
@@ -1338,26 +1572,29 @@ fn plugin_cards(
             height: spacing::SM,
         })
         .width(pct(100.0))
-        .child(for_each(
-            move || plugins.get(),
-            |entry: &PluginEntry| entry.id.clone(),
-            move |entry: PluginEntry| {
-                let installing_when = installing.clone();
-                let id = entry.id.clone();
-                let busy = RwSignal::new(installing_when.get().as_deref() == Some(id.as_str()));
-                let watch_install = installing_when.clone();
-                let watch_id = id.clone();
-                let watch_busy = busy.clone();
-                smudge::core::reactive::RenderEffect::new(move || {
-                    let live = watch_install.get().as_deref() == Some(watch_id.as_str());
-                    if watch_busy.get() != live {
-                        watch_busy.set(live);
-                    }
-                });
-                let waiting = registry_needs(&entry);
-                render_registry_card(&entry, busy, waiting, count.clone(), &sender.clone())
-            },
-        ))
+        .child(
+            for_each(
+                move || plugins.get(),
+                |entry: &PluginEntry| entry.id.clone(),
+                move |entry: PluginEntry| {
+                    let installing_when = installing.clone();
+                    let id = entry.id.clone();
+                    let busy = RwSignal::new(installing_when.get().as_deref() == Some(id.as_str()));
+                    let watch_install = installing_when.clone();
+                    let watch_id = id.clone();
+                    let watch_busy = busy.clone();
+                    smudge::core::reactive::RenderEffect::new(move || {
+                        let live = watch_install.get().as_deref() == Some(watch_id.as_str());
+                        if watch_busy.get() != live {
+                            watch_busy.set(live);
+                        }
+                    });
+                    let waiting = registry_needs(&entry);
+                    render_registry_card(&entry, busy, waiting, count.clone(), &sender.clone())
+                },
+            )
+            .column(),
+        )
         .into_any()
 }
 
@@ -1392,22 +1629,34 @@ pub fn path_lines(paths: &HashMap<String, String>) -> Vec<String> {
 
 /// Builds one colored badge with the source's small type size.
 fn badge(text: impl Into<String>, color: ColorToken) -> AnyElement {
+    let (background, border) = match color.0 {
+        "success" => (ColorToken("success_faint"), ColorToken("success_soft")),
+        "danger" | "error" => (ColorToken("danger_faint"), ColorToken("danger_soft")),
+        "warning" => (ColorToken("warning_faint"), ColorToken("warning_soft")),
+        _ => (ColorToken("primary_faint"), ColorToken("primary_soft")),
+    };
     panel()
+        .shrink(0.0)
         .padding_xy(Size {
             width: spacing::XS,
             height: spacing::XXXS,
         })
         .corner_radius(radius::SM)
-        .background(color)
+        .background(background)
         .border(1.0)
-        .border_color(color)
-        .child(label(text.into()).text_size(font_size::BADGE))
+        .border_color(border)
+        .child(
+            label(text.into())
+                .text_size(font_size::BADGE)
+                .max_lines(Some(1)),
+        )
         .into_any()
 }
 
 /// Builds one badge in the surface palette, for a neutral label.
 fn badge_neutral(text: &str) -> AnyElement {
     panel()
+        .shrink(0.0)
         .padding_xy(Size {
             width: spacing::XS,
             height: spacing::XXXS,
@@ -1416,7 +1665,11 @@ fn badge_neutral(text: &str) -> AnyElement {
         .background(ColorToken::SURFACE)
         .border(1.0)
         .border_color(ColorToken::BORDER)
-        .child(label(text.to_string()).text_size(font_size::BADGE))
+        .child(
+            label(text.to_string())
+                .text_size(font_size::BADGE)
+                .max_lines(Some(1)),
+        )
         .into_any()
 }
 

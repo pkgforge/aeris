@@ -39,7 +39,7 @@ const ICON_EXTENSIONS: [&str; 2] = ["svg", "png"];
 /// channel a project already draws its icon for, changes nothing about what a
 /// program is. What is absent is anything branded apart, such as `-nightly` or
 /// `-beta`, where the same program really is drawn differently.
-const PACKAGING_SUFFIXES: [&str; 7] = [
+const PACKAGING_SUFFIXES: [&str; 10] = [
     "-bin",
     "-deb",
     "-app",
@@ -47,6 +47,9 @@ const PACKAGING_SUFFIXES: [&str; 7] = [
     "-static",
     "-git",
     "-stable",
+    "-desktop",
+    ".onelf",
+    "-onelf",
 ];
 
 /// What a package's icon might be called, the name it goes by first.
@@ -294,10 +297,15 @@ fn cache_dir() -> PathBuf {
 
 /// Whether what is on disk is old enough to be worth reading again.
 pub fn is_stale(within: std::time::Duration) -> bool {
-    let Ok(written) = std::fs::metadata(index_path()).and_then(|m| m.modified()) else {
+    [index_path(), map_path()]
+        .into_iter()
+        .any(|path| file_is_stale(&path, within))
+}
+
+fn file_is_stale(path: &std::path::Path, within: std::time::Duration) -> bool {
+    let Ok(written) = std::fs::metadata(path).and_then(|metadata| metadata.modified()) else {
         return true;
     };
-
     written
         .elapsed()
         .map(|since| since > within)

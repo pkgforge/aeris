@@ -7,12 +7,15 @@
 //! and starts a window drag from its own press.
 
 use smudge::core::input::{Handled, Key};
+use smudge::core::style::Edges;
 use smudge::prelude::*;
 
 use crate::app::{APP_NAME, AppMessage, AppState, EscapeTarget, UiSignals, View};
+use crate::components::button::sized_button;
+use crate::components::shown::shown;
 use crate::core::adapter_manager::AdapterManager;
 use crate::core::capabilities::Capabilities;
-use crate::styles::{font_size, spacing};
+use crate::styles::{font_size, radius, spacing};
 
 /// Builds the application's shell from the state handed to the build closure.
 ///
@@ -33,9 +36,14 @@ pub fn view(state: &AppState, signals: &UiSignals) -> impl IntoElement + use<> {
     let answer = signals.answer_input.clone();
 
     row()
+        .width(pct(100.0))
+        .height(pct(100.0))
         .child(sidebar(state, signals))
         .child(
             column()
+                .grow(1.0)
+                .min_width(px(0.0))
+                .min_height(px(0.0))
                 .child(header(state, signals))
                 .child(content(state, signals)),
         )
@@ -103,45 +111,103 @@ fn sidebar(state: &AppState, signals: &UiSignals) -> impl IntoElement {
 
     column()
         .width(px(200.0))
+        .shrink(0.0)
+        .height(pct(100.0))
         .background(ColorToken::SURFACE)
+        .border_edges(Edges {
+            top: 0.0,
+            right: 1.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .border_color(ColorToken::BORDER)
         .child(
-            label(APP_NAME)
-                .text_size(font_size::TITLE)
-                .weight(FontWeight::BOLD),
+            column()
+                .padding_xy(Size {
+                    width: spacing::LG,
+                    height: spacing::XL,
+                })
+                .child(
+                    label(APP_NAME)
+                        .text_size(font_size::TITLE)
+                        .weight(FontWeight::BOLD),
+                ),
         )
-        .child(for_each(
-            move || nav_items(manifest_visible.get()),
-            |(view, _)| *view as u8,
-            move |(view, name)| {
-                let selected = current.clone();
-                let active = selected.clone();
-                let active_sender = sender.clone();
-                let plain_sender = sender.clone();
-                column()
-                    .child(show(
-                        move || active.get() == view,
-                        move || {
-                            let sender = active_sender.clone();
-                            button(name).primary().on_press(move || {
-                                if let Some(sender) = &sender {
-                                    let _ = sender.send(AppMessage::SetView { view });
-                                }
-                            })
-                        },
-                    ))
-                    .child(show(
-                        move || selected.get() != view,
-                        move || {
-                            let sender = plain_sender.clone();
-                            button(name).on_press(move || {
-                                if let Some(sender) = &sender {
-                                    let _ = sender.send(AppMessage::SetView { view });
-                                }
-                            })
-                        },
-                    ))
-            },
-        ))
+        .child(
+            for_each(
+                move || nav_items(manifest_visible.get()),
+                |(view, _)| *view as u8,
+                move |(view, name)| {
+                    let selected = current.clone();
+                    let active = selected.clone();
+                    let active_sender = sender.clone();
+                    let plain_sender = sender.clone();
+                    column()
+                        .width(pct(100.0))
+                        .child(
+                            shown(
+                                move || active.get() == view,
+                                move || {
+                                    let sender = active_sender.clone();
+                                    button(name)
+                                        .padding_xy(Size {
+                                            width: spacing::MD,
+                                            height: spacing::SM,
+                                        })
+                                        .corner_radius(radius::MD)
+                                        .border(0.0)
+                                        .background(ColorToken::ACCENT)
+                                        .hover(|style| style.background(ColorToken::ACCENT))
+                                        .pressed(|style| style.background(ColorToken::ACCENT))
+                                        .style_children(|style| {
+                                            style.paint.text_color =
+                                                Some(ColorToken::ACCENT_TEXT.into());
+                                        })
+                                        .on_press(move || {
+                                            if let Some(sender) = &sender {
+                                                let _ = sender.send(AppMessage::SetView { view });
+                                            }
+                                        })
+                                },
+                            )
+                            .column(),
+                        )
+                        .child(
+                            shown(
+                                move || selected.get() != view,
+                                move || {
+                                    let sender = plain_sender.clone();
+                                    button(name)
+                                        .padding_xy(Size {
+                                            width: spacing::MD,
+                                            height: spacing::SM,
+                                        })
+                                        .corner_radius(radius::MD)
+                                        .border(0.0)
+                                        .background(Color::TRANSPARENT)
+                                        .on_press(move || {
+                                            if let Some(sender) = &sender {
+                                                let _ = sender.send(AppMessage::SetView { view });
+                                            }
+                                        })
+                                },
+                            )
+                            .column(),
+                        )
+                },
+            )
+            .column()
+            .width(pct(100.0))
+            .grow(1.0)
+            .padding_xy(Size {
+                width: spacing::SM,
+                height: 0.0,
+            })
+            .gap(Size {
+                width: spacing::XXS,
+                height: spacing::XXS,
+            }),
+        )
 }
 
 /// Builds the header beside the navigation rail.
@@ -150,34 +216,37 @@ fn sidebar(state: &AppState, signals: &UiSignals) -> impl IntoElement {
 /// batch's progress, offers the scope switch when it applies, and ends with
 /// the window controls.
 fn header(state: &AppState, signals: &UiSignals) -> impl IntoElement {
-    let mut trailing = row().gap(Size {
+    let mut trailing = row().align_items(Align::Center).gap(Size {
         width: spacing::MD,
         height: spacing::MD,
     });
 
     let operation = signals.active_operation.clone();
     let operation_for_build = operation.clone();
-    trailing = trailing.child(show(
+    trailing = trailing.child(shown(
         move || operation.get().is_some(),
         move || {
             let operation = operation_for_build.clone();
-            label(move || {
-                operation
-                    .get()
-                    .map(|line| format!("{}: {}", line.operation, line.status))
-                    .unwrap_or_default()
-            })
-            .text_size(font_size::CAPTION)
+            header_pill(
+                label(move || {
+                    operation
+                        .get()
+                        .map(|line| format!("{}: {}", line.operation, line.status))
+                        .unwrap_or_default()
+                })
+                .text_size(font_size::CAPTION),
+                ColorToken("warning_faint"),
+            )
         },
     ));
 
     let batch = signals.batch_progress.clone();
     let batch_for_build = batch.clone();
-    trailing = trailing.child(show(
+    trailing = trailing.child(shown(
         move || batch.get().is_some(),
         move || {
             let batch = batch_for_build.clone();
-            label(move || {
+            let text = label(move || {
                 batch
                     .get()
                     .map(|line| {
@@ -190,32 +259,72 @@ fn header(state: &AppState, signals: &UiSignals) -> impl IntoElement {
                     })
                     .unwrap_or_default()
             })
-            .text_size(font_size::CAPTION)
+            .text_size(font_size::CAPTION);
+            header_pill(text, ColorToken("primary_faint"))
         },
     ));
 
     let toggle = signals.mode_toggle_visible.clone();
     let mode = signals.current_mode.clone();
     let toggle_sender = state.ui_sender.clone();
-    trailing = trailing.child(show(
+    trailing = trailing.child(shown(
         move || toggle.get(),
         move || {
             let toggle_sender = toggle_sender.clone();
             let mode = mode.clone();
-            button(move || mode.get().to_string()).on_press(move || {
-                if let Some(sender) = &toggle_sender {
-                    let _ = sender.send(AppMessage::ToggleMode);
-                }
-            })
+            sized_button(move || mode.get().to_string(), font_size::CAPTION)
+                .primary()
+                .padding_xy(Size {
+                    width: spacing::MD,
+                    height: spacing::XXS,
+                })
+                .corner_radius(radius::FULL)
+                .border(0.0)
+                .on_press(move || {
+                    if let Some(sender) = &toggle_sender {
+                        let _ = sender.send(AppMessage::ToggleMode);
+                    }
+                })
         },
     ));
 
     let view = signals.current_view.clone();
+    trailing = trailing.child(crate::views::titlebar::window_controls());
     row()
-        .child(label(move || view.get().to_string()).text_size(font_size::HEADING))
+        .width(pct(100.0))
+        .padding_xy(Size {
+            width: spacing::XXL,
+            height: spacing::MD,
+        })
+        .align_items(Align::Center)
+        .justify_content(Justify::SpaceBetween)
+        .background(ColorToken::SURFACE)
+        .border_edges(Edges {
+            top: 0.0,
+            right: 0.0,
+            bottom: 1.0,
+            left: 0.0,
+        })
+        .border_color(ColorToken::BORDER)
+        .child(
+            label(move || view.get().to_string())
+                .text_size(font_size::HEADING)
+                .weight(FontWeight::SEMI_BOLD),
+        )
         .child(trailing)
-        .child(crate::views::titlebar::window_controls())
         .on_pointer_down(|_| crate::views::titlebar::start_move())
+}
+
+/// Wraps a header status line in a rounded pill tinted with `tint`.
+fn header_pill(text: impl IntoElement, tint: ColorToken) -> impl IntoElement {
+    row()
+        .padding_xy(Size {
+            width: spacing::MD,
+            height: spacing::XXS,
+        })
+        .corner_radius(radius::FULL)
+        .background(tint)
+        .child(text)
 }
 
 /// Builds the page area for the destination currently selected.
@@ -232,28 +341,57 @@ fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
     let settings = signals.current_view.clone();
     let dashboard_hidden = dashboard.clone();
     column()
+        .width(pct(100.0))
+        .grow(1.0)
+        .min_width(px(0.0))
+        .min_height(px(0.0))
         .child(
             panel()
+                .column()
+                .width(pct(100.0))
+                .grow(1.0)
+                .min_width(px(0.0))
+                .min_height(px(0.0))
                 .hidden(move || dashboard_hidden.get() != View::Dashboard)
                 .child(crate::views::dashboard::render_dashboard(state, signals)),
         )
         .child(
             panel()
+                .column()
+                .width(pct(100.0))
+                .grow(1.0)
+                .min_width(px(0.0))
+                .min_height(px(0.0))
                 .hidden(move || browse.get() != View::Browse)
                 .child(crate::views::browse::render_browse(state, signals)),
         )
         .child(
             panel()
+                .column()
+                .width(pct(100.0))
+                .grow(1.0)
+                .min_width(px(0.0))
+                .min_height(px(0.0))
                 .hidden(move || installed.get() != View::Installed)
                 .child(crate::views::installed::render_installed(state, signals)),
         )
         .child(
             panel()
+                .column()
+                .width(pct(100.0))
+                .grow(1.0)
+                .min_width(px(0.0))
+                .min_height(px(0.0))
                 .hidden(move || updates.get() != View::Updates)
                 .child(crate::views::updates::render_updates(state, signals)),
         )
         .child(
             panel()
+                .column()
+                .width(pct(100.0))
+                .grow(1.0)
+                .min_width(px(0.0))
+                .min_height(px(0.0))
                 .hidden(move || adapters.get() != View::AdapterInfo)
                 .child(crate::views::adapter_info::render_adapter_info(
                     state, signals,
@@ -261,11 +399,21 @@ fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
         )
         .child(
             panel()
+                .column()
+                .width(pct(100.0))
+                .grow(1.0)
+                .min_width(px(0.0))
+                .min_height(px(0.0))
                 .hidden(move || manifest.get() != View::Manifest)
                 .child(crate::views::manifest::render_manifest(state, signals)),
         )
         .child(
             panel()
+                .column()
+                .width(pct(100.0))
+                .grow(1.0)
+                .min_width(px(0.0))
+                .min_height(px(0.0))
                 .hidden(move || settings.get() != View::Settings)
                 .child(crate::views::settings::render_settings(state, signals)),
         )

@@ -48,7 +48,9 @@ use crate::views::manifest::{
 use super::{
     AppMessage, AppState, AppTheme, ConfirmAction, OperationStatus, RepoInfo, RunPicker,
     RunningProcess, SOAR_ID, SettingsEdit, SettingsEditScope, Toast, ToastLevel, View,
-    state::{MANIFEST_RELOAD_COALESCE_MS, SEARCH_DEBOUNCE, SELF_WRITE_DEBOUNCE},
+    state::{
+        MANIFEST_RELOAD_COALESCE_MS, SEARCH_DEBOUNCE, SEARCH_RESULT_LIMIT, SELF_WRITE_DEBOUNCE,
+    },
 };
 
 /// Find user-runnable binaries for a package: symlinks in `bin_path` whose
@@ -568,6 +570,7 @@ pub fn perform_search(state: &mut AppState) {
                 }
             }
             rank_results(&mut results, &query);
+            results.truncate(SEARCH_RESULT_LIMIT);
             send(
                 &ui_sender,
                 AppMessage::SearchResults {
@@ -2177,7 +2180,9 @@ pub fn create_empty_manifest(state: &mut AppState) {
 /// A burst of events is coalesced into one reload after 200 ms. Changes made
 /// by this application within the last 750 ms are ignored, and a reload waits
 /// while the editor is open so it cannot take a modal away mid-edit.
-pub fn process_manifest_watch(state: &mut AppState) {
+///
+/// Answers whether a reload started.
+pub fn process_manifest_watch(state: &mut AppState) -> bool {
     let mut saw_event = false;
     if let Some(receiver) = &state.manifest_watcher_rx {
         while receiver.try_recv().is_ok() {
@@ -2195,12 +2200,13 @@ pub fn process_manifest_watch(state: &mut AppState) {
             state.manifest_reload_due = None;
             if state.manifest_state.edit.is_none() {
                 reload_manifest_diff(state);
-            } else {
-                state.manifest_reload_due =
-                    Some(Instant::now() + Duration::from_millis(MANIFEST_RELOAD_COALESCE_MS));
+                return true;
             }
+            state.manifest_reload_due =
+                Some(Instant::now() + Duration::from_millis(MANIFEST_RELOAD_COALESCE_MS));
         }
     }
+    false
 }
 
 /// Run an installed package by enumerating executables in its install path.
@@ -2383,14 +2389,15 @@ pub fn stop_running(state: &mut AppState, package_key: &str) {
 ///
 /// A child that already exited, or whose status cannot be read, is dropped.
 /// Keys left with no children are removed so a Stop button does not linger.
-pub fn reap_running(state: &mut AppState) {
+///
+/// Answers whether any child was reaped.
+pub fn reap_running(state: &mut AppState) -> bool {
+    let mut reaped = false;
     let mut empty_keys = Vec::new();
     for (key, processes) in state.running_processes.iter_mut() {
-        processes.retain_mut(|process| match process.child.try_wait() {
-            Ok(Some(_)) => false,
-            Ok(None) => true,
-            Err(_) => false,
-        });
+        let before = processes.len();
+        processes.retain_mut(|process| matches!(process.child.try_wait(), Ok(None)));
+        reaped |= processes.len() != before;
         if processes.is_empty() {
             empty_keys.push(key.clone());
         }
@@ -2398,6 +2405,7 @@ pub fn reap_running(state: &mut AppState) {
     for key in empty_keys {
         state.running_processes.remove(&key);
     }
+    reaped
 }
 
 /// The tests ported from the original app root, with the exact assertions and
@@ -2839,7 +2847,7 @@ mod tests {
         use crate::core::registry::Source;
         use crate::views::manifest::ManifestEntrySnapshot;
 
-        let path = std::env::temp_dir().join("aeris-t20-round-trip.toml");
+        let path = crate::test_scratch_dir().join("aeris-t20-round-trip.toml");
         let _ = std::fs::remove_file(&path);
         let written = ManifestEntrySnapshot {
             name: "tool".into(),
@@ -2929,7 +2937,7 @@ mod tests {
     /// A missing manifest file is named by the exact section 6.4 string.
     #[test]
     fn a_missing_manifest_file_says_the_manifest_is_missing() {
-        let path = std::env::temp_dir().join("aeris-t20-missing.toml");
+        let path = crate::test_scratch_dir().join("aeris-t20-missing.toml");
         let _ = std::fs::remove_file(&path);
         assert_eq!(
             super::check_readable(&path).unwrap_err().to_string(),
@@ -2948,7 +2956,7 @@ mod tests {
 
     /// A distinct directory name keeps each run's fixtures apart on disk.
     fn scratch(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::test_scratch_dir().join(format!(
             "aeris-t21-{}-{}-{}",
             name,
             std::process::id(),
@@ -3121,7 +3129,7 @@ mod tests {
             symlink(install.join("lib").join("helper"), bin.join("helper"))
                 .expect("also inside install");
             symlink(root.join("missing"), bin.join("broken")).expect("broken link");
-            symlink(std::env::temp_dir(), bin.join("outside")).expect("outside link");
+            symlink(crate::test_scratch_dir(), bin.join("outside")).expect("outside link");
         }
 
         let binaries = super::list_package_binaries(&install, &bin);

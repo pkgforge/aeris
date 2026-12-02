@@ -13,6 +13,9 @@ use smudge::core::reactive::RwSignal;
 use smudge::prelude::*;
 
 use crate::app::{AppMessage, AppState, ConfirmAction, EscapeTarget, ToastLevel, UiSignals};
+use crate::components::button::{
+    choice_button, dialog_button, outlined_button, primary_dialog_button,
+};
 use crate::core::privilege::PackageMode;
 use crate::styles::{font_size, radius, spacing};
 use crate::theme::current_theme;
@@ -137,18 +140,22 @@ fn toast_layer(signals: &UiSignals) -> impl IntoElement {
         let theme_signal = theme_signal.clone();
         column()
             .margin(px(TOAST_MARGIN))
-            .gap(Size {
-                width: TOAST_GAP,
-                height: TOAST_GAP,
-            })
-            .child(for_each(
-                move || cards.get(),
-                |card| card.id,
-                move |card| {
-                    let theme = theme_signal.get();
-                    toast_card(&card.message, card.level, theme)
-                },
-            ))
+            .align_items(Align::End)
+            .child(
+                for_each(
+                    move || cards.get(),
+                    |card| card.id,
+                    move |card| {
+                        let theme = theme_signal.get();
+                        toast_card(&card.message, card.level, theme)
+                    },
+                )
+                .column()
+                .gap(Size {
+                    width: TOAST_GAP,
+                    height: TOAST_GAP,
+                }),
+            )
     })
 }
 
@@ -160,7 +167,6 @@ fn toast_card(
 ) -> impl IntoElement + use<> {
     let (background, border) = toast_colors(level, theme);
     column()
-        .max_width(px(TOAST_MAX_WIDTH))
         .padding_xy(Size {
             width: TOAST_PADDING_H,
             height: TOAST_PADDING_V,
@@ -172,7 +178,8 @@ fn toast_card(
         .child(
             label(message.to_string())
                 .text_size(TOAST_TEXT_SIZE)
-                .max_lines(Some(TOAST_MAX_LINES)),
+                .max_lines(Some(TOAST_MAX_LINES))
+                .max_width(px(TOAST_MAX_WIDTH)),
         )
 }
 
@@ -187,7 +194,7 @@ fn question_dialog(state: &AppState, signals: &UiSignals) -> AnyElement {
         .overlay_in(Layer::Dialog, open, Placement::Cover, move || {
             let asked = question.get().map(|line| line.asked).unwrap_or_default();
             let give_up_sender = sender.clone();
-            let give_up = button("Give up").on_press(move || {
+            let give_up = dialog_button("Give up", font_size::SMALL).on_press(move || {
                 if let Some(sender) = &give_up_sender {
                     let _ = sender.send(AppMessage::QuestionAnswer {
                         answer: String::new(),
@@ -196,7 +203,7 @@ fn question_dialog(state: &AppState, signals: &UiSignals) -> AnyElement {
             });
             let answer_sender = sender.clone();
             let answer_input = answer_signal.clone();
-            let answer = button("Answer").on_press(move || {
+            let answer = primary_dialog_button("Answer", font_size::SMALL).on_press(move || {
                 let text = answer_input.get();
                 if let Some(sender) = &answer_sender {
                     let _ = sender.send(AppMessage::QuestionAnswer {
@@ -205,43 +212,50 @@ fn question_dialog(state: &AppState, signals: &UiSignals) -> AnyElement {
                 }
             });
 
-            column()
-                .width(px(QUESTION_WIDTH))
-                .padding(px(spacing::XXL))
-                .gap(Size {
-                    width: spacing::MD,
-                    height: spacing::MD,
-                })
-                .background(ColorToken::SURFACE)
-                .border(1.0)
-                .border_color(ColorToken::BORDER)
-                .corner_radius(radius::LG)
-                .child(
-                    label("The manager is asking")
-                        .text_size(font_size::HEADING)
-                        .weight(FontWeight::BOLD),
-                )
-                .child(
-                    scroll(
-                        label(asked.clone())
-                            .text_size(font_size::SMALL)
-                            .text_color(ColorToken::TEXT_MUTED),
-                    )
-                    .max_height(px(260.0))
-                    .padding(px(spacing::SM))
+            backdrop(
+                column()
+                    .width(px(QUESTION_WIDTH))
+                    .padding(px(spacing::XXL))
+                    .gap(Size {
+                        width: spacing::MD,
+                        height: spacing::MD,
+                    })
                     .background(ColorToken::SURFACE)
                     .border(1.0)
-                    .border_color(ColorToken::BORDER),
-                )
-                .child(
-                    column()
+                    .border_color(ColorToken::BORDER)
+                    .corner_radius(radius::LG)
+                    .child(
+                        label("The manager is asking")
+                            .text_size(font_size::HEADING)
+                            .weight(FontWeight::BOLD),
+                    )
+                    .child(
+                        scroll(
+                            label(asked.clone())
+                                .text_size(font_size::SMALL)
+                                .text_color(ColorToken::TEXT_MUTED),
+                        )
+                        .max_height(px(260.0))
                         .padding(px(spacing::SM))
-                        .background(ColorToken::SURFACE)
+                        .corner_radius(radius::MD)
+                        .background(ColorToken("bg"))
                         .border(1.0)
-                        .border_color(ColorToken::BORDER)
-                        .child(text_input(answer_signal.clone())),
-                )
-                .child(actions_row(give_up, answer))
+                        .border_color(ColorToken::BORDER),
+                    )
+                    .child(
+                        column()
+                            .padding_xy(Size {
+                                width: spacing::MD,
+                                height: spacing::XS,
+                            })
+                            .corner_radius(radius::MD)
+                            .background(ColorToken("bg"))
+                            .border(1.0)
+                            .border_color(ColorToken::BORDER)
+                            .child(text_input(answer_signal.clone()).width(pct(100.0))),
+                    )
+                    .child(actions_row(give_up, answer)),
+            )
         })
         .into_any()
 }
@@ -256,29 +270,33 @@ fn confirm_dialog(state: &AppState, signals: &UiSignals) -> AnyElement {
         .overlay_in(Layer::Dialog, open, Placement::Cover, move || {
             let message = message.get().unwrap_or_default();
             let cancel_sender = sender.clone();
-            let cancel = button("Cancel").on_press(move || {
+            let cancel = dialog_button("Cancel", font_size::HEADING).on_press(move || {
                 if let Some(sender) = &cancel_sender {
                     let _ = sender.send(AppMessage::ConfirmAnswer { accepted: false });
                 }
             });
             let confirm_sender = sender.clone();
-            let confirm = button("Confirm").on_press(move || {
-                if let Some(sender) = &confirm_sender {
-                    let _ = sender.send(AppMessage::ConfirmAnswer { accepted: true });
-                }
-            });
-            column()
-                .padding(px(spacing::XXL))
-                .gap(Size {
-                    width: spacing::LG,
-                    height: spacing::LG,
-                })
-                .background(ColorToken::SURFACE)
-                .border(1.0)
-                .border_color(ColorToken::BORDER)
-                .corner_radius(radius::LG)
-                .child(label(message.clone()).text_size(font_size::HEADING))
-                .child(actions_row(cancel, confirm))
+            let confirm =
+                primary_dialog_button("Confirm", font_size::HEADING).on_press(move || {
+                    if let Some(sender) = &confirm_sender {
+                        let _ = sender.send(AppMessage::ConfirmAnswer { accepted: true });
+                    }
+                });
+            backdrop(
+                column()
+                    .max_width(px(QUESTION_WIDTH))
+                    .padding(px(spacing::XXL))
+                    .gap(Size {
+                        width: spacing::LG,
+                        height: spacing::LG,
+                    })
+                    .background(ColorToken::SURFACE)
+                    .border(1.0)
+                    .border_color(ColorToken::BORDER)
+                    .corner_radius(radius::LG)
+                    .child(label(message.clone()).text_size(font_size::HEADING))
+                    .child(actions_row(cancel, confirm)),
+            )
         })
         .into_any()
 }
@@ -364,7 +382,7 @@ fn run_picker(state: &AppState, signals: &UiSignals) -> AnyElement {
             let key = picker.package_key;
             let binaries = picker.binaries;
             let count = binaries.len();
-            let mut list = column().gap(Size {
+            let mut list = column().width(pct(100.0)).gap(Size {
                 width: spacing::XS,
                 height: spacing::XS,
             });
@@ -377,7 +395,7 @@ fn run_picker(state: &AppState, signals: &UiSignals) -> AnyElement {
                 let pick_sender = sender.clone();
                 let chosen = path.clone();
                 let chosen_key = key.clone();
-                list = list.child(button(label_text.clone()).on_press(move || {
+                list = list.child(choice_button(label_text.clone()).on_press(move || {
                     if let Some(sender) = &pick_sender {
                         let _ = sender.send(AppMessage::LaunchBinary {
                             path: chosen.clone(),
@@ -386,27 +404,35 @@ fn run_picker(state: &AppState, signals: &UiSignals) -> AnyElement {
                     }
                 }));
             }
-            column()
-                .padding(px(spacing::XXL))
-                .gap(Size {
-                    width: spacing::LG,
-                    height: spacing::LG,
-                })
-                .background(ColorToken::SURFACE)
-                .border(1.0)
-                .border_color(ColorToken::BORDER)
-                .corner_radius(radius::LG)
-                .child(label(format!("Run {name} — choose a binary")).text_size(font_size::HEADING))
-                .child(
-                    label(format!("{count} executables found"))
-                        .text_size(font_size::CAPTION)
-                        .text_color(ColorToken::TEXT_MUTED),
-                )
-                .child(list)
-                .child(
-                    button("Cancel")
-                        .on_press(close_overlay(sender.clone(), EscapeTarget::RunPicker)),
-                )
+            backdrop(
+                column()
+                    .min_width(px(360.0))
+                    .padding(px(spacing::XXL))
+                    .gap(Size {
+                        width: spacing::LG,
+                        height: spacing::LG,
+                    })
+                    .background(ColorToken::SURFACE)
+                    .border(1.0)
+                    .border_color(ColorToken::BORDER)
+                    .corner_radius(radius::LG)
+                    .child(
+                        label(format!("Run {name} — choose a binary"))
+                            .text_size(font_size::HEADING),
+                    )
+                    .child(
+                        label(format!("{count} executables found"))
+                            .text_size(font_size::CAPTION)
+                            .text_color(ColorToken::TEXT_MUTED),
+                    )
+                    .child(list)
+                    .child(
+                        row().justify_content(Justify::End).child(
+                            primary_dialog_button("Cancel", font_size::HEADING)
+                                .on_press(close_overlay(sender.clone(), EscapeTarget::RunPicker)),
+                        ),
+                    ),
+            )
         })
         .into_any()
 }
@@ -430,13 +456,13 @@ fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
             let input = editor_input.clone();
             let save_sender = sender.clone();
             let save_input = input.clone();
-            let save = button("Save").on_press(move || {
+            let save = primary_dialog_button("Save", font_size::HEADING).on_press(move || {
                 let value = save_input.get();
                 if let Some(sender) = &save_sender {
                     let _ = sender.send(AppMessage::ApplySettingsEdit { value });
                 }
             });
-            let cancel = button("Cancel")
+            let cancel = dialog_button("Cancel", font_size::HEADING)
                 .on_press(close_overlay(sender.clone(), EscapeTarget::SettingsEdit));
 
             let mut body = column()
@@ -452,23 +478,30 @@ fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
                 .corner_radius(radius::LG)
                 .child(label(title).text_size(font_size::HEADING));
 
-            body = match edit.field_type {
+            let body = match edit.field_type {
                 crate::core::config::ConfigFieldType::Select(options) => {
                     let mut choices = column().gap(Size {
-                        width: spacing::XXS,
-                        height: spacing::XXS,
+                        width: spacing::XS,
+                        height: spacing::XS,
                     });
                     for option in options {
                         let option_sender = sender.clone();
-                        choices = choices.child(button(option.clone()).on_press(move || {
-                            if let Some(sender) = &option_sender {
-                                let _ = sender.send(AppMessage::ApplySettingsEdit {
-                                    value: option.clone(),
-                                });
-                            }
-                        }));
+                        choices =
+                            choices.child(choice_button(option.clone()).on_press(move || {
+                                if let Some(sender) = &option_sender {
+                                    let _ = sender.send(AppMessage::ApplySettingsEdit {
+                                        value: option.clone(),
+                                    });
+                                }
+                            }));
                     }
-                    body.child(choices).child(actions_row(cancel, save))
+                    body.child(
+                        label("Select a value, or press Escape to cancel.")
+                            .text_size(font_size::CAPTION)
+                            .text_color(ColorToken::TEXT_MUTED),
+                    )
+                    .child(choices)
+                    .child(row().justify_content(Justify::End).child(cancel))
                 }
                 crate::core::config::ConfigFieldType::PathList
                 | crate::core::config::ConfigFieldType::ExecutablePath => {
@@ -477,20 +510,33 @@ fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
                         edit.field_type,
                         crate::core::config::ConfigFieldType::PathList
                     );
-                    body.child(text_input(input.clone()))
-                        .child(
-                            button(if folder {
-                                "Browse folder…"
-                            } else {
-                                "Browse file…"
+                    body.child(
+                        row()
+                            .width(pct(100.0))
+                            .align_items(Align::Center)
+                            .gap(Size {
+                                width: spacing::SM,
+                                height: spacing::SM,
                             })
-                            .on_press(move || {
-                                if let Some(sender) = &pick_sender {
-                                    let _ = sender.send(AppMessage::PickModalPath { folder });
-                                }
-                            }),
-                        )
-                        .child(actions_row(cancel, save))
+                            .child(text_input(input.clone()).grow(1.0))
+                            .child(
+                                outlined_button(if folder {
+                                    "Pick folder…"
+                                } else {
+                                    "Pick file…"
+                                })
+                                .padding_xy(Size {
+                                    width: spacing::MD,
+                                    height: spacing::XS,
+                                })
+                                .on_press(move || {
+                                    if let Some(sender) = &pick_sender {
+                                        let _ = sender.send(AppMessage::PickModalPath { folder });
+                                    }
+                                }),
+                            ),
+                    )
+                    .child(actions_row(cancel, save))
                 }
                 crate::core::config::ConfigFieldType::Toggle => {
                     let mut choices = row().gap(Size {
@@ -499,13 +545,14 @@ fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
                     });
                     for value in ["true", "false"] {
                         let value_sender = sender.clone();
-                        choices = choices.child(button(value.to_string()).on_press(move || {
-                            if let Some(sender) = &value_sender {
-                                let _ = sender.send(AppMessage::ApplySettingsEdit {
-                                    value: value.to_string(),
-                                });
-                            }
-                        }));
+                        choices =
+                            choices.child(choice_button(value.to_string()).on_press(move || {
+                                if let Some(sender) = &value_sender {
+                                    let _ = sender.send(AppMessage::ApplySettingsEdit {
+                                        value: value.to_string(),
+                                    });
+                                }
+                            }));
                     }
                     body.child(choices).child(actions_row(cancel, save))
                 }
@@ -513,7 +560,7 @@ fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
                     .child(text_input(input.clone()))
                     .child(actions_row(cancel, save)),
             };
-            body
+            backdrop(body)
         })
         .into_any()
 }
@@ -562,7 +609,10 @@ fn manifest_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
             let flags: [RwSignal<bool>; 3] = std::array::from_fn(|index| {
                 RwSignal::new([edit.include_prerelease, edit.pinned, edit.binary_only][index])
             });
-            crate::views::manifest::manifest_edit_form(&edit, &fields, &flags, &sender)
+            backdrop(crate::views::manifest::manifest_edit_form(
+                &edit, &fields, &flags, &sender,
+            ))
+            .into_any()
         })
         .into_any()
 }
@@ -570,12 +620,24 @@ fn manifest_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
 /// Lays out a pair of dialog buttons, cancel first and the action last.
 fn actions_row(cancel: impl IntoElement, action: impl IntoElement) -> impl IntoElement {
     row()
+        .justify_content(Justify::End)
         .gap(Size {
             width: spacing::SM,
             height: spacing::SM,
         })
         .child(cancel)
         .child(action)
+}
+
+/// Centres one dialog card over a dimmed, full-window backdrop.
+fn backdrop(card: impl IntoElement) -> impl IntoElement {
+    column()
+        .width(pct(100.0))
+        .height(pct(100.0))
+        .align_items(Align::Center)
+        .justify_content(Justify::Center)
+        .background(ColorToken::BACKDROP)
+        .child(card)
 }
 
 /// Returns a handler that dismisses one overlay through the message pump.

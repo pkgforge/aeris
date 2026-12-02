@@ -14,6 +14,7 @@ use smudge::text::{FontFamily, GenericFamily};
 use smudge::widgets::ScrollExt;
 
 use crate::app::{AppMessage, AppState, UiSignals};
+use crate::components::button::labeled_button;
 use crate::styles::{font_size, radius, spacing};
 
 /// Whether the output for an operation is worth offering at all.
@@ -186,13 +187,29 @@ pub fn render_output_log_owned(
                 .text_size(font_size::CAPTION)
                 .text_color(ColorToken::TEXT_MUTED),
         )
-        .child(button("Hide").on_press(move || {
-            if let Some(sender) = &sender {
-                let _ = sender.send(AppMessage::ToggleOutput {
-                    key: closing.clone(),
-                });
-            }
-        }));
+        .child(
+            labeled_button(
+                label("Hide")
+                    .text_size(font_size::CAPTION)
+                    .text_color(ColorToken::TEXT_MUTED),
+            )
+            .accessible_label("Hide")
+            .shrink(0.0)
+            .padding_xy(Size {
+                width: spacing::XS,
+                height: spacing::XXXS,
+            })
+            .corner_radius(radius::SM)
+            .background(Color::TRANSPARENT)
+            .hover(|style| style.background(ColorToken::SURFACE_HOVER))
+            .on_press(move || {
+                if let Some(sender) = &sender {
+                    let _ = sender.send(AppMessage::ToggleOutput {
+                        key: closing.clone(),
+                    });
+                }
+            }),
+        );
 
     let body = label(move || lines.get().join("\n"))
         .text_size(font_size::CAPTION)
@@ -200,9 +217,12 @@ pub fn render_output_log_owned(
 
     let is_open = open.clone();
     let panel_key = key.to_string();
+    let root_open = open;
+    let root_key = key.to_string();
     let follow = RwSignal::new(true);
     column()
         .width(pct(100.0))
+        .hidden(move || root_open.get().as_deref() != Some(root_key.as_str()))
         .padding(px(spacing::MD))
         .corner_radius(radius::MD)
         .border(1.0)

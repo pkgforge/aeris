@@ -8,14 +8,21 @@
 //! inside a binding, so one write repaints only the cards that show it.
 
 use smudge::core::channel::UiSender;
-use smudge::core::element::{AnyElement, for_each};
-use smudge::core::reactive::RwSignal;
+use smudge::core::element::AnyElement;
+use smudge::core::reactive::{Memo, RwSignal};
+use smudge::image::load_svg_bytes;
 use smudge::prelude::*;
+use smudge::widgets::virtual_list_keyed;
+use std::rc::Rc;
 
 use crate::app::{AppMessage, AppState, EscapeTarget, InstalledLine, UiSignals};
+use crate::assets::CHECK_ICON;
+use crate::components::button::{outlined_button, sized_button, toolbar_button};
+use crate::components::list::{CARD_ESTIMATE, spaced_row};
+use crate::components::shown::shown;
 use crate::core::privilege::PackageMode;
 use crate::styles::{font_size, radius, spacing};
-use crate::views::browse::{format_bytes_pub, icon_from_path};
+use crate::views::browse::{format_bytes_pub, reactive_icon};
 
 /// Builds the Installed page from the state and its signal mirrors.
 ///
@@ -58,7 +65,7 @@ pub fn render_installed(state: &AppState, signals: &UiSignals) -> impl IntoEleme
         );
 
     let note_when = scope_note.clone();
-    title_block = title_block.child(show(
+    title_block = title_block.child(shown(
         move || note_when.get().is_some(),
         move || {
             let note_text = scope_note.clone();
@@ -82,7 +89,7 @@ pub fn render_installed(state: &AppState, signals: &UiSignals) -> impl IntoEleme
                     height: spacing::SM,
                 })
                 .child(
-                    button(move || {
+                    toolbar_button(move || {
                         if sync_label_signal.get() {
                             "Syncing...".to_string()
                         } else {
@@ -95,7 +102,7 @@ pub fn render_installed(state: &AppState, signals: &UiSignals) -> impl IntoEleme
                         }
                     }),
                 )
-                .child(button("Refresh").on_press(move || {
+                .child(toolbar_button("Refresh").on_press(move || {
                     if let Some(sender) = &load_sender {
                         let _ = sender.send(AppMessage::RefreshInstalled);
                     }
@@ -117,9 +124,12 @@ pub fn render_installed(state: &AppState, signals: &UiSignals) -> impl IntoEleme
     let selection_when = selection.clone();
     let bar_selection = selection.clone();
     let bar_sender = state.ui_sender.clone();
-    body = body.child(show(move || !selection_when.get().is_empty(), {
-        move || installed_action_bar(bar_selection.clone(), bar_sender.clone())
-    }));
+    body = body.child(
+        shown(move || !selection_when.get().is_empty(), {
+            move || installed_action_bar(bar_selection.clone(), bar_sender.clone())
+        })
+        .column(),
+    );
 
     column()
         .grow(1.0)
@@ -136,33 +146,48 @@ pub fn render_installed(state: &AppState, signals: &UiSignals) -> impl IntoEleme
 fn render_results(
     state: &AppState,
     signals: &UiSignals,
-    entries: &RwSignal<Vec<InstalledLine>>,
+    entries: &RwSignal<Rc<[InstalledLine]>>,
     loading: &RwSignal<bool>,
     loaded: &RwSignal<bool>,
     error: &RwSignal<Option<String>>,
 ) -> AnyElement {
     let lines = entries.clone();
     let load_shown = loading.clone();
-    let first_load = show(
+    let first_load_grow = entries.clone();
+    let first_load_loading = loading.clone();
+    let first_load = shown(
         move || load_shown.get() && lines.get().is_empty(),
         || {
             column()
-                .grow(1.0)
+                .width(pct(100.0))
+                .height(pct(100.0))
                 .align_items(Align::Center)
                 .justify_content(Justify::Center)
                 .child(label("Loading installed packages...").text_size(font_size::BODY))
         },
-    );
+    )
+    .column()
+    .grow(move || {
+        if first_load_loading.get() && first_load_grow.get().is_empty() {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
     let error_when = error.clone();
     let failed_loading = loading.clone();
-    let failed = show(
+    let failed_grow = error.clone();
+    let failed_load_grow = loading.clone();
+    let failed = shown(
         move || !failed_loading.get() && error_when.get().is_some(),
         {
             let error_text = error.clone();
             move || {
                 column()
-                    .grow(1.0)
+                    .width(pct(100.0))
+                    .height(pct(100.0))
                     .align_items(Align::Center)
                     .justify_content(Justify::Center)
                     .child(
@@ -176,16 +201,32 @@ fn render_results(
                     )
             }
         },
-    );
+    )
+    .column()
+    .grow(move || {
+        if !failed_load_grow.get() && failed_grow.get().is_some() {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
     let empty_lines = entries.clone();
     let empty_loading = loading.clone();
     let was_loaded = loaded.clone();
-    let empty = show(
-        move || !empty_loading.get() && empty_lines.get().is_empty(),
+    let empty_grow = entries.clone();
+    let empty_load_grow = loading.clone();
+    let empty_error_when = error.clone();
+    let empty_error_grow = error.clone();
+    let empty = shown(
+        move || {
+            !empty_loading.get() && empty_error_when.get().is_none() && empty_lines.get().is_empty()
+        },
         move || {
             column()
-                .grow(1.0)
+                .width(pct(100.0))
+                .height(pct(100.0))
                 .align_items(Align::Center)
                 .justify_content(Justify::Center)
                 .child(
@@ -202,12 +243,25 @@ fn render_results(
                     .text_size(font_size::BODY),
                 )
         },
-    );
+    )
+    .column()
+    .grow(move || {
+        if !empty_load_grow.get() && empty_error_grow.get().is_none() && empty_grow.get().is_empty()
+        {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
     let list_loading = loading.clone();
     let list_error = error.clone();
     let list_entries = entries.clone();
-    let cards = show(
+    let cards_grow = entries.clone();
+    let cards_load_grow = loading.clone();
+    let cards_error_grow = error.clone();
+    let cards = shown(
         move || !list_loading.get() && list_error.get().is_none() && !list_entries.get().is_empty(),
         {
             let sender = state.ui_sender.clone();
@@ -218,34 +272,49 @@ fn render_results(
             move || {
                 let all_entries = icon_path_entry.clone();
                 let rows_entries = icon_path_entry.clone();
-                scroll(column().grow(1.0).child(for_each(
-                    { move || all_entries.get() },
+                virtual_list_keyed(
+                    move || all_entries.get(),
                     |line: &InstalledLine| line.unique_key.clone(),
+                    CARD_ESTIMATE,
                     {
                         let sender = sender.clone();
                         let selection = selection.clone();
                         let output_open = output_open.clone();
                         let output_lines = output_lines.clone();
-                        move |line: InstalledLine| {
-                            installed_card(
-                                &line,
-                                rows_entries.clone(),
+                        move |line: &InstalledLine| {
+                            spaced_row(installed_card(
+                                line,
+                                row_entry(&rows_entries, &line.unique_key),
                                 selection.clone(),
                                 output_open.clone(),
                                 output_lines.clone(),
                                 sender.clone(),
-                            )
+                            ))
                         }
                     },
-                )))
+                )
                 .grow(1.0)
                 .min_height(px(0.0))
             }
         },
-    );
+    )
+    .column()
+    .grow(move || {
+        if !cards_load_grow.get()
+            && cards_error_grow.get().is_none()
+            && !cards_grow.get().is_empty()
+        {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
     column()
+        .width(pct(100.0))
         .grow(1.0)
+        .min_height(px(0.0))
         .child(first_load)
         .child(failed)
         .child(empty)
@@ -289,21 +358,45 @@ fn installed_action_bar(
                     width: spacing::SM,
                     height: spacing::SM,
                 })
-                .child(button("Clear").on_press(move || {
-                    if let Some(sender) = &clear_sender {
-                        let _ = sender.send(AppMessage::DismissEscape {
-                            item: EscapeTarget::InstalledSelection,
-                        });
-                    }
-                }))
                 .child(
-                    button(move || format!("Remove {}", remove_count.get().len())).on_press(
-                        move || {
+                    panel()
+                        .padding_xy(Size {
+                            width: 14.0,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(ColorToken::SURFACE)
+                        .border(1.0)
+                        .border_color(ColorToken::BORDER)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &clear_sender {
+                                let _ = sender.send(AppMessage::DismissEscape {
+                                    item: EscapeTarget::InstalledSelection,
+                                });
+                            }
+                        })
+                        .child(label("Clear").text_size(font_size::SMALL)),
+                )
+                .child(
+                    panel()
+                        .padding_xy(Size {
+                            width: 14.0,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(ColorToken("danger"))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
                             if let Some(sender) = &remove_sender {
                                 let _ = sender.send(AppMessage::ConfirmInstalledBatchRemove);
                             }
-                        },
-                    ),
+                        })
+                        .child(
+                            label(move || format!("Remove {}", remove_count.get().len()))
+                                .text_size(font_size::SMALL)
+                                .text_color(Color::WHITE),
+                        ),
                 ),
         )
         .into_any()
@@ -317,7 +410,7 @@ fn installed_action_bar(
 /// buttons send the messages T22 applies rather than calling a manager here.
 fn installed_card(
     line: &InstalledLine,
-    entries: RwSignal<Vec<InstalledLine>>,
+    entry: Memo<Option<InstalledLine>>,
     selection: RwSignal<Vec<String>>,
     output_open: RwSignal<Option<String>>,
     output_lines: RwSignal<Vec<String>>,
@@ -325,10 +418,17 @@ fn installed_card(
 ) -> AnyElement {
     let unique_key = line.unique_key.clone();
     let progress_key = crate::core::adapter::progress_key(&line.adapter_id, &line.package_id);
+    if let Some(sender) = &sender {
+        let _ = sender.send(AppMessage::WantIcons {
+            packages: vec![(line.adapter_id.clone(), line.name.clone())],
+        });
+    }
 
     let tick_key = unique_key.clone();
     let tick_signal = selection.clone();
     let tick_sender = sender.clone();
+    let check_signal = selection.clone();
+    let check_key = unique_key.clone();
     let bg_signal = tick_signal.clone();
     let bg_key = tick_key.clone();
     let border_signal = tick_signal.clone();
@@ -353,6 +453,8 @@ fn installed_card(
             }
         })
         .cursor(Cursor::Pointer)
+        .align_items(Align::Center)
+        .justify_content(Justify::Center)
         .on_press(move || {
             if let Some(sender) = &tick_sender {
                 let _ = sender.send(AppMessage::ToggleInstalledSelection {
@@ -360,7 +462,20 @@ fn installed_card(
                 });
             }
         })
-        .child(label("\u{2713}").text_size(12.0));
+        .child(
+            shown(
+                move || check_signal.get().contains(&check_key),
+                || {
+                    image(load_svg_bytes(CHECK_ICON, 12.0))
+                        .width(px(12.0))
+                        .height(px(12.0))
+                },
+            )
+            .column(),
+        );
+
+    let icon_entry = entry.clone();
+    let icon = reactive_icon(move || icon_entry.get().and_then(|entry| entry.icon_path.clone()));
 
     let mut header = row()
         .align_items(Align::Center)
@@ -369,13 +484,18 @@ fn installed_card(
             height: spacing::SM,
         })
         .min_width(px(0.0))
-        .child(icon_from_path(line.icon_path.as_deref()))
-        .child(label(line.name.clone()).text_size(font_size::HEADING))
-        .child(crate::views::browse::adapter_badge(&line.adapter_id));
+        .child(icon)
+        .child(
+            label(line.name.clone())
+                .text_size(font_size::HEADING)
+                .min_width(px(0.0))
+                .max_lines(Some(1)),
+        );
 
     if !line.version.is_empty() {
         header = header.child(
             panel()
+                .shrink(0.0)
                 .padding_xy(Size {
                     width: spacing::XS,
                     height: spacing::XXXS,
@@ -387,6 +507,8 @@ fn installed_card(
                 .child(label(line.version.clone()).text_size(font_size::CAPTION)),
         );
     }
+
+    header = header.child(crate::views::browse::adapter_badge(&line.adapter_id));
 
     if !line.is_healthy {
         header = header.child(
@@ -420,7 +542,9 @@ fn installed_card(
         info_row = info_row.child(
             label(path.clone())
                 .text_size(font_size::CAPTION)
-                .text_color(ColorToken::TEXT_MUTED),
+                .text_color(ColorToken::TEXT_MUTED)
+                .min_width(px(0.0))
+                .max_lines(Some(1)),
         );
     }
     if let Some(profile) = &line.profile {
@@ -443,8 +567,7 @@ fn installed_card(
         );
     }
 
-    let progress_entries = entries.clone();
-    let progress_key_for_bar = progress_key.clone();
+    let progress_entry = entry.clone();
     let mut left = column()
         .grow(1.0)
         .min_width(px(0.0))
@@ -452,56 +575,60 @@ fn installed_card(
             width: spacing::XXS,
             height: spacing::XXS,
         })
-        .child(header)
-        .child(info_row)
-        .child(show(
-            {
-                let progress_entries = progress_entries.clone();
-                let progress_key = progress_key_for_bar.clone();
-                move || {
-                    progress_entries.get().iter().any(|entry| {
-                        crate::core::adapter::progress_key(&entry.adapter_id, &entry.package_id)
-                            == progress_key
-                            && entry.progress.is_some()
-                    })
-                }
-            },
-            {
-                let progress_entries = progress_entries.clone();
-                let progress_key = progress_key_for_bar.clone();
-                move || {
-                    let width_entries = progress_entries.clone();
-                    let width_key = progress_key.clone();
-                    panel()
-                        .width(pct(100.0))
-                        .height(px(4.0))
-                        .corner_radius(radius::SM)
-                        .background(ColorToken::BORDER)
-                        .child(
-                            panel()
-                                .height(px(4.0))
-                                .corner_radius(radius::SM)
-                                .background(ColorToken::ACCENT)
-                                .width(move || {
-                                    let fraction = width_entries
-                                        .get()
-                                        .iter()
-                                        .find(|entry| {
-                                            crate::core::adapter::progress_key(
-                                                &entry.adapter_id,
-                                                &entry.package_id,
-                                            ) == width_key
-                                        })
-                                        .and_then(|entry| entry.progress)
-                                        .unwrap_or(0.0);
-                                    pct(fraction * 100.0)
-                                }),
-                        )
-                }
-            },
-        ));
+        .child(header);
+    let description_entry = entry.clone();
+    let description_hidden = entry.clone();
+    let description = label(move || {
+        description_entry
+            .get()
+            .and_then(|entry| entry.description.clone())
+            .unwrap_or_default()
+    })
+    .text_size(font_size::SMALL)
+    .text_color(ColorToken::TEXT_MUTED)
+    .max_lines(Some(1))
+    .hidden(move || {
+        description_hidden
+            .get()
+            .is_none_or(|entry| entry.description.is_none())
+    });
+    left = left.child(description);
+    left = left.child(info_row).child(shown(
+        {
+            let progress_entry = progress_entry.clone();
+            move || {
+                progress_entry
+                    .get()
+                    .is_some_and(|entry| entry.progress.is_some())
+            }
+        },
+        {
+            let progress_entry = progress_entry.clone();
+            move || {
+                let width_entry = progress_entry.clone();
+                panel()
+                    .width(pct(100.0))
+                    .height(px(4.0))
+                    .corner_radius(radius::SM)
+                    .background(ColorToken::BORDER)
+                    .child(
+                        panel()
+                            .height(px(4.0))
+                            .corner_radius(radius::SM)
+                            .background(ColorToken::ACCENT)
+                            .width(move || {
+                                let fraction = width_entry
+                                    .get()
+                                    .and_then(|entry| entry.progress)
+                                    .unwrap_or(0.0);
+                                pct(fraction * 100.0)
+                            }),
+                    )
+            }
+        },
+    ));
 
-    let mut buttons = row().align_items(Align::Center).gap(Size {
+    let mut buttons = row().shrink(0.0).align_items(Align::Center).gap(Size {
         width: spacing::XS,
         height: spacing::XS,
     });
@@ -509,46 +636,64 @@ fn installed_card(
     if line.can_run {
         let run_sender = sender.clone();
         let run_package = line.installed.clone();
-        buttons = buttons.child(button("Run").on_press(move || {
-            if let Some(sender) = &run_sender {
-                let _ = sender.send(AppMessage::RunInstalled {
-                    package: run_package.clone(),
-                });
-            }
-        }));
+        buttons = buttons.child(
+            sized_button("Run", font_size::SMALL)
+                .padding_xy(Size {
+                    width: 14.0,
+                    height: spacing::XXS,
+                })
+                .corner_radius(radius::MD)
+                .border(1.0)
+                .border_color(ColorToken::BORDER)
+                .background(ColorToken::SURFACE)
+                .on_press(move || {
+                    if let Some(sender) = &run_sender {
+                        let _ = sender.send(AppMessage::RunInstalled {
+                            package: run_package.clone(),
+                        });
+                    }
+                }),
+        );
 
-        let running_entries = entries.clone();
+        let running_entry = entry.clone();
         let running_key = unique_key.clone();
         let stop_sender = sender.clone();
-        buttons = buttons.child(show(
+        buttons = buttons.child(shown(
             {
-                let running_entries = running_entries.clone();
-                let running_key = running_key.clone();
+                let running_entry = running_entry.clone();
                 move || {
-                    running_entries
+                    running_entry
                         .get()
-                        .iter()
-                        .find(|entry| entry.unique_key == running_key)
                         .is_some_and(|entry| entry.running_count > 0)
                 }
             },
             move || {
-                let label_entries = running_entries.clone();
-                let label_key = running_key.clone();
+                let label_entry = running_entry.clone();
                 let stop_sender = stop_sender.clone();
                 let running_key = running_key.clone();
-                button(move || {
-                    let count = label_entries
-                        .get()
-                        .iter()
-                        .find(|entry| entry.unique_key == label_key)
-                        .map(|entry| entry.running_count)
-                        .unwrap_or(0);
-                    if count > 1 {
-                        format!("Stop ({count})")
-                    } else {
-                        "Stop".to_string()
-                    }
+                sized_button(
+                    move || {
+                        let count = label_entry
+                            .get()
+                            .map(|entry| entry.running_count)
+                            .unwrap_or(0);
+                        if count > 1 {
+                            format!("Stop ({count})")
+                        } else {
+                            "Stop".to_string()
+                        }
+                    },
+                    font_size::SMALL,
+                )
+                .padding_xy(Size {
+                    width: 14.0,
+                    height: spacing::XXS,
+                })
+                .corner_radius(radius::MD)
+                .border(0.0)
+                .background(ColorToken("warning"))
+                .style_children(|style| {
+                    style.paint.text_color = Some(Color::WHITE.into());
                 })
                 .on_press(move || {
                     if let Some(sender) = &stop_sender {
@@ -562,130 +707,114 @@ fn installed_card(
     }
 
     if line.show_update {
-        let update_entries = entries.clone();
-        let update_key = unique_key.clone();
+        let update_entry = entry.clone();
         let update_sender = sender.clone();
         let update_package = line.installed.package.clone();
-        buttons = buttons.child(show(
+        buttons = buttons.child(shown(
             {
-                let update_entries = update_entries.clone();
-                let update_key = update_key.clone();
-                move || {
-                    !update_entries
-                        .get()
-                        .iter()
-                        .find(|entry| entry.unique_key == update_key)
-                        .is_some_and(|entry| entry.updating)
-                }
+                let update_entry = update_entry.clone();
+                move || !update_entry.get().is_some_and(|entry| entry.updating)
             },
             move || {
                 let update_sender = update_sender.clone();
                 let update_package = update_package.clone();
-                button("Check for update").on_press(move || {
-                    if let Some(sender) = &update_sender {
-                        let _ = sender.send(AppMessage::ConfirmInstalledUpdate {
-                            package: update_package.clone(),
-                        });
-                    }
-                })
+                outlined_button("Check for update")
+                    .padding_xy(Size {
+                        width: 14.0,
+                        height: spacing::XXS,
+                    })
+                    .corner_radius(radius::MD)
+                    .border(1.0)
+                    .border_color(ColorToken::BORDER)
+                    .background(ColorToken::SURFACE)
+                    .on_press(move || {
+                        if let Some(sender) = &update_sender {
+                            let _ = sender.send(AppMessage::ConfirmInstalledUpdate {
+                                package: update_package.clone(),
+                            });
+                        }
+                    })
             },
         ));
-        let pill_entries = entries.clone();
-        let pill_key = unique_key.clone();
-        let status_label_entries = entries.clone();
-        let status_label_key = unique_key.clone();
+        let pill_entry = entry.clone();
+        let status_label_entry = entry.clone();
         let pill_sender = sender.clone();
         let pill_output = output_open.clone();
         let pill_lines = output_lines.clone();
         let pill_key_str = progress_key.clone();
-        buttons = buttons.child(show(
+        buttons = buttons.child(shown(
             {
-                let pill_entries = pill_entries.clone();
-                let pill_key = pill_key.clone();
-                move || {
-                    pill_entries
-                        .get()
-                        .iter()
-                        .find(|entry| entry.unique_key == pill_key)
-                        .is_some_and(|entry| entry.updating)
-                }
+                let pill_entry = pill_entry.clone();
+                move || pill_entry.get().is_some_and(|entry| entry.updating)
             },
             move || {
-                let status_entries = status_label_entries.clone();
-                let status_key = status_label_key.clone();
+                let status_entry = status_label_entry.clone();
                 let has_lines = pill_lines.clone();
                 panel().child(crate::views::output::status_pill_reactive(
                     pill_sender.clone(),
                     pill_output.clone(),
                     move || !has_lines.get().is_empty(),
                     &pill_key_str,
-                    move || status_text_from(&status_entries, &status_key),
+                    move || status_text_from(&status_entry),
                 ))
             },
         ));
     }
 
-    let remove_entries = entries.clone();
-    let remove_key = unique_key.clone();
+    let remove_entry = entry.clone();
     let remove_sender = sender.clone();
     let remove_package = line.installed.package.clone();
     let remove_unique_key = unique_key.clone();
-    buttons = buttons.child(show(
+    buttons = buttons.child(shown(
         {
-            let remove_entries = remove_entries.clone();
-            let remove_key = remove_key.clone();
-            move || {
-                !remove_entries
-                    .get()
-                    .iter()
-                    .find(|entry| entry.unique_key == remove_key)
-                    .is_some_and(|entry| entry.removing)
-            }
+            let remove_entry = remove_entry.clone();
+            move || !remove_entry.get().is_some_and(|entry| entry.removing)
         },
         move || {
             let remove_sender = remove_sender.clone();
             let remove_package = remove_package.clone();
             let remove_unique_key = remove_unique_key.clone();
-            button("Remove").on_press(move || {
-                if let Some(sender) = &remove_sender {
-                    let _ = sender.send(AppMessage::ConfirmRemoveInstalled {
-                        package: remove_package.clone(),
-                        unique_key: remove_unique_key.clone(),
-                    });
-                }
-            })
+            sized_button("Remove", font_size::SMALL)
+                .padding_xy(Size {
+                    width: 14.0,
+                    height: spacing::XXS,
+                })
+                .corner_radius(radius::MD)
+                .border(0.0)
+                .background(ColorToken("danger"))
+                .style_children(|style| {
+                    style.paint.text_color = Some(Color::WHITE.into());
+                })
+                .on_press(move || {
+                    if let Some(sender) = &remove_sender {
+                        let _ = sender.send(AppMessage::ConfirmRemoveInstalled {
+                            package: remove_package.clone(),
+                            unique_key: remove_unique_key.clone(),
+                        });
+                    }
+                })
         },
     ));
-    let removing_entries = entries.clone();
-    let removing_key = unique_key.clone();
-    let status_entries = entries.clone();
-    let status_key = unique_key.clone();
+    let removing_entry = entry.clone();
+    let status_entry = entry.clone();
     let remove_sender_for_pill = sender.clone();
     let remove_output = output_open.clone();
     let remove_lines = output_lines.clone();
     let remove_progress_key = progress_key.clone();
-    buttons = buttons.child(show(
+    buttons = buttons.child(shown(
         {
-            let removing_entries = removing_entries.clone();
-            let removing_key = removing_key.clone();
-            move || {
-                removing_entries
-                    .get()
-                    .iter()
-                    .find(|entry| entry.unique_key == removing_key)
-                    .is_some_and(|entry| entry.removing)
-            }
+            let removing_entry = removing_entry.clone();
+            move || removing_entry.get().is_some_and(|entry| entry.removing)
         },
         move || {
-            let status_entries = status_entries.clone();
-            let status_key = status_key.clone();
+            let status_entry = status_entry.clone();
             let has_lines = remove_lines.clone();
             panel().child(crate::views::output::status_pill_reactive(
                 remove_sender_for_pill.clone(),
                 remove_output.clone(),
                 move || !has_lines.get().is_empty(),
                 &remove_progress_key,
-                move || status_text_from(&status_entries, &status_key),
+                move || status_text_from(&status_entry),
             ))
         },
     ));
@@ -711,7 +840,7 @@ fn installed_card(
         .border(1.0)
         .border_color(move || {
             if card_border_signal.get().contains(&card_border_key) {
-                smudge::core::theme::ColorValue::from(ColorToken::ACCENT)
+                smudge::core::theme::ColorValue::from(ColorToken("primary_soft"))
             } else {
                 smudge::core::theme::ColorValue::from(ColorToken::BORDER)
             }
@@ -726,6 +855,7 @@ fn installed_card(
         })
         .child(
             row()
+                .width(pct(100.0))
                 .align_items(Align::Center)
                 .gap(Size {
                     width: spacing::MD,
@@ -750,14 +880,19 @@ fn installed_card(
         .into_any()
 }
 
-/// Reads the status label of one installed entry from the mirror.
-fn status_text_from(entries: &RwSignal<Vec<InstalledLine>>, key: &str) -> String {
-    entries
-        .get()
-        .iter()
-        .find(|entry| entry.unique_key == key)
-        .map(|entry| entry.status.clone())
-        .unwrap_or_default()
+/// Follows the entry whose unique key is `key`, so a card's bindings read
+/// its own line instead of searching the whole list each time.
+fn row_entry(entries: &RwSignal<Rc<[InstalledLine]>>, key: &str) -> Memo<Option<InstalledLine>> {
+    let entries = entries.clone();
+    let key = key.to_string();
+    Memo::new(move || {
+        entries.with(|lines| lines.iter().find(|line| line.unique_key == key).cloned())
+    })
+}
+
+/// Reads the status label of one installed entry.
+fn status_text_from(entry: &Memo<Option<InstalledLine>>) -> String {
+    entry.get().map(|entry| entry.status).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -955,6 +1090,23 @@ mod tests {
 
         crate::app::apply(&mut state, AppMessage::StopRunning { key: key.clone() });
         assert!(!state.running_processes.contains_key(&key));
+    }
+
+    /// A card's entry follows the list when its line changes after mount.
+    #[test]
+    fn a_row_entry_follows_its_line() {
+        let mut state = state_with("soar", true);
+        let package = installed("demo", "1.0", "soar");
+        let key = package.unique_key();
+        state.installed_state.packages = vec![package];
+        let signals = UiSignals::from_state(&state);
+        let entry = row_entry(&signals.installed_entries, &key);
+        assert_eq!(entry.get().map(|line| line.running_count), Some(0));
+
+        let mut lines = signals.installed_entries.get().to_vec();
+        lines[0].running_count = 2;
+        signals.installed_entries.set(lines.into());
+        assert_eq!(entry.get().map(|line| line.running_count), Some(2));
     }
 
     /// Run-button visibility follows the manager's can_run capability.

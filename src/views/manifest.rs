@@ -13,10 +13,15 @@ use std::path::PathBuf;
 use smudge::core::channel::UiSender;
 use smudge::core::element::{AnyElement, for_each};
 use smudge::core::reactive::RwSignal;
+use smudge::core::style::Edges;
 use smudge::prelude::*;
 use smudge::widgets::checkbox;
 
 use crate::app::{AppMessage, AppState, UiSignals};
+use crate::components::button::{
+    dialog_button, labeled_button, primary_dialog_button, sized_button,
+};
+use crate::components::shown::shown;
 use crate::styles::{font_size, radius, spacing};
 
 /// One package's declared version alongside the version installed locally.
@@ -48,7 +53,7 @@ pub struct ManifestDiff {
 }
 
 /// Counts from one attempt to apply a manifest diff.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, PartialEq, Copy, Default)]
 pub struct ManifestApplyReport {
     /// How many packages were installed successfully.
     pub installed: usize,
@@ -64,7 +69,7 @@ pub struct ManifestApplyReport {
 ///
 /// Strings use "" for unset to keep the modal form bindings simple. The
 /// adapter decides Simple vs Detailed when serializing back.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ManifestEntrySnapshot {
     /// The package name.
     pub name: String,
@@ -143,7 +148,7 @@ impl Default for ManifestStatus {
 }
 
 /// Whether the edit form adds a new entry or changes an existing one.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ManifestEditKind {
     /// A new package declaration.
     Add,
@@ -155,7 +160,7 @@ pub enum ManifestEditKind {
 ///
 /// The twelve input fields are plain strings bound to signals by the editor
 /// rendering; the three remaining fields are plain boolean flags.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct ManifestEditModal {
     /// Whether the form adds or edits an entry.
     pub kind: ManifestEditKind,
@@ -327,7 +332,7 @@ mod tests {
 }
 
 /// One row of a manifest diff, in a cloneable form for reactive cards.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ManifestEntryLine {
     /// The package name as declared or installed.
     pub name: String,
@@ -538,16 +543,20 @@ fn missing_file_panel(sender: &Option<UiSender<AppMessage>>) -> AnyElement {
                     width: spacing::SM,
                     height: spacing::SM,
                 })
-                .child(button("Create empty").on_press(move || {
+                .child(missing_file_action("Create empty").on_press(move || {
                     if let Some(sender) = &create_sender {
                         let _ = sender.send(AppMessage::CreateEmptyManifest);
                     }
                 }))
-                .child(button("Import installed").primary().on_press(move || {
-                    if let Some(sender) = &import_sender {
-                        let _ = sender.send(AppMessage::ManifestImportRequest);
-                    }
-                })),
+                .child(
+                    missing_file_action("Import installed")
+                        .primary()
+                        .on_press(move || {
+                            if let Some(sender) = &import_sender {
+                                let _ = sender.send(AppMessage::ManifestImportRequest);
+                            }
+                        }),
+                ),
         )
         .into_any()
 }
@@ -589,62 +598,90 @@ fn diff_section(
                     label(move || lines_for(&count_rows.get(), section).len().to_string())
                         .text_size(font_size::CAPTION)
                         .text_color(ColorToken("text_muted")),
-                ),
+                )
+                .border_edges(Edges {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 1.0,
+                    left: 0.0,
+                })
+                .border_color(ColorToken("border")),
         )
-        .child(show(
-            {
-                let show_rows = body_rows.clone();
-                move || lines_for(&show_rows.get(), section).is_empty()
-            },
-            move || {
-                let text = if empty_text {
-                    "Nothing here."
-                } else {
-                    "Nothing to do here."
-                };
-                panel()
-                    .width(pct(100.0))
-                    .padding_xy(Size {
-                        width: spacing::LG,
-                        height: spacing::MD,
-                    })
-                    .child(
-                        label(text)
-                            .text_size(font_size::SMALL)
-                            .text_color(ColorToken("text_muted")),
-                    )
-            },
-        ))
-        .child(show(
-            {
-                let list_rows = body_rows.clone();
-                move || !lines_for(&list_rows.get(), section).is_empty()
-            },
-            {
-                let list_rows = body_rows.clone();
+        .child(
+            shown(
+                {
+                    let show_rows = body_rows.clone();
+                    move || lines_for(&show_rows.get(), section).is_empty()
+                },
                 move || {
-                    let rows_for_list = list_rows.clone();
-                    column()
+                    let text = if empty_text {
+                        "Nothing here."
+                    } else {
+                        "Nothing to do here."
+                    };
+                    panel()
                         .width(pct(100.0))
-                        .padding(px(spacing::LG))
-                        .child(for_each(
-                            {
-                                let rows = rows_for_list.clone();
-                                move || lines_for(&rows.get(), section)
-                            },
-                            |line: &ManifestEntryLine| format!("{:?}-{}", line.section, line.name),
-                            {
-                                let sender = section_sender.clone();
-                                let rows_for_cards = rows_for_list.clone();
-                                move |line: ManifestEntryLine| {
-                                    let key = line.name.clone();
-                                    entry_card(&key, section, color, &rows_for_cards, &sender)
-                                }
-                            },
-                        ))
-                }
-            },
-        ))
+                        .padding_xy(Size {
+                            width: spacing::LG,
+                            height: spacing::MD,
+                        })
+                        .child(
+                            label(text)
+                                .text_size(font_size::SMALL)
+                                .text_color(ColorToken("text_muted")),
+                        )
+                },
+            )
+            .column(),
+        )
+        .child(
+            shown(
+                {
+                    let list_rows = body_rows.clone();
+                    move || !lines_for(&list_rows.get(), section).is_empty()
+                },
+                {
+                    let list_rows = body_rows.clone();
+                    move || {
+                        let rows_for_list = list_rows.clone();
+                        column()
+                            .width(pct(100.0))
+                            .padding_xy(Size {
+                                width: spacing::LG,
+                                height: 0.0,
+                            })
+                            .child(
+                                for_each(
+                                    {
+                                        let rows = rows_for_list.clone();
+                                        move || lines_for(&rows.get(), section)
+                                    },
+                                    |line: &ManifestEntryLine| {
+                                        format!("{:?}-{}", line.section, line.name)
+                                    },
+                                    {
+                                        let sender = section_sender.clone();
+                                        let rows_for_cards = rows_for_list.clone();
+                                        move |line: ManifestEntryLine| {
+                                            let key = line.name.clone();
+                                            entry_card(
+                                                &key,
+                                                section,
+                                                color,
+                                                &rows_for_cards,
+                                                &sender,
+                                            )
+                                        }
+                                    },
+                                )
+                                .column()
+                                .width(pct(100.0)),
+                            )
+                    }
+                },
+            )
+            .column(),
+        )
         .into_any()
 }
 
@@ -669,15 +706,35 @@ fn entry_card(
     let remove_name = base_name(key);
     let select_name = base_name(key);
 
+    let tint = tint_tokens(color);
+    let separator_rows = rows.clone();
+    let separator_key = name.clone();
     let display_name = rows.clone();
     let display_key = name.clone();
     let mut card = row()
         .width(pct(100.0))
+        .min_width(px(0.0))
         .align_items(Align::Center)
+        .padding_xy(Size {
+            width: 0.0,
+            height: spacing::SM,
+        })
         .gap(Size {
             width: spacing::SM,
             height: spacing::SM,
         })
+        .border_edges(move || {
+            let last = lines_for(&separator_rows.get(), section)
+                .last()
+                .is_some_and(|line| line.name == separator_key);
+            Edges {
+                top: 0.0,
+                right: 0.0,
+                bottom: if last { 0.0 } else { 1.0 },
+                left: 0.0,
+            }
+        })
+        .border_color(ColorToken::BORDER)
         .child(
             label(move || {
                 display_name
@@ -689,12 +746,14 @@ fn entry_card(
             })
             .text_size(font_size::BODY)
             .weight(FontWeight::MEDIUM)
+            .min_width(px(0.0))
+            .max_lines(Some(1))
             .grow(1.0),
         );
 
     let profile_rows_when = rows.clone();
     let profile_key_when = name.clone();
-    card = card.child(show(
+    card = card.child(shown(
         move || {
             profile_rows_when
                 .get()
@@ -715,7 +774,9 @@ fn entry_card(
                         height: spacing::XXXS,
                     })
                     .corner_radius(radius::SM)
-                    .background(ColorToken("warning"))
+                    .background(ColorToken("warning_faint"))
+                    .border(1.0)
+                    .border_color(ColorToken("warning_soft"))
                     .child(
                         label(move || {
                             let missing = profile_rows
@@ -726,7 +787,9 @@ fn entry_card(
                                 .unwrap_or_default();
                             format!("profile {missing} missing")
                         })
-                        .text_size(font_size::CAPTION),
+                        .text_size(font_size::CAPTION)
+                        .weight(FontWeight::MEDIUM)
+                        .text_color(ColorToken("warning")),
                     )
             }
         },
@@ -735,7 +798,7 @@ fn entry_card(
     if matches!(section, ManifestSection::Install) {
         let version_rows = rows.clone();
         let version_key = name.clone();
-        card = card.child(show(
+        card = card.child(shown(
             {
                 let version_rows = version_rows.clone();
                 let version_key = version_key.clone();
@@ -760,7 +823,9 @@ fn entry_card(
                             height: spacing::XXXS,
                         })
                         .corner_radius(radius::SM)
-                        .background(color)
+                        .background(tint.0)
+                        .border(1.0)
+                        .border_color(tint.1)
                         .child(
                             label(move || {
                                 version_rows
@@ -770,14 +835,16 @@ fn entry_card(
                                     .and_then(|line| line.new_version.or(line.current_version))
                                     .unwrap_or_default()
                             })
-                            .text_size(font_size::CAPTION),
+                            .text_size(font_size::CAPTION)
+                            .weight(FontWeight::MEDIUM)
+                            .text_color(color),
                         )
                 }
             },
         ));
         let latest_rows = rows.clone();
         let latest_key = name.clone();
-        card = card.child(show(
+        card = card.child(shown(
             move || {
                 latest_rows
                     .get()
@@ -797,7 +864,7 @@ fn entry_card(
     if matches!(section, ManifestSection::Update) {
         let current_rows = rows.clone();
         let current_key = name.clone();
-        card = card.child(show(
+        card = card.child(shown(
             {
                 let current_rows = current_rows.clone();
                 let current_key = current_key.clone();
@@ -824,7 +891,9 @@ fn entry_card(
                                     height: spacing::XXXS,
                                 })
                                 .corner_radius(radius::SM)
-                                .background(ColorToken("border"))
+                                .background(ColorToken::SURFACE)
+                                .border(1.0)
+                                .border_color(ColorToken::BORDER)
                                 .child(
                                     label(move || {
                                         current_rows
@@ -834,7 +903,9 @@ fn entry_card(
                                             .and_then(|line| line.current_version)
                                             .unwrap_or_default()
                                     })
-                                    .text_size(font_size::CAPTION),
+                                    .text_size(font_size::CAPTION)
+                                    .weight(FontWeight::MEDIUM)
+                                    .text_color(ColorToken::TEXT_MUTED),
                                 ),
                         )
                         .child(
@@ -847,7 +918,7 @@ fn entry_card(
         ));
         let new_rows = rows.clone();
         let new_key = name.clone();
-        card = card.child(show(
+        card = card.child(shown(
             {
                 let new_rows = new_rows.clone();
                 let new_key = new_key.clone();
@@ -872,7 +943,9 @@ fn entry_card(
                             height: spacing::XXXS,
                         })
                         .corner_radius(radius::SM)
-                        .background(color)
+                        .background(tint.0)
+                        .border(1.0)
+                        .border_color(tint.1)
                         .child(
                             label(move || {
                                 new_rows
@@ -882,7 +955,9 @@ fn entry_card(
                                     .and_then(|line| line.new_version)
                                     .unwrap_or_default()
                             })
-                            .text_size(font_size::CAPTION),
+                            .text_size(font_size::CAPTION)
+                            .weight(FontWeight::MEDIUM)
+                            .text_color(color),
                         )
                 }
             },
@@ -892,7 +967,7 @@ fn entry_card(
     if matches!(section, ManifestSection::Remove) {
         let current_rows = rows.clone();
         let current_key = name.clone();
-        card = card.child(show(
+        card = card.child(shown(
             {
                 let current_rows = current_rows.clone();
                 let current_key = current_key.clone();
@@ -917,7 +992,9 @@ fn entry_card(
                             height: spacing::XXXS,
                         })
                         .corner_radius(radius::SM)
-                        .background(ColorToken("border"))
+                        .background(ColorToken::SURFACE)
+                        .border(1.0)
+                        .border_color(ColorToken::BORDER)
                         .child(
                             label(move || {
                                 current_rows
@@ -927,7 +1004,9 @@ fn entry_card(
                                     .and_then(|line| line.current_version)
                                     .unwrap_or_default()
                             })
-                            .text_size(font_size::CAPTION),
+                            .text_size(font_size::CAPTION)
+                            .weight(FontWeight::MEDIUM)
+                            .text_color(ColorToken::TEXT_MUTED),
                         )
                 }
             },
@@ -935,21 +1014,53 @@ fn entry_card(
     }
 
     if !matches!(section, ManifestSection::Remove) {
-        card = card.child(button("Edit").on_press(move || {
-            if let Some(sender) = &edit_sender {
-                let _ = sender.send(AppMessage::ManifestEditOpen {
-                    name: edit_name.clone(),
-                });
-            }
-        }));
+        card = card.child(
+            panel()
+                .padding_xy(Size {
+                    width: spacing::SM,
+                    height: spacing::XXS,
+                })
+                .corner_radius(radius::SM)
+                .border(1.0)
+                .border_color(ColorToken::BORDER)
+                .background(ColorToken::SURFACE)
+                .cursor(Cursor::Pointer)
+                .hover(|style| style.background(ColorToken::SURFACE_HOVER))
+                .on_press(move || {
+                    if let Some(sender) = &edit_sender {
+                        let _ = sender.send(AppMessage::ManifestEditOpen {
+                            name: edit_name.clone(),
+                        });
+                    }
+                })
+                .child(label("Edit").text_size(font_size::CAPTION)),
+        );
     }
-    card = card.child(button("Remove").on_press(move || {
-        if let Some(sender) = &remove_sender {
-            let _ = sender.send(AppMessage::ManifestRemoveRequest {
-                name: remove_name.clone(),
-            });
-        }
-    }));
+    card = card.child(
+        panel()
+            .padding_xy(Size {
+                width: spacing::SM,
+                height: spacing::XXS,
+            })
+            .corner_radius(radius::SM)
+            .border(1.0)
+            .border_color(ColorToken("danger_soft"))
+            .background(ColorToken("danger_faint"))
+            .cursor(Cursor::Pointer)
+            .hover(|style| style.background(ColorToken("danger_soft")))
+            .on_press(move || {
+                if let Some(sender) = &remove_sender {
+                    let _ = sender.send(AppMessage::ManifestRemoveRequest {
+                        name: remove_name.clone(),
+                    });
+                }
+            })
+            .child(
+                label("Remove")
+                    .text_size(font_size::CAPTION)
+                    .text_color(ColorToken("danger")),
+            ),
+    );
 
     card.on_press(move || {
         if let Some(sender) = &select_sender {
@@ -959,6 +1070,24 @@ fn entry_card(
         }
     })
     .into_any()
+}
+
+/// Builds one of the actions offered when the manifest file is missing.
+fn missing_file_action(text: &'static str) -> Element<Panel> {
+    labeled_button(
+        label(text)
+            .text_size(font_size::SMALL)
+            .weight(FontWeight::MEDIUM),
+    )
+    .accessible_label(text)
+    .padding_xy(Size {
+        width: spacing::LG,
+        height: spacing::XS,
+    })
+    .corner_radius(radius::MD)
+    .border(1.0)
+    .border_color(ColorToken::BORDER)
+    .hover(|style| style.background(ColorToken::SURFACE_HOVER))
 }
 
 /// Builds the detail panel for the selected manifest entry.
@@ -988,11 +1117,22 @@ fn render_manifest_detail(
                         .text_size(font_size::HEADING)
                         .weight(FontWeight::SEMI_BOLD),
                 )
-                .child(button("Close").on_press(move || {
-                    if let Some(sender) = &close_sender {
-                        let _ = sender.send(AppMessage::ClearManifestSelection);
-                    }
-                })),
+                .child(
+                    sized_button("Close", font_size::CAPTION)
+                        .padding_xy(Size {
+                            width: spacing::SM,
+                            height: spacing::XXS,
+                        })
+                        .corner_radius(radius::SM)
+                        .border(1.0)
+                        .border_color(ColorToken::BORDER)
+                        .hover(|style| style.background(ColorToken::SURFACE_HOVER))
+                        .on_press(move || {
+                            if let Some(sender) = &close_sender {
+                                let _ = sender.send(AppMessage::ClearManifestSelection);
+                            }
+                        }),
+                ),
         );
 
     body = body.child(detail_field("Version", {
@@ -1033,7 +1173,7 @@ fn render_manifest_detail(
             field_getter(snapshot, |snap| &snap.build_dependencies),
         ),
     ] {
-        body = body.child(show(
+        body = body.child(shown(
             {
                 let text = get.clone();
                 move || !text().is_empty()
@@ -1052,7 +1192,7 @@ fn render_manifest_detail(
     let prerelease = snapshot.clone();
     let binary_only = snapshot.clone();
     let flags_shown = snapshot.clone();
-    body = body.child(show(
+    body = body.child(shown(
         move || {
             let snap = flags_shown.get().unwrap_or_default();
             snap.pinned || snap.include_prerelease || snap.binary_only
@@ -1072,15 +1212,15 @@ fn render_manifest_detail(
             let pinned = pinned.clone();
             let prerelease = prerelease.clone();
             let binary_only = binary_only.clone();
-            block = block.child(show(
+            block = block.child(shown(
                 move || pinned.get().is_some_and(|snap| snap.pinned),
                 || label("Pinned: on").text_size(font_size::SMALL),
             ));
-            block = block.child(show(
+            block = block.child(shown(
                 move || prerelease.get().is_some_and(|snap| snap.include_prerelease),
                 || label("Include prereleases: on").text_size(font_size::SMALL),
             ));
-            block = block.child(show(
+            block = block.child(shown(
                 move || binary_only.get().is_some_and(|snap| snap.binary_only),
                 || label("Binary only: on").text_size(font_size::SMALL),
             ));
@@ -1162,7 +1302,7 @@ pub fn manifest_edit_form(
         ("Install patterns", &fields[10], "*.AppImage, *.tar.gz"),
         ("Profile", &fields[11], "profile name"),
     ];
-    let mut body = column().gap(Size {
+    let mut body = column().width(pct(100.0)).gap(Size {
         width: spacing::SM,
         height: spacing::SM,
     });
@@ -1205,7 +1345,7 @@ pub fn manifest_edit_form(
     let cancel_sender = sender.clone();
     column()
         .width(px(crate::app::overlays::SETTINGS_EDIT_WIDTH))
-        .padding(px(spacing::XXL))
+        .max_height(px(720.0))
         .background(ColorToken("surface"))
         .border(1.0)
         .border_color(ColorToken("border"))
@@ -1214,33 +1354,57 @@ pub fn manifest_edit_form(
             width: spacing::LG,
             height: spacing::LG,
         })
-        .child(label(title).text_size(font_size::HEADING))
-        .child(body)
+        .child(
+            column()
+                .width(pct(100.0))
+                .padding_xy(Size {
+                    width: spacing::XXL,
+                    height: spacing::LG,
+                })
+                .child(label(title).text_size(font_size::HEADING)),
+        )
+        .child(
+            scroll(body)
+                .width(pct(100.0))
+                .grow(1.0)
+                .min_height(px(0.0))
+                .padding(px(spacing::XXL)),
+        )
         .child(
             row()
+                .width(pct(100.0))
+                .justify_content(Justify::End)
+                .padding_xy(Size {
+                    width: spacing::XXL,
+                    height: spacing::LG,
+                })
                 .gap(Size {
                     width: spacing::SM,
                     height: spacing::SM,
                 })
-                .child(button("Cancel").on_press(move || {
-                    if let Some(sender) = &cancel_sender {
-                        let _ = sender.send(AppMessage::DismissEscape {
-                            item: crate::app::EscapeTarget::ManifestEdit,
-                        });
-                    }
-                }))
-                .child(button("Save").primary().on_press(move || {
-                    if let Some(sender) = &save_sender {
-                        let values = save_fields.clone().map(|signal| signal.get());
-                        let _ = sender.send(AppMessage::ApplyManifestEdit {
-                            editing: editing.clone(),
-                            fields: values,
-                            include_prerelease: save_flags[0].get(),
-                            pinned: save_flags[1].get(),
-                            binary_only: save_flags[2].get(),
-                        });
-                    }
-                })),
+                .child(
+                    dialog_button("Cancel", font_size::HEADING).on_press(move || {
+                        if let Some(sender) = &cancel_sender {
+                            let _ = sender.send(AppMessage::DismissEscape {
+                                item: crate::app::EscapeTarget::ManifestEdit,
+                            });
+                        }
+                    }),
+                )
+                .child(
+                    primary_dialog_button("Save", font_size::HEADING).on_press(move || {
+                        if let Some(sender) = &save_sender {
+                            let values = save_fields.clone().map(|signal| signal.get());
+                            let _ = sender.send(AppMessage::ApplyManifestEdit {
+                                editing: editing.clone(),
+                                fields: values,
+                                include_prerelease: save_flags[0].get(),
+                                pinned: save_flags[1].get(),
+                                binary_only: save_flags[2].get(),
+                            });
+                        }
+                    }),
+                ),
         )
         .into_any()
 }
@@ -1303,48 +1467,116 @@ pub fn render_manifest(state: &AppState, signals: &UiSignals) -> impl IntoElemen
         )
         .child(
             row()
-                .gap(Size { width: spacing::SM, height: spacing::SM })
-                .child(button(move || {
-                    if reload_label.get() == "Loading" {
-                        "Reloading…".to_string()
-                    } else {
-                        "Reload".to_string()
-                    }
+                .shrink(0.0)
+                .gap(Size {
+                    width: spacing::SM,
+                    height: spacing::SM,
                 })
-                .on_press(move || {
-                    if let Some(sender) = &reload_sender {
-                        let _ = sender.send(AppMessage::ReloadManifest);
-                    }
-                }))
-                .child(button("Add package").on_press(move || {
-                    if let Some(sender) = &add_sender {
-                        let _ = sender.send(AppMessage::ManifestAdd);
-                    }
-                }))
-                .child(button("Import installed").on_press(move || {
-                    if let Some(sender) = &import_sender {
-                        let _ = sender.send(AppMessage::ManifestImportRequest);
-                    }
-                }))
                 .child(
-                    button(move || {
-                        if apply_applying.get() {
-                            "Applying…".to_string()
-                        } else {
-                            "Apply".to_string()
-                        }
-                    })
-                    .primary()
-                    .disabled(move || {
-                        !apply_changed.get()
-                            || apply_disabled_applying.get()
-                            || apply_status.get() == "Loading"
-                    })
-                    .on_press(move || {
-                        if let Some(sender) = &apply_sender {
-                            let _ = sender.send(AppMessage::ManifestApplyRequest);
-                        }
-                    }),
+                    panel()
+                        .padding_xy(Size {
+                            width: spacing::LG,
+                            height: spacing::SM,
+                        })
+                        .corner_radius(radius::MD)
+                        .border(1.0)
+                        .border_color(ColorToken::BORDER)
+                        .background(ColorToken::SURFACE)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &reload_sender {
+                                let _ = sender.send(AppMessage::ReloadManifest);
+                            }
+                        })
+                        .child(
+                            label(move || {
+                                if reload_label.get() == "Loading" {
+                                    "Reloading…".to_string()
+                                } else {
+                                    "Reload".to_string()
+                                }
+                            })
+                            .text_size(font_size::SMALL)
+                            .weight(FontWeight::MEDIUM),
+                        ),
+                )
+                .child(
+                    panel()
+                        .padding_xy(Size {
+                            width: spacing::LG,
+                            height: spacing::SM,
+                        })
+                        .corner_radius(radius::MD)
+                        .border(1.0)
+                        .border_color(ColorToken::BORDER)
+                        .background(ColorToken::SURFACE)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &add_sender {
+                                let _ = sender.send(AppMessage::ManifestAdd);
+                            }
+                        })
+                        .child(
+                            label("Add package")
+                                .text_size(font_size::SMALL)
+                                .weight(FontWeight::MEDIUM),
+                        ),
+                )
+                .child(
+                    panel()
+                        .padding_xy(Size {
+                            width: spacing::LG,
+                            height: spacing::SM,
+                        })
+                        .corner_radius(radius::MD)
+                        .border(1.0)
+                        .border_color(ColorToken::BORDER)
+                        .background(ColorToken::SURFACE)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &import_sender {
+                                let _ = sender.send(AppMessage::ManifestImportRequest);
+                            }
+                        })
+                        .child(
+                            label("Import installed")
+                                .text_size(font_size::SMALL)
+                                .weight(FontWeight::MEDIUM),
+                        ),
+                )
+                .child(
+                    panel()
+                        .padding_xy(Size {
+                            width: spacing::LG,
+                            height: spacing::SM,
+                        })
+                        .corner_radius(radius::MD)
+                        .border(1.0)
+                        .border_color(ColorToken::ACCENT)
+                        .background(ColorToken::ACCENT)
+                        .cursor(Cursor::Pointer)
+                        .disabled(move || {
+                            !apply_changed.get()
+                                || apply_disabled_applying.get()
+                                || apply_status.get() == "Loading"
+                        })
+                        .on_press(move || {
+                            if let Some(sender) = &apply_sender {
+                                let _ = sender.send(AppMessage::ManifestApplyRequest);
+                            }
+                        })
+                        .child(
+                            label(move || {
+                                if apply_applying.get() {
+                                    "Applying…".to_string()
+                                } else {
+                                    "Apply".to_string()
+                                }
+                            })
+                            .text_size(font_size::SMALL)
+                            .weight(FontWeight::MEDIUM)
+                            .text_color(ColorToken::ACCENT_TEXT),
+                        ),
                 ),
         );
 
@@ -1407,11 +1639,11 @@ pub fn render_manifest(state: &AppState, signals: &UiSignals) -> impl IntoElemen
                         .width(px(16.0))
                         .height(px(16.0))
                         .corner_radius(radius::FULL)
-                        .background(ColorToken("surface")),
+                        .background(Color::WHITE),
                 ),
         );
 
-    let path_card = panel()
+    let path_card = column()
         .width(pct(100.0))
         .gap(Size {
             width: spacing::SM,
@@ -1462,87 +1694,104 @@ pub fn render_manifest(state: &AppState, signals: &UiSignals) -> impl IntoElemen
         .child(header)
         .child(path_card);
 
-    let report_when = report.clone();
-    content = content.child(show(move || report_when.get().is_some(), {
-        let report_text = report.clone();
-        move || {
-            let value = report_text.get().unwrap_or_default();
-            let (text, color) = if value.failed > 0 {
-                (
-                    format!(
-                        "Last apply: {} installed, {} updated, {} removed, {} failed",
-                        value.installed, value.updated, value.removed, value.failed
-                    ),
-                    ColorToken("danger"),
-                )
-            } else {
-                (
-                    format!(
-                        "Last apply: {} installed, {} updated, {} removed",
-                        value.installed, value.updated, value.removed
-                    ),
-                    ColorToken("success"),
-                )
-            };
-            panel()
-                .width(pct(100.0))
-                .padding_xy(Size {
-                    width: spacing::LG,
-                    height: spacing::SM,
+    let report_hidden = report.clone();
+    let report_background = report.clone();
+    let report_border = report.clone();
+    let report_text = report.clone();
+    content = content.child(
+        panel()
+            .width(pct(100.0))
+            .padding_xy(Size {
+                width: spacing::LG,
+                height: spacing::SM,
+            })
+            .corner_radius(radius::MD)
+            .border(1.0)
+            .hidden(move || report_hidden.get().is_none())
+            .background(move || {
+                if report_background
+                    .get()
+                    .is_some_and(|report| report.failed > 0)
+                {
+                    ColorToken("danger_faint").into()
+                } else {
+                    ColorToken("success_faint").into()
+                }
+            })
+            .border_color(move || {
+                if report_border.get().is_some_and(|report| report.failed > 0) {
+                    ColorToken("danger_soft").into()
+                } else {
+                    ColorToken("success_soft").into()
+                }
+            })
+            .child(
+                label(move || {
+                    let value = report_text.get().unwrap_or_default();
+                    if value.failed > 0 {
+                        format!(
+                            "Last apply: {} installed, {} updated, {} removed, {} failed",
+                            value.installed, value.updated, value.removed, value.failed
+                        )
+                    } else {
+                        format!(
+                            "Last apply: {} installed, {} updated, {} removed",
+                            value.installed, value.updated, value.removed
+                        )
+                    }
                 })
-                .corner_radius(radius::MD)
-                .background(color)
-                .border(1.0)
-                .border_color(ColorToken("border"))
-                .child(label(text).text_size(font_size::SMALL))
-        }
-    }));
+                .text_size(font_size::SMALL),
+            ),
+    );
 
-    let apply_error_when = apply_error.clone();
-    content = content.child(show(move || apply_error_when.get().is_some(), {
-        let error_signal = apply_error.clone();
-        move || {
-            let error_text = error_signal.clone();
-            panel()
-                .width(pct(100.0))
-                .padding_xy(Size {
-                    width: spacing::LG,
-                    height: spacing::SM,
+    let apply_error_hidden = apply_error.clone();
+    let apply_error_text = apply_error.clone();
+    content = content.child(
+        panel()
+            .width(pct(100.0))
+            .padding_xy(Size {
+                width: spacing::LG,
+                height: spacing::SM,
+            })
+            .corner_radius(radius::MD)
+            .background(ColorToken("danger_faint"))
+            .border(1.0)
+            .border_color(ColorToken("danger_soft"))
+            .hidden(move || apply_error_hidden.get().is_none())
+            .child(
+                label(move || {
+                    format!(
+                        "Apply failed: {}",
+                        apply_error_text.get().unwrap_or_default()
+                    )
                 })
-                .corner_radius(radius::MD)
-                .background(ColorToken("danger"))
-                .border(1.0)
-                .border_color(ColorToken("danger"))
-                .child(
-                    label(move || {
-                        format!("Apply failed: {}", error_text.get().unwrap_or_default())
-                    })
-                    .text_size(font_size::SMALL),
-                )
-        }
-    }));
+                .text_size(font_size::SMALL)
+                .text_color(ColorToken("danger")),
+            ),
+    );
 
-    let save_error_when = save_error.clone();
-    content = content.child(show(move || save_error_when.get().is_some(), {
-        let error_signal = save_error.clone();
-        move || {
-            let error_text = error_signal.clone();
-            panel()
-                .width(pct(100.0))
-                .padding_xy(Size {
-                    width: spacing::LG,
-                    height: spacing::SM,
+    let save_error_hidden = save_error.clone();
+    let save_error_text = save_error.clone();
+    content = content.child(
+        panel()
+            .width(pct(100.0))
+            .padding_xy(Size {
+                width: spacing::LG,
+                height: spacing::SM,
+            })
+            .corner_radius(radius::MD)
+            .background(ColorToken("danger_faint"))
+            .border(1.0)
+            .border_color(ColorToken("danger_soft"))
+            .hidden(move || save_error_hidden.get().is_none())
+            .child(
+                label(move || {
+                    format!("Save failed: {}", save_error_text.get().unwrap_or_default())
                 })
-                .corner_radius(radius::MD)
-                .background(ColorToken("danger"))
-                .border(1.0)
-                .border_color(ColorToken("danger"))
-                .child(
-                    label(move || format!("Save failed: {}", error_text.get().unwrap_or_default()))
-                        .text_size(font_size::SMALL),
-                )
-        }
-    }));
+                .text_size(font_size::SMALL)
+                .text_color(ColorToken("danger")),
+            ),
+    );
 
     content = content.child(render_manifest_body(&status, &rows, sender.clone()));
 
@@ -1550,19 +1799,29 @@ pub fn render_manifest(state: &AppState, signals: &UiSignals) -> impl IntoElemen
     let body_row = row()
         .width(pct(100.0))
         .grow(1.0)
+        .min_width(px(0.0))
         .min_height(px(0.0))
-        .child(scroll(
-            column()
-                .padding(px(spacing::XL))
-                .width(pct(100.0))
-                .min_width(px(0.0))
-                .child(content),
-        ))
-        .child(show(move || detail_when.get().is_some(), {
-            let detail_snapshot = detail.clone();
-            let detail_sender = sender.clone();
-            move || render_manifest_detail(&detail_snapshot, &detail_sender)
-        }));
+        .child(
+            scroll(
+                column()
+                    .padding(px(spacing::XL))
+                    .width(pct(100.0))
+                    .min_width(px(0.0))
+                    .child(content),
+            )
+            .width(pct(100.0))
+            .grow(1.0)
+            .min_width(px(0.0))
+            .min_height(px(0.0)),
+        )
+        .child(
+            shown(move || detail_when.get().is_some(), {
+                let detail_snapshot = detail.clone();
+                let detail_sender = sender.clone();
+                move || render_manifest_detail(&detail_snapshot, &detail_sender)
+            })
+            .row(),
+        );
 
     body_row.into_any()
 }
@@ -1574,7 +1833,7 @@ fn render_manifest_body(
     sender: Option<UiSender<AppMessage>>,
 ) -> AnyElement {
     let loading_when = status.clone();
-    let loading = show(
+    let loading = shown(
         move || {
             let text = loading_when.get();
             text == "Idle" || text == "Loading"
@@ -1593,13 +1852,13 @@ fn render_manifest_body(
     );
 
     let missing_when = status.clone();
-    let missing = show(move || missing_when.get() == "Manifest file is missing", {
+    let missing = shown(move || missing_when.get() == "Manifest file is missing", {
         let missing_sender = sender.clone();
         move || missing_file_panel(&missing_sender)
     });
 
     let parse_when = status.clone();
-    let parse_error = show(move || parse_when.get().starts_with("Parse error: "), {
+    let parse_error = shown(move || parse_when.get().starts_with("Parse error: "), {
         let parse_status = status.clone();
         move || {
             let text = parse_status.get();
@@ -1612,7 +1871,7 @@ fn render_manifest_body(
     });
 
     let failed_when = status.clone();
-    let failed = show(move || failed_when.get().starts_with("Failed: "), {
+    let failed = shown(move || failed_when.get().starts_with("Failed: "), {
         let failed_status = status.clone();
         move || {
             let text = failed_status.get();
@@ -1624,7 +1883,7 @@ fn render_manifest_body(
     let loaded_when = status.clone();
     let diff_rows = rows.clone();
     let diff_sender = sender.clone();
-    let loaded = show(
+    let loaded = shown(
         move || loaded_when.get() == "Loaded",
         move || {
             let rows_for_body = diff_rows.clone();
@@ -1634,10 +1893,6 @@ fn render_manifest_body(
 
     column()
         .width(pct(100.0))
-        .gap(Size {
-            width: spacing::MD,
-            height: spacing::MD,
-        })
         .child(loading)
         .child(missing)
         .child(parse_error)
@@ -1654,6 +1909,7 @@ fn render_diff_sections(
     let chips_when = rows.clone();
     let chip_row = row()
         .width(pct(100.0))
+        .wrap(true)
         .gap(Size {
             width: spacing::SM,
             height: spacing::SM,
@@ -1735,6 +1991,17 @@ fn render_diff_sections(
     sections.into_any()
 }
 
+/// Picks the faint fill and soft edge that go with a section's colour.
+fn tint_tokens(color: ColorToken) -> (ColorToken, ColorToken) {
+    match color.0 {
+        "success" => (ColorToken("success_faint"), ColorToken("success_soft")),
+        "danger" | "error" => (ColorToken("danger_faint"), ColorToken("danger_soft")),
+        "warning" => (ColorToken("warning_faint"), ColorToken("warning_soft")),
+        "text_muted" => (ColorToken::SURFACE, ColorToken::BORDER),
+        _ => (ColorToken("primary_faint"), ColorToken("primary_soft")),
+    }
+}
+
 /// Builds a summary count that follows its section's mirror.
 fn summary_chip_dynamic(
     label_text: &str,
@@ -1742,20 +2009,27 @@ fn summary_chip_dynamic(
     section: ManifestSection,
     color: ColorToken,
 ) -> AnyElement {
+    let (background, border) = tint_tokens(color);
     let count_rows = rows.clone();
     panel()
         .padding_xy(Size {
             width: spacing::MD,
-            height: spacing::XXXS,
+            height: spacing::XXS,
         })
         .corner_radius(radius::MD)
-        .background(color)
+        .background(background)
         .border(1.0)
-        .border_color(ColorToken("border"))
+        .border_color(border)
+        .align_items(Align::Center)
+        .gap(Size {
+            width: spacing::XS,
+            height: spacing::XS,
+        })
         .child(
             label(move || lines_for(&count_rows.get(), section).len().to_string())
                 .text_size(font_size::BODY)
-                .weight(FontWeight::SEMI_BOLD),
+                .weight(FontWeight::SEMI_BOLD)
+                .text_color(color),
         )
         .child(
             label(label_text.to_string())

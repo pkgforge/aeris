@@ -33,7 +33,7 @@ impl Sandbox {
             .duration_since(UNIX_EPOCH)
             .expect("the clock is after the epoch")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
+        let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "aeris-behavior-{tag}-{}-{nanos}",
             std::process::id()
         ));

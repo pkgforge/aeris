@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// A manager profile, such as a soar profile.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     /// The manager's identifier for the profile.
     pub id: String,

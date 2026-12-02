@@ -2096,7 +2096,7 @@ output = { format = "ndjson" }
     fn fake_manager(name: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("aeris-fake-{}-{name}", std::process::id()));
+        let dir = crate::test_scratch_dir().join(format!("aeris-fake-{name}"));
         std::fs::create_dir_all(&dir).expect("should make a scratch directory");
 
         let path = dir.join("manager");
@@ -2467,7 +2467,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     #[test]
     /// The a manager with neither binary is refused naming both.
     fn a_manager_with_neither_binary_is_refused_naming_both() {
-        let here = std::env::temp_dir();
+        let here = crate::test_scratch_dir();
         let manifest = manifest(&format!(
             "{}\n[system]\ncommand = \"{}\"\n",
             manifest_for(&here.join("no-such-user-half"), "1.0.0"),

@@ -8,12 +8,18 @@
 
 use smudge::core::channel::UiSender;
 use smudge::core::element::for_each;
-use smudge::image::{ImageSource, load_image, load_svg};
+use smudge::core::style::Edges;
+use smudge::image::{ImageSource, load_image, load_svg, load_svg_bytes};
 use smudge::prelude::*;
+use smudge::widgets::virtual_list_keyed;
 
 use crate::app::{AppMessage, AppState, UiSignals};
-use crate::assets::PACKAGE_ICON;
+use crate::assets::{CHECK_ICON, PACKAGE_ICON_BYTES, svg_with_color};
+use crate::components::button::{labeled_button, outlined_button, toolbar_button};
+use crate::components::list::{CARD_ESTIMATE, spaced_row};
+use crate::components::shown::shown;
 use crate::styles::{font_size, radius, spacing};
+use crate::theme::with_alpha;
 
 /// How large a package's icon is drawn on its card.
 pub const PACKAGE_ICON_SIZE: f32 = 28.0;
@@ -72,7 +78,10 @@ pub fn render_browse(state: &AppState, signals: &UiSignals) -> impl IntoElement 
 
     let search_bar = row()
         .width(pct(100.0))
-        .padding(px(spacing::MD))
+        .padding_xy(Size {
+            width: spacing::MD,
+            height: 10.0,
+        })
         .corner_radius(radius::MD)
         .background(ColorToken::SURFACE)
         .border(1.0)
@@ -81,7 +90,11 @@ pub fn render_browse(state: &AppState, signals: &UiSignals) -> impl IntoElement 
             width: spacing::SM,
             height: spacing::SM,
         })
-        .child(text_input(query.clone()));
+        .child(
+            text_input(query.clone())
+                .placeholder("Search packages...".to_string())
+                .grow(1.0),
+        );
 
     let count_signal = results.clone();
     let load_signal = loading.clone();
@@ -100,34 +113,14 @@ pub fn render_browse(state: &AppState, signals: &UiSignals) -> impl IntoElement 
     .text_size(font_size::SMALL)
     .text_color(ColorToken::TEXT_MUTED);
 
-    let sync_sender = sender.clone();
-    let syncing = state.adapter_view.syncing.is_some();
-    let sync_label = if syncing { "Syncing..." } else { "Sync" };
-    let count_row = row()
-        .align_items(Align::Center)
-        .justify_content(Justify::SpaceBetween)
-        .width(pct(100.0))
-        .child(result_count)
-        .child(button(sync_label).on_press(move || {
-            if let Some(sender) = &sync_sender {
-                let _ = sender.send(AppMessage::SyncRepos);
-            }
-        }));
-
-    let mut header = column()
-        .width(pct(100.0))
-        .padding(px(spacing::XL))
-        .gap(Size {
-            width: spacing::SM,
-            height: spacing::SM,
-        })
-        .child(search_bar)
-        .child(count_row);
-
+    let mut narrowing = row().align_items(Align::Center).wrap(true).gap(Size {
+        width: spacing::MD,
+        height: spacing::MD,
+    });
     let searchable = crate::app::searchable_adapter_ids(state, state.current_mode);
     if searchable.len() > 1 {
         let filter = signals.browse_manager_filter.clone();
-        let mut chips = row().gap(Size {
+        let mut chips = row().align_items(Align::Center).wrap(true).gap(Size {
             width: spacing::XS,
             height: spacing::XS,
         });
@@ -136,8 +129,39 @@ pub fn render_browse(state: &AppState, signals: &UiSignals) -> impl IntoElement 
             let id = adapter_id.clone();
             let filter_for_chip = filter.clone();
             let chip_id = adapter_id.clone();
+            let background_filter = filter.clone();
+            let background_id = adapter_id.clone();
+            let label_filter = filter.clone();
+            let label_id = adapter_id.clone();
+            let chip_color = adapter_color(&adapter_id);
             chips = chips.child(
-                button(adapter_id.clone())
+                panel()
+                    .shrink(0.0)
+                    .padding_xy(Size {
+                        width: spacing::SM,
+                        height: spacing::XXS,
+                    })
+                    .corner_radius(radius::FULL)
+                    .border(1.0)
+                    .cursor(Cursor::Pointer)
+                    .background(move || {
+                        let selected = background_filter.get();
+                        let pressed = selected.is_empty() || selected.contains(&background_id);
+                        if pressed {
+                            smudge::core::theme::ColorValue::from(with_alpha(chip_color, 0.2))
+                        } else {
+                            smudge::core::theme::ColorValue::from(Color::TRANSPARENT)
+                        }
+                    })
+                    .border_color(move || {
+                        let selected = filter_for_chip.get();
+                        let pressed = selected.is_empty() || selected.contains(&chip_id);
+                        if pressed {
+                            smudge::core::theme::ColorValue::from(with_alpha(chip_color, 0.4))
+                        } else {
+                            smudge::core::theme::ColorValue::from(ColorToken::BORDER)
+                        }
+                    })
                     .on_press(move || {
                         if let Some(sender) = &chip_sender {
                             let _ = sender.send(AppMessage::ToggleBrowseManager {
@@ -145,27 +169,67 @@ pub fn render_browse(state: &AppState, signals: &UiSignals) -> impl IntoElement 
                             });
                         }
                     })
-                    .background(move || {
-                        let selected = filter_for_chip.get();
-                        let pressed = selected.is_empty() || selected.contains(&chip_id);
-                        if pressed {
-                            smudge::core::theme::ColorValue::from(adapter_color(&adapter_id))
-                        } else {
-                            smudge::core::theme::ColorValue::from(ColorToken::SURFACE)
-                        }
-                    }),
+                    .child(
+                        label(adapter_id.clone())
+                            .text_size(font_size::CAPTION)
+                            .text_color(move || {
+                                let selected = label_filter.get();
+                                let pressed = selected.is_empty() || selected.contains(&label_id);
+                                if pressed {
+                                    chip_color.into()
+                                } else {
+                                    ColorToken::TEXT_MUTED.into()
+                                }
+                            }),
+                    ),
             );
         }
-        header = header.child(chips);
+        narrowing = narrowing.child(chips);
     }
+    narrowing = narrowing.child(result_count);
+
+    let sync_sender = sender.clone();
+    let syncing = state.adapter_view.syncing.is_some();
+    let sync_label = if syncing { "Syncing..." } else { "Sync" };
+    let count_row = row()
+        .align_items(Align::Center)
+        .justify_content(Justify::SpaceBetween)
+        .width(pct(100.0))
+        .child(narrowing)
+        .child(toolbar_button(sync_label).on_press(move || {
+            if let Some(sender) = &sync_sender {
+                let _ = sender.send(AppMessage::SyncRepos);
+            }
+        }));
+
+    let header = column()
+        .width(pct(100.0))
+        .shrink(0.0)
+        .padding_edges(Edges {
+            top: spacing::XL,
+            right: spacing::XL,
+            bottom: spacing::SM,
+            left: spacing::XL,
+        })
+        .gap(Size {
+            width: spacing::SM,
+            height: spacing::SM,
+        })
+        .child(search_bar)
+        .child(count_row);
 
     let results_area = render_results(state, signals, &results, &loading);
     let body = render_body(state, signals, results_area);
     let list = column()
         .width(pct(100.0))
-        .padding_xy(Size {
-            width: spacing::XL,
-            height: spacing::XL,
+        .grow(1.0)
+        .min_width(px(0.0))
+        .min_height(px(0.0))
+        .padding_edges(Edges {
+            top: 0.0,
+            right: spacing::XL,
+            bottom: spacing::XL,
+            left: spacing::XL,
         })
         .gap(Size {
             width: spacing::SM,
@@ -176,19 +240,32 @@ pub fn render_browse(state: &AppState, signals: &UiSignals) -> impl IntoElement 
     let browse_panel = column()
         .width(pct(100.0))
         .grow(1.0)
+        .min_width(px(0.0))
+        .min_height(px(0.0))
         .child(header)
         .child(list);
 
     let divider = detail_open.clone();
     let panel_visibility = detail_open.clone();
     let detail = column()
+        .width(px(320.0))
+        .min_width(px(220.0))
+        .height(pct(100.0))
+        .min_height(px(0.0))
         .hidden(move || !panel_visibility.get())
         .child(render_detail_panel(state, signals));
     column()
+        .width(pct(100.0))
+        .height(pct(100.0))
         .grow(1.0)
+        .min_width(px(0.0))
+        .min_height(px(0.0))
         .child(
             row()
+                .width(pct(100.0))
                 .grow(1.0)
+                .min_width(px(0.0))
+                .min_height(px(0.0))
                 .child(browse_panel)
                 .child(
                     panel()
@@ -207,7 +284,7 @@ pub fn render_browse(state: &AppState, signals: &UiSignals) -> impl IntoElement 
 fn render_results(
     state: &AppState,
     signals: &UiSignals,
-    results: &RwSignal<Vec<crate::app::PackageLine>>,
+    results: &RwSignal<std::rc::Rc<[crate::app::PackageLine]>>,
     loading: &RwSignal<bool>,
 ) -> AnyElement {
     let searching = loading.clone();
@@ -215,25 +292,33 @@ fn render_results(
     let has_searched = signals.browse_has_searched.clone();
     let error = signals.browse_error.clone();
     let load_shown = searching.clone();
-    let shown = show(
+    let shown_grow = loading.clone();
+    let searching_note = shown(
         move || load_shown.get(),
         || {
             column()
-                .grow(1.0)
+                .width(pct(100.0))
+                .height(pct(100.0))
                 .align_items(Align::Center)
                 .justify_content(Justify::Center)
                 .child(label("Searching...").text_size(font_size::BODY))
         },
-    );
+    )
+    .column()
+    .grow(move || if shown_grow.get() { 1.0 } else { 0.0 })
+    .min_height(px(0.0));
     let failed = error.clone();
     let load_error = searching.clone();
     let failed_when = failed.clone();
     let failed_for_label = failed.clone();
-    let error_element = show(
+    let error_grow = error.clone();
+    let error_load_grow = loading.clone();
+    let error_element = shown(
         move || !load_error.get() && failed_when.get().is_some(),
         move || {
             column()
-                .grow(1.0)
+                .width(pct(100.0))
+                .height(pct(100.0))
                 .align_items(Align::Center)
                 .justify_content(Justify::Center)
                 .gap(Size {
@@ -249,11 +334,22 @@ fn render_results(
                     .text_size(font_size::SMALL),
                 )
         },
-    );
+    )
+    .column()
+    .grow(move || {
+        if !error_load_grow.get() && error_grow.get().is_some() {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
     let empty_lines = lines.clone();
     let load_empty = searching.clone();
     let searched = has_searched.clone();
-    let empty = show(
+    let empty_grow = lines.clone();
+    let empty_load_grow = loading.clone();
+    let empty = shown(
         move || !load_empty.get() && empty_lines.get().is_empty(),
         move || {
             let message = if searched.get() {
@@ -262,60 +358,88 @@ fn render_results(
                 "Type to search for packages"
             };
             column()
-                .grow(1.0)
+                .width(pct(100.0))
+                .height(pct(100.0))
                 .align_items(Align::Center)
                 .justify_content(Justify::Center)
                 .child(label(message).text_size(font_size::BODY))
         },
-    );
+    )
+    .column()
+    .grow(move || {
+        if !empty_load_grow.get() && empty_grow.get().is_empty() {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
     let load_list = searching.clone();
     let lines_for_list = lines.clone();
-    let list = show(move || !load_list.get() && !lines.get().is_empty(), {
+    let list_grow = lines.clone();
+    let list_load_grow = loading.clone();
+    let list = shown(move || !load_list.get() && !lines.get().is_empty(), {
         let sender = state.ui_sender.clone();
         let selection = signals.browse_selection.clone();
         let output_open = signals.output_open.clone();
         let output_lines = signals.output_lines.clone();
         let progress = signals.browse_progress.clone();
         move || {
-            column().grow(1.0).child(for_each(
+            virtual_list_keyed(
                 {
                     let lines = lines_for_list.clone();
                     move || lines.get()
                 },
                 |line: &crate::app::PackageLine| format!("{}:{}", line.adapter_id, line.package_id),
+                CARD_ESTIMATE,
                 {
                     let sender = sender.clone();
                     let selection = selection.clone();
                     let output_open = output_open.clone();
                     let output_lines = output_lines.clone();
-                    {
-                        let row_progress = progress.clone();
-                        move |line: crate::app::PackageLine| {
-                            let key = format!("{}:{}", line.adapter_id, line.package_id);
-                            if let Some(sender) = &sender {
-                                let _ = sender.send(AppMessage::WantIcons {
-                                    packages: vec![(line.adapter_id.clone(), line.name.clone())],
-                                });
-                            }
-                            package_card_row(
-                                &line,
-                                selection.clone(),
-                                output_open.clone(),
-                                output_lines.clone(),
-                                row_progress.clone(),
-                                sender.clone(),
-                            )
+                    let rows = lines_for_list.clone();
+                    let row_progress = progress.clone();
+                    move |line: &crate::app::PackageLine| {
+                        if let Some(sender) = &sender {
+                            let _ = sender.send(AppMessage::WantIcons {
+                                packages: vec![(line.adapter_id.clone(), line.name.clone())],
+                            });
                         }
+                        spaced_row(package_card_row(
+                            line,
+                            rows.clone(),
+                            selection.clone(),
+                            output_open.clone(),
+                            output_lines.clone(),
+                            row_progress.clone(),
+                            sender.clone(),
+                        ))
                     }
                 },
-            ))
+            )
+            .width(pct(100.0))
+            .grow(1.0)
+            .min_width(px(0.0))
+            .min_height(px(0.0))
         }
-    });
+    })
+    .column()
+    .grow(move || {
+        if !list_load_grow.get() && !list_grow.get().is_empty() {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
     column()
+        .width(pct(100.0))
         .grow(1.0)
-        .child(shown)
+        .min_width(px(0.0))
+        .min_height(px(0.0))
+        .child(searching_note)
         .child(error_element)
         .child(empty)
         .child(list)
@@ -326,7 +450,10 @@ fn render_results(
 /// banner and the floating batch bar above the cards.
 fn render_body(state: &AppState, signals: &UiSignals, results: AnyElement) -> AnyElement {
     let mut body = column()
+        .width(pct(100.0))
         .grow(1.0)
+        .min_width(px(0.0))
+        .min_height(px(0.0))
         .gap(Size {
             width: spacing::SM,
             height: spacing::SM,
@@ -335,44 +462,57 @@ fn render_body(state: &AppState, signals: &UiSignals, results: AnyElement) -> An
 
     let install_error = signals.browse_install_error.clone();
     let banner_when = install_error.clone();
-    body = body.child(show(move || banner_when.get().is_some(), {
-        let error_signal = install_error.clone();
-        let sender = state.ui_sender.clone();
-        move || {
-            let error = error_signal.get().unwrap_or_default();
-            row()
-                .width(pct(100.0))
-                .padding_xy(Size {
-                    width: spacing::MD,
-                    height: spacing::SM,
-                })
-                .corner_radius(radius::MD)
-                .background(ColorToken("danger"))
-                .border(1.0)
-                .border_color(ColorToken("danger"))
-                .align_items(Align::Center)
-                .justify_content(Justify::SpaceBetween)
-                .child(label(format!("Install failed: {error}")).text_size(font_size::SMALL))
-                .child(button("Dismiss").on_press({
-                    let sender = sender.clone();
-                    move || {
-                        if let Some(sender) = &sender {
-                            let _ = sender.send(AppMessage::DismissInstallError);
-                        }
-                    }
-                }))
-        }
-    }));
+    body = body.child(
+        shown(move || banner_when.get().is_some(), {
+            let error_signal = install_error.clone();
+            let sender = state.ui_sender.clone();
+            move || {
+                let error = error_signal.get().unwrap_or_default();
+                row()
+                    .width(pct(100.0))
+                    .padding_xy(Size {
+                        width: spacing::MD,
+                        height: spacing::SM,
+                    })
+                    .corner_radius(radius::MD)
+                    .background(ColorToken("danger_faint"))
+                    .border(1.0)
+                    .border_color(ColorToken("danger_soft"))
+                    .align_items(Align::Center)
+                    .justify_content(Justify::SpaceBetween)
+                    .child(label(format!("Install failed: {error}")).text_size(font_size::SMALL))
+                    .child(
+                        outlined_button("Dismiss")
+                            .padding_xy(Size {
+                                width: 10.0,
+                                height: spacing::XXS,
+                            })
+                            .on_press({
+                                let sender = sender.clone();
+                                move || {
+                                    if let Some(sender) = &sender {
+                                        let _ = sender.send(AppMessage::DismissInstallError);
+                                    }
+                                }
+                            }),
+                    )
+            }
+        })
+        .column(),
+    );
 
     let selection = signals.browse_selection.clone();
     let selection_when = selection.clone();
-    body = body.child(show(move || !selection_when.get().is_empty(), {
-        let sender = state.ui_sender.clone();
-        move || {
-            let count = selection.get().len();
-            floating_action_bar(count, "Install", sender.clone())
-        }
-    }));
+    body = body.child(
+        shown(move || !selection_when.get().is_empty(), {
+            let sender = state.ui_sender.clone();
+            move || {
+                let count = selection.get().len();
+                floating_action_bar(count, "Install", sender.clone())
+            }
+        })
+        .column(),
+    );
 
     body.into_any()
 }
@@ -380,6 +520,7 @@ fn render_body(state: &AppState, signals: &UiSignals, results: AnyElement) -> An
 /// Builds one result card from a signal line, with its real package fields.
 fn package_card_row(
     line: &crate::app::PackageLine,
+    rows: RwSignal<std::rc::Rc<[crate::app::PackageLine]>>,
     selection: RwSignal<Vec<String>>,
     output_open: RwSignal<Option<String>>,
     output_lines: RwSignal<Vec<String>>,
@@ -388,45 +529,101 @@ fn package_card_row(
 ) -> AnyElement {
     let name = line.name.clone();
     let key = format!("{}:{}", line.adapter_id, line.package_id);
-    let mut middle = column().grow(1.0);
-    middle = middle.child(
-        row()
-            .align_items(Align::Center)
-            .gap(Size {
-                width: spacing::SM,
-                height: spacing::SM,
-            })
-            .child(adapter_badge(&line.adapter_id))
-            .child(icon_from_path(line.icon_path.as_deref()))
-            .child(label(name.clone()).text_size(font_size::HEADING)),
-    );
-    let status_key = key.clone();
-    let status_progress = progress.clone();
-    let fallback_status = line.status.clone();
-    middle = middle.child(
-        label(move || {
-            let found = status_progress
-                .get()
-                .into_iter()
-                .find(|entry| format!("{}:{}", entry.adapter_id, entry.package_id) == status_key)
-                .map(|entry| entry.status)
-                .unwrap_or_else(|| fallback_status.clone());
-            found
+    let version = line.version.clone();
+    let description = line
+        .description
+        .clone()
+        .unwrap_or_else(|| "No description".to_string());
+    let license = line.license.clone();
+    let installed = line.installed;
+    let update_available = line.update_available;
+
+    let icon_rows = rows.clone();
+    let icon_adapter = line.adapter_id.clone();
+    let icon_package = line.package_id.clone();
+    let icon = reactive_icon(move || {
+        icon_rows.with(|lines| {
+            lines
+                .iter()
+                .find(|entry| entry.adapter_id == icon_adapter && entry.package_id == icon_package)
+                .and_then(|entry| entry.icon_path.clone())
         })
-        .text_size(font_size::SMALL)
-        .text_color(ColorToken::TEXT_MUTED),
-    );
+    });
+
+    let mut header = row()
+        .width(pct(100.0))
+        .min_width(px(0.0))
+        .align_items(Align::Center)
+        .gap(Size {
+            width: spacing::SM,
+            height: spacing::SM,
+        })
+        .child(icon)
+        .child(
+            label(name.clone())
+                .text_size(font_size::HEADING)
+                .min_width(px(0.0))
+                .max_lines(Some(1)),
+        );
+    if !version.is_empty() {
+        header = header.child(
+            panel()
+                .shrink(0.0)
+                .padding_xy(Size {
+                    width: spacing::XS,
+                    height: spacing::XXXS,
+                })
+                .corner_radius(radius::SM)
+                .background(ColorToken::SURFACE)
+                .border(1.0)
+                .border_color(ColorToken::BORDER)
+                .child(label(version).text_size(font_size::CAPTION)),
+        );
+    }
+    header = header.child(adapter_badge(&line.adapter_id));
+
+    let mut info = row()
+        .gap(Size {
+            width: spacing::MD,
+            height: spacing::MD,
+        })
+        .align_items(Align::Center);
     if let Some(size) = line.size {
-        middle = middle.child(
+        info = info.child(
             label(format_bytes(size))
                 .text_size(font_size::CAPTION)
                 .text_color(ColorToken::TEXT_MUTED),
         );
     }
+    if let Some(license) = license {
+        info = info.child(
+            label(license)
+                .text_size(font_size::CAPTION)
+                .text_color(ColorToken::TEXT_MUTED),
+        );
+    }
+
+    let middle = column()
+        .grow(1.0)
+        .min_width(px(0.0))
+        .gap(Size {
+            width: spacing::XXS,
+            height: spacing::XXS,
+        })
+        .child(header)
+        .child(
+            label(description)
+                .text_size(font_size::SMALL)
+                .text_color(ColorToken::TEXT_MUTED)
+                .max_lines(Some(1)),
+        )
+        .child(info);
 
     let tick_key = key.clone();
     let tick_signal = selection.clone();
     let tick_sender = sender.clone();
+    let check_signal = selection.clone();
+    let check_key = key.clone();
     let bg_signal = tick_signal.clone();
     let bg_key = tick_key.clone();
     let border_signal = tick_signal.clone();
@@ -451,6 +648,9 @@ fn package_card_row(
             }
         })
         .cursor(Cursor::Pointer)
+        .align_items(Align::Center)
+        .justify_content(Justify::Center)
+        .hidden(move || installed)
         .on_press(move || {
             if let Some(sender) = &tick_sender {
                 let _ = sender.send(AppMessage::ToggleBrowseSelection {
@@ -458,10 +658,25 @@ fn package_card_row(
                 });
             }
         })
-        .child(label("\u{2713}").text_size(12.0));
+        .child(
+            shown(
+                move || check_signal.get().contains(&check_key),
+                || {
+                    image(load_svg_bytes(CHECK_ICON, 12.0))
+                        .width(px(12.0))
+                        .height(px(12.0))
+                },
+            )
+            .column(),
+        );
 
+    let card_bg_signal = selection.clone();
+    let card_bg_key = key.clone();
+    let card_border_signal = selection.clone();
+    let card_border_key = key.clone();
     let mut card = row()
         .width(pct(100.0))
+        .min_width(px(0.0))
         .align_items(Align::Center)
         .gap(Size {
             width: spacing::MD,
@@ -469,9 +684,21 @@ fn package_card_row(
         })
         .padding(px(spacing::MD))
         .corner_radius(radius::MD)
-        .background(ColorToken::SURFACE)
+        .background(move || {
+            if card_bg_signal.get().contains(&card_bg_key) {
+                smudge::core::theme::ColorValue::from(ColorToken::SURFACE_SELECTED)
+            } else {
+                smudge::core::theme::ColorValue::from(ColorToken::SURFACE)
+            }
+        })
         .border(1.0)
-        .border_color(ColorToken::BORDER)
+        .border_color(move || {
+            if card_border_signal.get().contains(&card_border_key) {
+                smudge::core::theme::ColorValue::from(ColorToken("primary_soft"))
+            } else {
+                smudge::core::theme::ColorValue::from(ColorToken::BORDER)
+            }
+        })
         .child(tick)
         .child(middle);
 
@@ -493,19 +720,68 @@ fn package_card_row(
             "Installing...".to_string(),
         ))
         .hidden(move || !pill_hide());
+
+    let (badge_text, badge_color, badge_fill, badge_border) = if update_available {
+        (
+            "Update Available",
+            ColorToken("warning"),
+            ColorToken("warning_faint"),
+            ColorToken("warning_soft"),
+        )
+    } else {
+        (
+            "Installed",
+            ColorToken("success"),
+            ColorToken("success_faint"),
+            ColorToken("success_soft"),
+        )
+    };
+    let installed_badge = panel()
+        .shrink(0.0)
+        .padding_xy(Size {
+            width: 10.0,
+            height: spacing::XXS,
+        })
+        .corner_radius(radius::SM)
+        .background(badge_fill)
+        .border(1.0)
+        .border_color(badge_border)
+        .hidden(move || !installed)
+        .child(
+            label(badge_text)
+                .text_size(font_size::CAPTION)
+                .weight(FontWeight::MEDIUM)
+                .text_color(badge_color),
+        );
+
     let install_sender = sender.clone();
     let package_name = name.clone();
     let button_hide = installing;
     let install = panel()
-        .child(button("Install").on_press(move || {
-            if let Some(sender) = &install_sender {
-                let _ = sender.send(AppMessage::BrowseInstall {
-                    name: package_name.clone(),
-                });
-            }
-        }))
-        .hidden(move || button_hide());
-    let card = card.child(pill).child(install);
+        .child(
+            labeled_button(
+                label("Install")
+                    .text_size(font_size::SMALL)
+                    .weight(FontWeight::MEDIUM),
+            )
+            .accessible_label("Install")
+            .primary()
+            .padding_xy(Size {
+                width: spacing::LG,
+                height: spacing::XXS,
+            })
+            .corner_radius(radius::SM)
+            .border(0.0)
+            .on_press(move || {
+                if let Some(sender) = &install_sender {
+                    let _ = sender.send(AppMessage::BrowseInstall {
+                        name: package_name.clone(),
+                    });
+                }
+            }),
+        )
+        .hidden(move || installed || button_hide());
+    card = card.child(pill).child(installed_badge).child(install);
 
     let detail_sender = sender.clone();
     let detail_name = name.clone();
@@ -576,18 +852,46 @@ fn floating_action_bar(
                     width: spacing::SM,
                     height: spacing::SM,
                 })
-                .child(button("Clear").on_press(move || {
-                    if let Some(sender) = &clear_sender {
-                        let _ = sender.send(AppMessage::DismissEscape {
-                            item: crate::app::EscapeTarget::BrowseSelection,
-                        });
-                    }
-                }))
-                .child(button(format!("{action_label} {count}")).on_press(move || {
-                    if let Some(sender) = &install_sender {
-                        let _ = sender.send(AppMessage::ConfirmBatchInstall { count });
-                    }
-                })),
+                .child(
+                    panel()
+                        .padding_xy(Size {
+                            width: 14.0,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(ColorToken::SURFACE)
+                        .border(1.0)
+                        .border_color(ColorToken::BORDER)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &clear_sender {
+                                let _ = sender.send(AppMessage::DismissEscape {
+                                    item: crate::app::EscapeTarget::BrowseSelection,
+                                });
+                            }
+                        })
+                        .child(label("Clear").text_size(font_size::SMALL)),
+                )
+                .child(
+                    panel()
+                        .padding_xy(Size {
+                            width: 14.0,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(ColorToken::ACCENT)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &install_sender {
+                                let _ = sender.send(AppMessage::ConfirmBatchInstall { count });
+                            }
+                        })
+                        .child(
+                            label(format!("{action_label} {count}"))
+                                .text_size(font_size::SMALL)
+                                .text_color(ColorToken::ACCENT_TEXT),
+                        ),
+                ),
         )
         .into_any()
 }
@@ -598,19 +902,143 @@ fn floating_action_bar(
 /// the detail and loading mirrors inside a binding. Closing sends the Escape
 /// message that clears both the package and its loaded detail.
 fn render_detail_panel(state: &AppState, signals: &UiSignals) -> AnyElement {
-    let detail_signal = signals.browse_detail.clone();
-    let detail_error = signals.browse_detail_error.clone();
-    let detail_loading = signals.browse_detail_loading.clone();
-    let detail_package = signals.browse_detail_package.clone();
-    let title_package = detail_package.clone();
+    let detail = signals.browse_detail.clone();
+    let error = signals.browse_detail_error.clone();
+    let loading = signals.browse_detail_loading.clone();
     let sender = state.ui_sender.clone();
-    let close_sender = sender.clone();
 
-    column()
-        .width(px(320.0))
-        .min_width(px(220.0))
-        .height(pct(100.0))
+    let name_signal = detail.clone();
+    let close_sender = sender.clone();
+    let header = row()
+        .width(pct(100.0))
+        .align_items(Align::Center)
+        .justify_content(Justify::SpaceBetween)
+        .child(
+            label(move || name_signal.get().map(|line| line.name).unwrap_or_default())
+                .text_size(font_size::TITLE),
+        )
+        .child(
+            panel()
+                .padding_xy(Size {
+                    width: spacing::SM,
+                    height: spacing::XXS,
+                })
+                .corner_radius(radius::SM)
+                .cursor(Cursor::Pointer)
+                .hover(|style| style.background(ColorToken::SURFACE_HOVER))
+                .on_press(move || {
+                    if let Some(sender) = &close_sender {
+                        let _ = sender.send(AppMessage::DismissEscape {
+                            item: crate::app::EscapeTarget::BrowseDetail,
+                        });
+                    }
+                })
+                .child(label("\u{00d7}").text_size(font_size::TITLE)),
+        );
+
+    let version_hidden = detail.clone();
+    let version_text = detail.clone();
+    let version = panel()
+        .padding_xy(Size {
+            width: spacing::SM,
+            height: 3.0,
+        })
+        .corner_radius(radius::SM)
+        .background(ColorToken("primary_faint"))
+        .border(1.0)
+        .border_color(ColorToken("primary_soft"))
+        .hidden(move || {
+            version_hidden
+                .get()
+                .is_none_or(|line| line.version.is_empty())
+        })
+        .child(
+            label(move || {
+                version_text
+                    .get()
+                    .map(|line| line.version)
+                    .unwrap_or_default()
+            })
+            .text_size(font_size::SMALL),
+        );
+
+    let description_signal = detail.clone();
+    let description = label(move || {
+        description_signal
+            .get()
+            .and_then(|line| line.description)
+            .unwrap_or_else(|| "No description available".to_string())
+    })
+    .text_size(font_size::BODY);
+
+    let loading_hidden = loading.clone();
+    let loading_row = panel()
+        .width(pct(100.0))
+        .hidden(move || !loading_hidden.get())
+        .child(
+            label("Loading details...")
+                .text_size(font_size::CAPTION)
+                .text_color(ColorToken::TEXT_MUTED),
+        );
+
+    let error_hidden = error.clone();
+    let error_text = error.clone();
+    let error_row = panel()
+        .width(pct(100.0))
+        .hidden(move || error_hidden.get().is_none())
+        .child(
+            label(move || error_text.get().unwrap_or_default())
+                .text_size(font_size::CAPTION)
+                .text_color(ColorToken::TEXT_MUTED),
+        );
+
+    let content = column()
+        .width(pct(100.0))
         .padding(px(spacing::XL))
+        .gap(Size {
+            width: 10.0,
+            height: 10.0,
+        })
+        .child(header)
+        .child(version)
+        .child(description)
+        .child(detail_separator())
+        .child(optional_detail_row(&detail, "Homepage", |line| {
+            line.homepage.clone()
+        }))
+        .child(optional_detail_row(&detail, "License", |line| {
+            line.license.clone()
+        }))
+        .child(optional_detail_row(&detail, "Size", |line| {
+            line.size.map(format_bytes)
+        }))
+        .child(optional_detail_row(&detail, "Category", |line| {
+            line.category.clone()
+        }))
+        .child(optional_detail_row(&detail, "Tags", |line| {
+            (!line.tags.is_empty()).then(|| line.tags.join(", "))
+        }))
+        .child(detail_status(&detail))
+        .child(loading_row)
+        .child(error_row)
+        .child(optional_detail_row(&detail, "Type", |line| {
+            line.pkg_type.clone()
+        }))
+        .child(optional_detail_row(&detail, "Source", |line| {
+            line.source.clone()
+        }))
+        .child(optional_detail_row(&detail, "Build date", |line| {
+            line.build_date.clone().map(|date| on_day(&date))
+        }))
+        .child(extra_detail_rows(&detail))
+        .child(detail_separator())
+        .child(detail_buttons(detail, sender));
+
+    scroll(content)
+        .width(pct(100.0))
+        .min_width(px(0.0))
+        .height(pct(100.0))
+        .min_height(px(0.0))
         .background(ColorToken::SURFACE)
         .border_edges(smudge::core::style::Edges {
             top: 0.0,
@@ -619,117 +1047,183 @@ fn render_detail_panel(state: &AppState, signals: &UiSignals) -> AnyElement {
             left: 1.0,
         })
         .border_color(ColorToken::BORDER)
+        .into_any()
+}
+
+/// Builds one detail value that appears only when the snapshot carries it.
+fn optional_detail_row(
+    detail: &RwSignal<Option<crate::app::BrowseDetailLine>>,
+    label_text: &'static str,
+    value: fn(&crate::app::BrowseDetailLine) -> Option<String>,
+) -> AnyElement {
+    let hidden = detail.clone();
+    let text = detail.clone();
+    row()
+        .width(pct(100.0))
+        .gap(Size {
+            width: spacing::SM,
+            height: spacing::SM,
+        })
+        .hidden(move || value(&hidden.get().unwrap_or_default()).is_none())
+        .child(
+            label(label_text)
+                .shrink(0.0)
+                .width(px(100.0))
+                .text_size(font_size::SMALL),
+        )
+        .child(
+            label(move || value(&text.get().unwrap_or_default()).unwrap_or_default())
+                .grow(1.0)
+                .min_width(px(0.0))
+                .text_size(font_size::SMALL),
+        )
+        .into_any()
+}
+
+/// Builds the status row of the detail panel.
+fn detail_status(detail: &RwSignal<Option<crate::app::BrowseDetailLine>>) -> AnyElement {
+    let background = detail.clone();
+    let border = detail.clone();
+    let text = detail.clone();
+    row()
+        .width(pct(100.0))
+        .align_items(Align::Center)
+        .gap(Size {
+            width: spacing::SM,
+            height: spacing::SM,
+        })
+        .child(label("Status").width(px(100.0)).text_size(font_size::SMALL))
+        .child(
+            panel()
+                .padding_xy(Size {
+                    width: spacing::SM,
+                    height: 3.0,
+                })
+                .corner_radius(radius::SM)
+                .border(1.0)
+                .background(move || {
+                    if background.get().is_some_and(|line| line.installed) {
+                        ColorToken("success_faint").into()
+                    } else {
+                        ColorToken::SURFACE.into()
+                    }
+                })
+                .border_color(move || {
+                    if border.get().is_some_and(|line| line.installed) {
+                        ColorToken("success_soft").into()
+                    } else {
+                        ColorToken::BORDER.into()
+                    }
+                })
+                .child(
+                    label(move || {
+                        if text.get().is_some_and(|line| line.installed) {
+                            "Installed".to_string()
+                        } else {
+                            "Not installed".to_string()
+                        }
+                    })
+                    .text_size(font_size::CAPTION),
+                ),
+        )
+        .into_any()
+}
+
+/// Builds the rows the manager reported beyond the fields aeris knows.
+fn extra_detail_rows(detail: &RwSignal<Option<crate::app::BrowseDetailLine>>) -> AnyElement {
+    let source = detail.clone();
+    let hidden = detail.clone();
+    column()
+        .width(pct(100.0))
+        .gap(Size {
+            width: 10.0,
+            height: 10.0,
+        })
+        .hidden(move || hidden.get().is_none_or(|line| line.extra.is_empty()))
+        .child(
+            for_each(
+                move || source.get().map(|line| line.extra).unwrap_or_default(),
+                |(label, _)| label.clone(),
+                |(label, value)| detail_row(&label, &value),
+            )
+            .column(),
+        )
+        .into_any()
+}
+
+/// Builds the Install and Close controls at the bottom of the panel.
+fn detail_buttons(
+    detail: RwSignal<Option<crate::app::BrowseDetailLine>>,
+    sender: Option<UiSender<AppMessage>>,
+) -> AnyElement {
+    let install_hidden = detail.clone();
+    let install_name = detail.clone();
+    let install_sender = sender.clone();
+    let close_sender = sender;
+    row()
+        .width(pct(100.0))
+        .justify_content(Justify::End)
+        .align_items(Align::Center)
         .gap(Size {
             width: spacing::SM,
             height: spacing::SM,
         })
         .child(
-            row()
-                .align_items(Align::Center)
-                .justify_content(Justify::SpaceBetween)
-                .child(
-                    signals
-                        .browse_detail_package
+            panel()
+                .padding_xy(Size {
+                    width: spacing::LG,
+                    height: spacing::XS,
+                })
+                .corner_radius(radius::MD)
+                .background(ColorToken::ACCENT)
+                .cursor(Cursor::Pointer)
+                .hidden(move || {
+                    !install_hidden
                         .get()
-                        .map(|line| package_icon(state, &line.status, &line.name))
-                        .unwrap_or_else(|| icon_from_path(None)),
-                )
+                        .is_some_and(|line| line.can_install && !line.installed)
+                })
+                .on_press(move || {
+                    let name = install_name.get().map(|line| line.name).unwrap_or_default();
+                    if let Some(sender) = &install_sender {
+                        let _ = sender.send(AppMessage::BrowseInstall { name });
+                    }
+                })
                 .child(
-                    label(move || match title_package.get() {
-                        Some(line) => format!("{} · {}", line.status, line.name),
-                        None => String::new(),
-                    })
-                    .text_size(font_size::TITLE),
-                )
-                .child(button("\u{00d7}").on_press(move || {
+                    label("Install")
+                        .text_size(font_size::SMALL)
+                        .text_color(ColorToken::ACCENT_TEXT),
+                ),
+        )
+        .child(
+            panel()
+                .padding_xy(Size {
+                    width: spacing::LG,
+                    height: spacing::XS,
+                })
+                .corner_radius(radius::MD)
+                .background(ColorToken::SURFACE)
+                .border(1.0)
+                .border_color(ColorToken::BORDER)
+                .cursor(Cursor::Pointer)
+                .hover(|style| style.background(ColorToken::SURFACE_HOVER))
+                .on_press(move || {
                     if let Some(sender) = &close_sender {
                         let _ = sender.send(AppMessage::DismissEscape {
                             item: crate::app::EscapeTarget::BrowseDetail,
                         });
                     }
-                })),
+                })
+                .child(label("Close").text_size(font_size::SMALL)),
         )
-        .child(show(
-            {
-                let detail_signal = detail_signal.clone();
-                move || detail_signal.get().is_some()
-            },
-            {
-                let detail_signal = detail_signal.clone();
-                move || {
-                    let detail = detail_signal.get().unwrap_or_default();
-                    let mut panel = column().gap(Size {
-                        width: spacing::SM,
-                        height: spacing::SM,
-                    });
-                    if !detail.version.is_empty() {
-                        panel =
-                            panel.child(label(detail.version.clone()).text_size(font_size::SMALL));
-                    }
-                    if let Some(description) = detail.description {
-                        panel = panel.child(label(description).text_size(font_size::BODY));
-                    }
-                    if let Some(homepage) = detail.homepage {
-                        panel = panel.child(detail_row("Homepage", &homepage));
-                    }
-                    if let Some(license) = detail.license {
-                        panel = panel.child(detail_row("License", &license));
-                    }
-                    if let Some(size) = detail.size {
-                        panel = panel.child(detail_row("Size", &format_bytes(size)));
-                    }
-                    if let Some(category) = detail.category {
-                        panel = panel.child(detail_row("Category", &category));
-                    }
-                    if !detail.tags.is_empty() {
-                        panel = panel.child(detail_row("Tags", &detail.tags.join(", ")));
-                    }
-                    if let Some(build_date) = detail.build_date {
-                        panel = panel.child(detail_row("Build date", &on_day(&build_date)));
-                    }
-                    for (label_text, value) in &detail.extra {
-                        panel = panel.child(detail_row(label_text, value));
-                    }
-                    panel
-                }
-            },
-        ))
-        .child(show(
-            {
-                let loading = detail_loading.clone();
-                move || loading.get()
-            },
-            || label("Loading details...").text_size(font_size::CAPTION),
-        ))
-        .child(show(
-            {
-                let error = detail_error.clone();
-                move || error.get().is_some()
-            },
-            {
-                let error = detail_error.clone();
-                move || {
-                    label(error.get().unwrap_or_default())
-                        .text_size(font_size::CAPTION)
-                        .text_color(ColorToken::ERROR)
-                }
-            },
-        ))
-        .child(
-            label(move || match detail_package.get() {
-                Some(line) => format!("{} · {}", line.status, line.name),
-                None => String::new(),
-            })
-            .text_size(font_size::SMALL)
-            .text_color(ColorToken::TEXT_MUTED),
-        )
-        .child(button("Close").on_press(move || {
-            if let Some(sender) = &sender {
-                let _ = sender.send(AppMessage::DismissEscape {
-                    item: crate::app::EscapeTarget::BrowseDetail,
-                });
-            }
-        }))
+        .into_any()
+}
+
+/// Builds a one-pixel rule across the detail panel.
+fn detail_separator() -> AnyElement {
+    panel()
+        .width(pct(100.0))
+        .height(px(1.0))
+        .background(ColorToken::BORDER)
         .into_any()
 }
 
@@ -743,12 +1237,14 @@ fn detail_row(label_text: &str, value: &str) -> AnyElement {
         .child(
             label(label_text.to_string())
                 .text_size(font_size::SMALL)
+                .shrink(0.0)
                 .width(px(100.0)),
         )
         .child(
             label(value.to_string())
                 .text_size(font_size::SMALL)
-                .grow(1.0),
+                .grow(1.0)
+                .min_width(px(0.0)),
         )
         .into_any()
 }
@@ -767,8 +1263,12 @@ pub fn adapter_color(adapter_id: &str) -> Color {
     let lightness = 0.55 - chroma / 2.0;
     let (red, green, blue) = if hue < 1.0 / 6.0 {
         (chroma, second, 0.0)
+    } else if hue < 1.0 / 3.0 {
+        (second, chroma, 0.0)
     } else if hue < 0.5 {
         (0.0, chroma, second)
+    } else if hue < 2.0 / 3.0 {
+        (0.0, second, chroma)
     } else if hue < 5.0 / 6.0 {
         (second, 0.0, chroma)
     } else {
@@ -792,10 +1292,14 @@ pub fn adapter_badge(adapter_id: &str) -> AnyElement {
             height: spacing::XXXS,
         })
         .corner_radius(radius::SM)
-        .background(color)
+        .background(with_alpha(color, 0.2))
         .border(1.0)
-        .border_color(color)
-        .child(label(adapter_id.to_string()).text_size(font_size::BADGE))
+        .border_color(with_alpha(color, 0.4))
+        .child(
+            label(adapter_id.to_string())
+                .text_size(font_size::BADGE)
+                .text_color(color),
+        )
         .into_any()
 }
 
@@ -819,18 +1323,78 @@ pub fn package_icon(state: &AppState, adapter_id: &str, name: &str) -> AnyElemen
 pub fn icon_from_path(path: Option<&str>) -> AnyElement {
     match path {
         Some(path) => {
-            let source: ImageSource = load_image(path);
+            let extension = std::path::Path::new(path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default();
+            if extension.eq_ignore_ascii_case("xpm") {
+                return match crate::core::xpm::load(path) {
+                    Some(decoded) => image(Some(decoded))
+                        .width(px(PACKAGE_ICON_SIZE))
+                        .height(px(PACKAGE_ICON_SIZE))
+                        .corner_radius(radius::SM)
+                        .into_any(),
+                    None => image(load_svg_bytes(
+                        svg_with_color(PACKAGE_ICON_BYTES, "#8A8F98"),
+                        PACKAGE_ICON_SIZE,
+                    ))
+                    .width(px(PACKAGE_ICON_SIZE))
+                    .height(px(PACKAGE_ICON_SIZE))
+                    .into_any(),
+                };
+            }
+            let source: ImageSource = if extension.eq_ignore_ascii_case("svg") {
+                load_svg(path, PACKAGE_ICON_SIZE)
+            } else {
+                load_image(path)
+            };
             image(source)
                 .width(px(PACKAGE_ICON_SIZE))
                 .height(px(PACKAGE_ICON_SIZE))
                 .corner_radius(radius::SM)
                 .into_any()
         }
-        None => image(load_svg(PACKAGE_ICON, PACKAGE_ICON_SIZE))
-            .width(px(PACKAGE_ICON_SIZE))
-            .height(px(PACKAGE_ICON_SIZE))
-            .into_any(),
+        None => image(load_svg_bytes(
+            svg_with_color(PACKAGE_ICON_BYTES, "#8A8F98"),
+            PACKAGE_ICON_SIZE,
+        ))
+        .width(px(PACKAGE_ICON_SIZE))
+        .height(px(PACKAGE_ICON_SIZE))
+        .into_any(),
     }
+}
+
+/// Builds an icon that switches to the real one when a lookup later finds it.
+///
+/// The placeholder and the resolved icon share one fixed slot, so a list that
+/// gains icons repaints without moving its rows.
+pub fn reactive_icon(path: impl Fn() -> Option<String> + 'static) -> AnyElement {
+    let path = std::rc::Rc::new(path);
+    let first = path.clone();
+    let source = Memo::new(move || first());
+    let empty = source.clone();
+    let filled = source.clone();
+    let filled_build = source;
+    row()
+        .width(px(PACKAGE_ICON_SIZE))
+        .height(px(PACKAGE_ICON_SIZE))
+        .child(
+            shown(move || empty.get().is_none(), || icon_from_path(None))
+                .column()
+                .width(px(PACKAGE_ICON_SIZE)),
+        )
+        .child(
+            shown(
+                move || filled.get().is_some(),
+                move || {
+                    let path = filled_build.get().unwrap_or_default();
+                    icon_from_path(Some(&path))
+                },
+            )
+            .column()
+            .width(px(PACKAGE_ICON_SIZE)),
+        )
+        .into_any()
 }
 
 /// Queues the published icons of the packages on show, at most once each.

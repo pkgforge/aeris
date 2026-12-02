@@ -37,6 +37,10 @@ pub const SELF_WRITE_DEBOUNCE: Duration = Duration::from_millis(750);
 /// How long typing has to stop before the managers are asked.
 pub const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
+/// The most results one search shows, kept after ranking so the best
+/// matches survive. A one-letter query can match a whole repository.
+pub const SEARCH_RESULT_LIMIT: usize = 1000;
+
 /// How much of a manager's output is kept per operation.
 pub const OUTPUT_LOG_LINES: usize = 500;
 
@@ -137,7 +141,7 @@ pub struct InstalledState {
 }
 
 /// Something a manager cannot do that Updates would otherwise offer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ManagerLimit {
     /// The manager's identifier.
     pub adapter_id: String,
@@ -440,6 +444,10 @@ pub struct AppState {
     pub manifest_watcher_rx: Option<std::sync::mpsc::Receiver<()>>,
     /// Kept alive so the underlying inotify or fsevent handles stay registered.
     pub _manifest_watcher: Option<Box<dyn std::any::Any + Send>>,
+    /// Receives a refreshed icon index and exceptions map from a worker.
+    pub icon_catalog_rx: Option<std::sync::mpsc::Receiver<(Option<IconIndex>, Option<IconMap>)>>,
+    /// Receives the desktop entries once the filesystem walk completes.
+    pub desktop_rx: Option<std::sync::mpsc::Receiver<Desktop>>,
     /// The earliest instant at which a queued external reload may run.
     pub manifest_reload_due: Option<Instant>,
     /// Sends a message to the UI thread from a worker.
@@ -505,6 +513,8 @@ impl Default for AppState {
             pending_settings_edit_focus: false,
             manifest_watcher_rx: None,
             _manifest_watcher: None,
+            icon_catalog_rx: None,
+            desktop_rx: None,
             manifest_reload_due: None,
             ui_sender: None,
             search_timer: None,

@@ -8,7 +8,7 @@ use super::adapter::{AdapterId, package_key};
 pub type PackageId = String;
 
 /// A package as it appears in a search, a listing or a detail view.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Package {
     /// The manager's identifier for the package.
     pub id: PackageId,
@@ -58,7 +58,7 @@ pub struct PackageDetail {
 }
 
 /// A package that is installed on this machine.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstalledPackage {
     /// The installed package.
     pub package: Package,
@@ -90,7 +90,7 @@ impl InstalledPackage {
 }
 
 /// An update available for an installed package.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Update {
     /// The package that can be updated.
     pub package: Package,

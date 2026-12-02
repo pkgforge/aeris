@@ -15,6 +15,7 @@ use smudge::core::style::{Edges, px};
 use smudge::prelude::*;
 
 use crate::app::{AppMessage, AppState, UiSignals, View};
+use crate::components::button::{labeled_button, outlined_button};
 use crate::core::privilege::PackageMode;
 use crate::styles::{font_size, radius, spacing};
 use crate::theme::current_theme;
@@ -60,7 +61,7 @@ pub fn dashboard_stats(state: &AppState) -> DashboardStats {
 
 /// Builds the dashboard page from the state and its signal mirrors.
 ///
-/// The four cards navigate to their pages. The quick actions repeat the
+/// The three cards navigate to their pages. The quick actions repeat the
 /// source's Search, Refresh, Check Updates and Sync Repos actions, each
 /// carried as a message rather than started here. The health warning appears
 /// only while at least one installed package is unhealthy and offers a button
@@ -68,22 +69,32 @@ pub fn dashboard_stats(state: &AppState) -> DashboardStats {
 pub fn render_dashboard(state: &AppState, signals: &UiSignals) -> impl IntoElement {
     let sender = state.ui_sender.clone();
 
+    let first_load_sender = sender.clone();
+    smudge::core::reactive::RenderEffect::new(move || {
+        if let Some(sender) = &first_load_sender {
+            let _ = sender.send(AppMessage::DashboardAutoLoad);
+        }
+    });
+
     let installed = signals.installed_packages.clone();
     let updates = signals.updates.clone();
-    let browse = signals.browse_results.clone();
     let view_mode = signals.current_mode.clone();
+    let label_mode = signals.current_mode.clone();
     let checked = signals.updates_checked.clone();
     let adapter_count = signals.adapter_count.clone();
 
     let installed_card = stat_card(
-        "Installed".to_string(),
+        move || match label_mode.get() {
+            PackageMode::User => "Installed (User)".to_string(),
+            PackageMode::System => "Installed (System)".to_string(),
+        },
         move || installed.get().len().to_string(),
         "stat-installed",
         View::Installed,
         sender.clone(),
     );
     let updates_card = stat_card(
-        "Updates".to_string(),
+        || "Updates".to_string(),
         move || {
             let updates = updates.get();
             if !checked.get() {
@@ -99,21 +110,14 @@ pub fn render_dashboard(state: &AppState, signals: &UiSignals) -> impl IntoEleme
         sender.clone(),
     );
     let adapters_card = stat_card(
-        "Adapters".to_string(),
+        || "Adapters".to_string(),
         move || adapter_count.get().to_string(),
         "stat-adapters",
         View::AdapterInfo,
         sender.clone(),
     );
-    let browse_card = stat_card(
-        "Browse".to_string(),
-        move || browse.get().len().to_string(),
-        "stat-browse",
-        View::Browse,
-        sender.clone(),
-    );
-
     let content = column()
+        .width(pct(100.0))
         .gap(Size {
             width: spacing::XXL,
             height: spacing::XXL,
@@ -143,11 +147,11 @@ pub fn render_dashboard(state: &AppState, signals: &UiSignals) -> impl IntoEleme
         )
         .child(
             row()
+                .width(pct(100.0))
                 .gap(Size {
                     width: spacing::MD,
                     height: spacing::MD,
                 })
-                .child(browse_card)
                 .child(installed_card)
                 .child(updates_card)
                 .child(adapters_card),
@@ -197,14 +201,24 @@ pub fn render_dashboard(state: &AppState, signals: &UiSignals) -> impl IntoEleme
         );
 
     let healthy = signals.installed_packages.clone();
-    let (background, border) = danger_tints(current_theme(state.selected_theme).danger);
+    let background_theme = signals.selected_theme.clone();
+    let border_theme = signals.selected_theme.clone();
     let health_sender = sender.clone();
     let health = row()
-        .padding(px(spacing::MD))
+        .padding_xy(Size {
+            width: spacing::MD,
+            height: spacing::SM,
+        })
         .width(pct(100.0))
-        .background(background)
+        .background(move || {
+            let (background, _) = danger_tints(current_theme(background_theme.get()).danger);
+            smudge::core::theme::ColorValue::from(background)
+        })
         .border(1.0)
-        .border_color(border)
+        .border_color(move || {
+            let (_, border) = danger_tints(current_theme(border_theme.get()).danger);
+            smudge::core::theme::ColorValue::from(border)
+        })
         .corner_radius(radius::MD)
         .align_items(Align::Center)
         .justify_content(Justify::SpaceBetween)
@@ -220,13 +234,24 @@ pub fn render_dashboard(state: &AppState, signals: &UiSignals) -> impl IntoEleme
             .text_size(font_size::SMALL)
             .text_color(ColorToken::ERROR),
         )
-        .child(button("View").on_press(move || {
-            if let Some(sender) = &health_sender {
-                let _ = sender.send(AppMessage::SetView {
-                    view: View::Installed,
-                });
-            }
-        }));
+        .child(
+            outlined_button("View")
+                .padding_xy(Size {
+                    width: spacing::MD,
+                    height: spacing::XXS,
+                })
+                .corner_radius(radius::MD)
+                .border(1.0)
+                .border_color(ColorToken::BORDER)
+                .background(ColorToken::SURFACE)
+                .on_press(move || {
+                    if let Some(sender) = &health_sender {
+                        let _ = sender.send(AppMessage::SetView {
+                            view: View::Installed,
+                        });
+                    }
+                }),
+        );
     let health_flag = signals.installed_packages.clone();
     let health = health.hidden(move || {
         !health_flag
@@ -240,9 +265,12 @@ pub fn render_dashboard(state: &AppState, signals: &UiSignals) -> impl IntoEleme
             .padding(px(spacing::XL))
             .width(pct(100.0))
             .min_width(px(0.0))
-            .child(content)
-            .child(health),
+            .child(content.child(health)),
     )
+    .width(pct(100.0))
+    .grow(1.0)
+    .min_width(px(0.0))
+    .min_height(px(0.0))
 }
 
 /// Builds one clickable summary card with the value drawn inside it.
@@ -250,7 +278,7 @@ pub fn render_dashboard(state: &AppState, signals: &UiSignals) -> impl IntoEleme
 /// The card fills the space its row has left and sends the named destination
 /// when pressed, matching the source's stat-card navigation.
 fn stat_card(
-    caption: String,
+    caption: impl Fn() -> String + 'static,
     value: impl Fn() -> String + 'static,
     id: &'static str,
     view: View,
@@ -259,11 +287,10 @@ fn stat_card(
     column()
         .padding(px(spacing::LG))
         .background(ColorToken::SURFACE)
-        .border(1.0)
         .border_edges(Edges {
-            top: 0.0,
-            right: 0.0,
-            bottom: 0.0,
+            top: 1.0,
+            right: 1.0,
+            bottom: 1.0,
             left: 4.0,
         })
         .border_color(ColorToken::BORDER)
@@ -276,6 +303,7 @@ fn stat_card(
             }
         })
         .grow(1.0)
+        .basis(px(0.0))
         .gap(Size {
             width: spacing::XXS,
             height: spacing::XXS,
@@ -300,8 +328,26 @@ fn action_button(
     sender: Option<UiSender<AppMessage>>,
     primary: bool,
 ) -> AnyElement {
-    let button = button(text);
-    let button = if primary { button.primary() } else { button };
+    let button = labeled_button(
+        label(text)
+            .text_size(font_size::SMALL)
+            .weight(FontWeight::MEDIUM),
+    )
+    .accessible_label(text)
+    .padding_xy(Size {
+        width: spacing::LG,
+        height: spacing::SM,
+    })
+    .corner_radius(radius::MD)
+    .border(1.0);
+    let button = if primary {
+        button.primary().border_color(ColorToken::ACCENT)
+    } else {
+        button
+            .background(ColorToken::SURFACE)
+            .border_color(ColorToken::BORDER)
+            .hover(|style| style.background(ColorToken::SURFACE_HOVER))
+    };
     let make = Arc::new(make);
     button
         .on_press(move || {

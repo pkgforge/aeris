@@ -475,9 +475,9 @@ fn starred(version: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A fixture path in the temporary directory, free of earlier runs.
+    /// A fixture path in the test scratch directory, free of earlier runs.
     fn scratch(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("aeris-manifest-{name}.toml"));
+        let path = crate::test_scratch_dir().join(format!("aeris-manifest-{name}.toml"));
         let _ = std::fs::remove_file(&path);
         path
     }

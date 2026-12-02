@@ -80,7 +80,7 @@ pub enum WorkScope {
 }
 
 /// What a manager knows about one of the repositories it reads.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RepoInfo {
     /// The repository's name.
     pub name: String,

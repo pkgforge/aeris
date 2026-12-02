@@ -107,6 +107,11 @@ pub fn detect_system_dark_mode() -> bool {
     *CACHED.get_or_init(detect_system_dark_mode_inner)
 }
 
+/// Probes the desktop's current color scheme without the process-wide cache.
+pub fn detect_system_dark_mode_now() -> bool {
+    detect_system_dark_mode_inner()
+}
+
 /// Probes the freedesktop settings service, then the GTK theme, then falls
 /// back to dark.
 fn detect_system_dark_mode_inner() -> bool {
@@ -188,12 +193,31 @@ fn color_of(hsla: [f32; 4]) -> smudge::core::geometry::Color {
     smudge::core::geometry::Color::rgba(r, g, b, a)
 }
 
+/// Returns `color` with its alpha replaced by `alpha`, from zero to one.
+pub fn with_alpha(
+    color: smudge::core::geometry::Color,
+    alpha: f32,
+) -> smudge::core::geometry::Color {
+    let alpha = (alpha * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+    smudge::core::geometry::Color::rgba(color.r, color.g, color.b, alpha)
+}
+
 /// Builds an smudge theme with aeris' colors under both aeris' own keys and
 /// the built-in token names.
 pub fn smudge_theme(theme: AppTheme) -> smudge::core::theme::Theme {
+    smudge_theme_with(theme, detect_system_dark_mode())
+}
+
+/// Builds the theme for a choice, using the reported system scheme when the
+/// choice is [`AppTheme::System`].
+pub fn smudge_theme_with(theme: AppTheme, system_dark: bool) -> smudge::core::theme::Theme {
     use smudge::core::theme::ColorToken;
 
-    let is_dark = use_dark(theme);
+    let is_dark = match theme {
+        AppTheme::System => system_dark,
+        AppTheme::Light => false,
+        AppTheme::Dark => true,
+    };
     let palette = if is_dark { dark() } else { light() };
     let mut result = if is_dark {
         smudge::core::theme::Theme::dark()
@@ -223,12 +247,30 @@ pub fn smudge_theme(theme: AppTheme) -> smudge::core::theme::Theme {
     result.colors.insert("border", border);
     result.colors.insert("hover", hover);
 
+    let primary_faint = with_alpha(primary, 0.1);
+    let primary_soft = with_alpha(primary, 0.3);
+    let success_faint = with_alpha(success, 0.2);
+    let success_soft = with_alpha(success, 0.4);
+    let warning_faint = with_alpha(warning, 0.2);
+    let warning_soft = with_alpha(warning, 0.4);
+    let danger_faint = with_alpha(danger, 0.15);
+    let danger_soft = with_alpha(danger, 0.3);
+
+    result.colors.insert("primary_faint", primary_faint);
+    result.colors.insert("primary_soft", primary_soft);
+    result.colors.insert("success_faint", success_faint);
+    result.colors.insert("success_soft", success_soft);
+    result.colors.insert("warning_faint", warning_faint);
+    result.colors.insert("warning_soft", warning_soft);
+    result.colors.insert("danger_faint", danger_faint);
+    result.colors.insert("danger_soft", danger_soft);
+
     result.colors.insert(ColorToken::SURFACE.0, surface);
     result.colors.insert(ColorToken::SURFACE_HOVER.0, hover);
     result.colors.insert(ColorToken::SURFACE_PRESSED.0, hover);
     result
         .colors
-        .insert(ColorToken::SURFACE_SELECTED.0, primary);
+        .insert(ColorToken::SURFACE_SELECTED.0, primary_faint);
     result.colors.insert(ColorToken::TEXT.0, text);
     result.colors.insert(ColorToken::TEXT_MUTED.0, text_muted);
     result.colors.insert(ColorToken::ACCENT.0, primary);
@@ -476,6 +518,13 @@ mod tests {
                 smudge::core::geometry::Color::rgba(0, 0, 0, backdrop_alpha)
             );
             assert_eq!(theme.colors[ColorToken::ERROR.0], color_of(palette.danger));
+            assert_eq!(
+                theme.colors[ColorToken::SURFACE_SELECTED.0].a,
+                26,
+                "a selected card is a faint primary, not the solid accent"
+            );
+            assert_eq!(theme.colors["primary_soft"].a, 77);
+            assert_eq!(theme.colors["success_faint"].a, 51);
         }
     }
 }

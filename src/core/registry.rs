@@ -106,7 +106,7 @@ pub struct RegistryMeta {
 }
 
 /// One adapter the registry offers, which is a manifest and nothing more.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PluginEntry {
     /// The id the adapter is known by.
     pub id: String,
@@ -570,7 +570,7 @@ command = "true"
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("aeris-registry-{nanos}.toml"));
+        let path = crate::test_scratch_dir().join(format!("aeris-registry-{nanos}.toml"));
         std::fs::write(&path, "[registry]\nversion = 1\nupdated = \"now\"\n").unwrap();
 
         let registry = fetch_registry(path.to_str().unwrap()).expect("should read the registry");

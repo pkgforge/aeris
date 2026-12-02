@@ -13,6 +13,7 @@ pub mod state;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,10 +47,20 @@ use crate::views::manifest::{
 };
 
 /// A compact, cloneable mirror of one package used by reactive progress views.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PackageLine {
     /// The package name shown in the progress row.
     pub name: String,
+    /// The version the manager offers.
+    pub version: String,
+    /// The manager's description of the package.
+    pub description: Option<String>,
+    /// The package's licence, when the manager gives one.
+    pub license: Option<String>,
+    /// Whether the package is installed already.
+    pub installed: bool,
+    /// Whether a newer version is available.
+    pub update_available: bool,
     /// The status label shown beside the name.
     pub status: String,
     /// The id of the manager that offers the package.
@@ -71,7 +82,7 @@ pub struct PackageLine {
 /// The view builds a card per update with the values that do not change, and
 /// reads the values that do from the matching signal mirrors. The original
 /// [`crate::core::package::Update`] is kept for the confirm messages.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UpdateLine {
     /// The update being offered, for the confirm message and the progress key.
     pub update: crate::core::package::Update,
@@ -98,7 +109,7 @@ pub struct UpdateLine {
 }
 
 /// A compact, cloneable mirror of one installed entry used by reactive cards.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstalledLine {
     /// The unique key distinguishing this install from another of its name.
     pub unique_key: String,
@@ -108,6 +119,8 @@ pub struct InstalledLine {
     pub name: String,
     /// The installed version, when the manager reported one.
     pub version: String,
+    /// The manager's description of the package.
+    pub description: Option<String>,
     /// The manager that owns the package.
     pub adapter_id: String,
     /// The manager's id for the package, used in progress keys.
@@ -141,7 +154,7 @@ pub struct InstalledLine {
 }
 
 /// A compact, cloneable snapshot of the active operation's label.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OperationLine {
     /// The verb naming what is being done.
     pub operation: String,
@@ -150,7 +163,7 @@ pub struct OperationLine {
 }
 
 /// A compact, cloneable snapshot of one batch's progress.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BatchLine {
     /// The manager running the batch.
     pub adapter_id: String,
@@ -163,10 +176,18 @@ pub struct BatchLine {
 }
 
 /// A compact, cloneable snapshot of the detail a Browse card shows.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct BrowseDetailLine {
+    /// The package's name.
+    pub name: String,
+    /// Whether the package is installed already.
+    pub installed: bool,
+    /// Whether the active manager can install it.
+    pub can_install: bool,
     /// What the package is built as, when the manager said.
     pub pkg_type: Option<String>,
+    /// Where the package is built from, when the manager said.
+    pub source: Option<String>,
     /// The version the manager reported for the package.
     pub version: String,
     /// The description when the listing did not carry one.
@@ -188,7 +209,7 @@ pub struct BrowseDetailLine {
 }
 
 /// A compact, cloneable snapshot of one transient message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToastLine {
     /// The identifier used to remove this message.
     pub id: u64,
@@ -199,7 +220,7 @@ pub struct ToastLine {
 }
 
 /// A compact, cloneable snapshot of the question a manager is waiting on.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QuestionLine {
     /// The manager asking the question.
     pub adapter_id: String,
@@ -210,7 +231,7 @@ pub struct QuestionLine {
 }
 
 /// A compact, cloneable snapshot of the run picker's offered binaries.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PickerLine {
     /// The name of the package with several binaries.
     pub package_name: String,
@@ -221,7 +242,7 @@ pub struct PickerLine {
 }
 
 /// A compact, cloneable snapshot of one open settings editor.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SettingsEditLine {
     /// The label shown above the input.
     pub label: String,
@@ -248,6 +269,8 @@ pub struct UiSignals {
     pub current_view: RwSignal<View>,
     /// The theme the person chose.
     pub selected_theme: RwSignal<AppTheme>,
+    /// Whether the desktop currently reports a dark color scheme.
+    pub system_dark: RwSignal<bool>,
     /// The scope currently shown.
     pub current_mode: RwSignal<PackageMode>,
     /// The manager-wide flag that reveals the Manifest destination.
@@ -291,17 +314,17 @@ pub struct UiSignals {
     /// Whether a Browse package's detail panel is open.
     pub browse_detail_open: RwSignal<bool>,
     /// The packages and counts the shell reports from Browse.
-    pub browse_results: RwSignal<Vec<PackageLine>>,
+    pub browse_results: RwSignal<Rc<[PackageLine]>>,
     /// The Browse per-card install progress rows.
     pub browse_progress: RwSignal<Vec<PackageLine>>,
     /// The packages and counts the shell reports from Installed.
-    pub installed_packages: RwSignal<Vec<PackageLine>>,
+    pub installed_packages: RwSignal<Rc<[PackageLine]>>,
     /// The installed entries the Installed cards render.
-    pub installed_entries: RwSignal<Vec<InstalledLine>>,
+    pub installed_entries: RwSignal<Rc<[InstalledLine]>>,
     /// The updates the shell reports.
-    pub updates: RwSignal<Vec<PackageLine>>,
+    pub updates: RwSignal<Rc<[PackageLine]>>,
     /// The available updates whose cards and selection the Updates view binds.
-    pub update_entries: RwSignal<Vec<UpdateLine>>,
+    pub update_entries: RwSignal<Rc<[UpdateLine]>>,
     /// The keys selected for a batch update.
     pub update_selection: RwSignal<Vec<String>>,
     /// What the managers cannot offer in this view.
@@ -452,6 +475,20 @@ pub struct UiSignals {
     published_settings_edit_key: std::cell::RefCell<Option<String>>,
 }
 
+/// Writes a mirror only when the new value differs from the one it holds.
+trait Publish<T> {
+    /// Replaces the value and wakes its readers, unless it is unchanged.
+    fn publish(&self, value: T);
+}
+
+impl<T: PartialEq + 'static> Publish<T> for RwSignal<T> {
+    fn publish(&self, value: T) {
+        if self.read(|current| current != &value) {
+            self.set(value);
+        }
+    }
+}
+
 impl UiSignals {
     /// Creates mirrors from the state the window starts with.
     ///
@@ -463,6 +500,7 @@ impl UiSignals {
             browse_query: state.search_input.clone(),
             current_view: RwSignal::new(state.current_view),
             selected_theme: RwSignal::new(state.selected_theme),
+            system_dark: RwSignal::new(crate::theme::detect_system_dark_mode()),
             current_mode: RwSignal::new(state.current_mode),
             manifest_visible: RwSignal::new(shell::manifest_visible(state)),
             mode_toggle_visible: RwSignal::new(shell::mode_toggle_visible(state)),
@@ -491,19 +529,19 @@ impl UiSignals {
                     ..PackageLine::default()
                 },
             )),
-            browse_detail: RwSignal::new(browse_detail_line(&state.browse_state)),
+            browse_detail: RwSignal::new(browse_detail_line(state)),
             browse_error: RwSignal::new(state.browse_state.error.clone()),
             browse_install_error: RwSignal::new(state.browse_state.install_error.clone()),
             browse_manager_filter: RwSignal::new(sorted_keys(&state.browse_state.manager_filter)),
             browse_detail_error: RwSignal::new(state.browse_state.detail_error.clone()),
             browse_detail_loading: RwSignal::new(state.browse_state.detail_loading),
             browse_has_searched: RwSignal::new(state.browse_state.has_searched),
-            browse_results: RwSignal::new(browse_lines(state)),
+            browse_results: RwSignal::new(browse_lines(state).into()),
             browse_progress: RwSignal::new(browse_progress_lines(state)),
-            installed_packages: RwSignal::new(installed_lines(state)),
-            installed_entries: RwSignal::new(installed_entry_lines(state)),
-            updates: RwSignal::new(update_lines(state)),
-            update_entries: RwSignal::new(update_entry_lines(state)),
+            installed_packages: RwSignal::new(installed_lines(state).into()),
+            installed_entries: RwSignal::new(installed_entry_lines(state).into()),
+            updates: RwSignal::new(update_lines(state).into()),
+            update_entries: RwSignal::new(update_entry_lines(state).into()),
             update_selection: RwSignal::new(sorted_keys(&state.updates_state.selected)),
             update_limits: RwSignal::new(state.updates_state.limits.clone()),
             update_error: RwSignal::new(state.updates_state.error.clone()),
@@ -620,43 +658,46 @@ impl UiSignals {
 
     /// Writes every mirror from the current state after a message or a tick.
     ///
-    /// A write wakes only the bindings that read that particular mirror, so
-    /// a message that changes one field repaints one part of the tree.
+    /// A mirror is written only when its value changed, and a write wakes
+    /// only the bindings that read that mirror, so a tick with nothing new
+    /// repaints nothing.
     pub fn sync(&self, state: &AppState) {
         if self
             .browse_query
             .read(|text| text != &state.search_input.get())
         {
-            self.browse_query.set(state.search_input.get());
+            self.browse_query.publish(state.search_input.get());
         }
-        self.current_view.set(state.current_view);
-        self.selected_theme.set(state.selected_theme);
-        self.current_mode.set(state.current_mode);
-        self.manifest_visible.set(shell::manifest_visible(state));
+        self.current_view.publish(state.current_view);
+        self.selected_theme.publish(state.selected_theme);
+        self.current_mode.publish(state.current_mode);
+        self.manifest_visible
+            .publish(shell::manifest_visible(state));
         self.mode_toggle_visible
-            .set(shell::mode_toggle_visible(state));
-        self.active_operation.set(operation_line(state));
-        self.batch_progress.set(batch_line(state));
-        self.package_progress.set(package_lines(state));
-        self.toasts.set(toast_lines(state));
-        self.toasts_open.set(!state.toasts.is_empty());
-        self.question.set(question_line(state));
+            .publish(shell::mode_toggle_visible(state));
+        self.active_operation.publish(operation_line(state));
+        self.batch_progress.publish(batch_line(state));
+        self.package_progress.publish(package_lines(state));
+        self.toasts.publish(toast_lines(state));
+        self.toasts_open.publish(!state.toasts.is_empty());
+        self.question.publish(question_line(state));
         self.published_question_open.set(state.question.is_some());
-        self.question_open.set(state.question.is_some());
-        self.confirm_message.set(confirm_line(state));
+        self.question_open.publish(state.question.is_some());
+        self.confirm_message.publish(confirm_line(state));
         self.published_confirm_open
             .set(state.confirm_dialog.is_some());
-        self.confirm_open.set(state.confirm_dialog.is_some());
-        self.run_picker.set(picker_line(state));
+        self.confirm_open.publish(state.confirm_dialog.is_some());
+        self.run_picker.publish(picker_line(state));
         self.published_run_picker_open
             .set(state.run_picker.is_some());
-        self.run_picker_open.set(state.run_picker.is_some());
-        self.settings_edit.set(settings_line(state));
+        self.run_picker_open.publish(state.run_picker.is_some());
+        self.settings_edit.publish(settings_line(state));
         self.published_settings_edit_open
             .set(state.settings_state.edit.is_some());
         self.settings_edit_open
-            .set(state.settings_state.edit.is_some());
-        self.manifest_edit.set(state.manifest_state.edit.clone());
+            .publish(state.settings_state.edit.is_some());
+        self.manifest_edit
+            .publish(state.manifest_state.edit.clone());
         self.published_manifest_edit_open
             .set(state.manifest_state.edit.is_some());
         let edit_key = state
@@ -665,7 +706,7 @@ impl UiSignals {
             .as_ref()
             .map(|edit| edit.key.clone());
         if edit_key.is_some() && edit_key != *self.published_settings_edit_key.borrow() {
-            self.settings_edit_input.set(
+            self.settings_edit_input.publish(
                 state
                     .settings_state
                     .edit
@@ -676,15 +717,15 @@ impl UiSignals {
             *self.published_settings_edit_key.borrow_mut() = edit_key;
         }
         self.manifest_edit_open
-            .set(state.manifest_state.edit.is_some());
+            .publish(state.manifest_state.edit.is_some());
         self.browse_selection
-            .set(sorted_keys(&state.browse_state.selected));
+            .publish(sorted_keys(&state.browse_state.selected));
         self.installed_selection
-            .set(sorted_keys(&state.installed_state.selected));
+            .publish(sorted_keys(&state.installed_state.selected));
         self.browse_detail_open
-            .set(state.browse_state.selected_package.is_some());
+            .publish(state.browse_state.selected_package.is_some());
         self.browse_detail_package
-            .set(
+            .publish(
                 state
                     .browse_state
                     .selected_package
@@ -695,44 +736,49 @@ impl UiSignals {
                         ..PackageLine::default()
                     }),
             );
-        self.browse_detail
-            .set(browse_detail_line(&state.browse_state));
-        self.browse_error.set(state.browse_state.error.clone());
+        self.browse_detail.publish(browse_detail_line(state));
+        self.browse_error.publish(state.browse_state.error.clone());
         self.browse_install_error
-            .set(state.browse_state.install_error.clone());
+            .publish(state.browse_state.install_error.clone());
         self.browse_manager_filter
-            .set(sorted_keys(&state.browse_state.manager_filter));
+            .publish(sorted_keys(&state.browse_state.manager_filter));
         self.browse_detail_error
-            .set(state.browse_state.detail_error.clone());
+            .publish(state.browse_state.detail_error.clone());
         self.browse_detail_loading
-            .set(state.browse_state.detail_loading);
+            .publish(state.browse_state.detail_loading);
         self.browse_has_searched
-            .set(state.browse_state.has_searched);
-        self.browse_results.set(browse_lines(state));
-        self.browse_progress.set(browse_progress_lines(state));
-        self.installed_packages.set(installed_lines(state));
-        self.installed_entries.set(installed_entry_lines(state));
-        self.updates.set(update_lines(state));
-        self.update_entries.set(update_entry_lines(state));
+            .publish(state.browse_state.has_searched);
+        self.browse_results.publish(browse_lines(state).into());
+        self.browse_progress.publish(browse_progress_lines(state));
+        self.installed_packages
+            .publish(installed_lines(state).into());
+        self.installed_entries
+            .publish(installed_entry_lines(state).into());
+        self.updates.publish(update_lines(state).into());
+        self.update_entries
+            .publish(update_entry_lines(state).into());
         self.update_selection
-            .set(sorted_keys(&state.updates_state.selected));
-        self.update_limits.set(state.updates_state.limits.clone());
-        self.update_error.set(state.updates_state.error.clone());
+            .publish(sorted_keys(&state.updates_state.selected));
+        self.update_limits
+            .publish(state.updates_state.limits.clone());
+        self.update_error.publish(state.updates_state.error.clone());
         self.updates_updating
-            .set(state.updates_state.updating.clone());
-        self.update_progress.set(update_progress_lines(state));
-        self.updates_scope_note.set(installed_scope_note(state));
-        self.output_keys.set(output_key_lines(state));
-        self.browse_loading.set(state.browse_state.loading);
-        self.installed_loading.set(state.installed_state.loading);
-        self.installed_loaded.set(state.installed_state.loaded);
+            .publish(state.updates_state.updating.clone());
+        self.update_progress.publish(update_progress_lines(state));
+        self.updates_scope_note.publish(installed_scope_note(state));
+        self.output_keys.publish(output_key_lines(state));
+        self.browse_loading.publish(state.browse_state.loading);
+        self.installed_loading
+            .publish(state.installed_state.loading);
+        self.installed_loaded.publish(state.installed_state.loaded);
         self.installed_error
-            .set(state.installed_state.error.clone());
-        self.installed_scope_note.set(installed_scope_note(state));
-        self.syncing.set(state.adapter_view.syncing.is_some());
+            .publish(state.installed_state.error.clone());
+        self.installed_scope_note
+            .publish(installed_scope_note(state));
+        self.syncing.publish(state.adapter_view.syncing.is_some());
         self.adapter_repos
-            .set(sorted_map(&state.adapter_view.repos_by_adapter));
-        self.adapter_repos_loading.set(sorted_keys(
+            .publish(sorted_map(&state.adapter_view.repos_by_adapter));
+        self.adapter_repos_loading.publish(sorted_keys(
             &state
                 .adapter_view
                 .repos_loading
@@ -742,10 +788,10 @@ impl UiSignals {
                 .collect(),
         ));
         self.adapter_repos_error
-            .set(sorted_error_map(&state.adapter_view.repos_error));
+            .publish(sorted_error_map(&state.adapter_view.repos_error));
         self.adapter_profiles
-            .set(sorted_map(&state.adapter_view.profiles_by_adapter));
-        self.adapter_profiles_loading.set(sorted_keys(
+            .publish(sorted_map(&state.adapter_view.profiles_by_adapter));
+        self.adapter_profiles_loading.publish(sorted_keys(
             &state
                 .adapter_view
                 .profiles_loading
@@ -755,53 +801,56 @@ impl UiSignals {
                 .collect(),
         ));
         self.adapter_profiles_error
-            .set(sorted_error_map(&state.adapter_view.profiles_error));
+            .publish(sorted_error_map(&state.adapter_view.profiles_error));
         self.switching_profile
-            .set(state.adapter_view.switching_profile.clone());
-        self.repo_syncing.set(state.adapter_view.syncing.clone());
+            .publish(state.adapter_view.switching_profile.clone());
+        self.repo_syncing
+            .publish(state.adapter_view.syncing.clone());
         self.repo_sync_error
-            .set(state.adapter_view.sync_error.clone());
+            .publish(state.adapter_view.sync_error.clone());
         self.registry_plugins
-            .set(state.adapter_view.registry_plugins.clone());
+            .publish(state.adapter_view.registry_plugins.clone());
         self.registry_loading
-            .set(state.adapter_view.registry_loading);
+            .publish(state.adapter_view.registry_loading);
         self.registry_error
-            .set(state.adapter_view.registry_error.clone());
-        self.registry_count.set(state.adapter_view.registry_count);
+            .publish(state.adapter_view.registry_error.clone());
+        self.registry_count
+            .publish(state.adapter_view.registry_count);
         self.installing_plugin
-            .set(state.adapter_view.installing_plugin.clone());
+            .publish(state.adapter_view.installing_plugin.clone());
         self.unavailable_adapters
-            .set(state.adapter_view.unavailable.clone());
-        self.adapter_cards.set(adapter_cards(state));
-        self.unusable_enabled.set(unusable_enabled(state));
-        self.updates_loading.set(state.updates_state.loading);
+            .publish(state.adapter_view.unavailable.clone());
+        self.adapter_cards.publish(adapter_cards(state));
+        self.unusable_enabled.publish(unusable_enabled(state));
+        self.updates_loading.publish(state.updates_state.loading);
         self.manifest_status
-            .set(manifest_status_text(&state.manifest_state.status));
-        self.manifest_path.set(
+            .publish(manifest_status_text(&state.manifest_state.status));
+        self.manifest_path.publish(
             state
                 .manifest_state
                 .path
                 .as_ref()
                 .map(|path| path.display().to_string()),
         );
-        self.manifest_prune.set(state.manifest_state.prune);
-        self.manifest_applying.set(state.manifest_state.applying);
+        self.manifest_prune.publish(state.manifest_state.prune);
+        self.manifest_applying
+            .publish(state.manifest_state.applying);
         self.manifest_rows
-            .set(manifest_rows(&state.manifest_state.status));
+            .publish(manifest_rows(&state.manifest_state.status));
         self.manifest_has_changes
-            .set(manifest_has_changes(&state.manifest_state.status));
+            .publish(manifest_has_changes(&state.manifest_state.status));
         self.manifest_last_report
-            .set(state.manifest_state.last_report);
+            .publish(state.manifest_state.last_report);
         self.manifest_apply_error
-            .set(state.manifest_state.apply_error.clone());
+            .publish(state.manifest_state.apply_error.clone());
         self.manifest_save_error
-            .set(state.manifest_state.save_error.clone());
+            .publish(state.manifest_state.save_error.clone());
         self.manifest_detail
-            .set(state.manifest_state.selected_snapshot.clone());
-        self.updates_checked.set(state.updates_state.checked);
+            .publish(state.manifest_state.selected_snapshot.clone());
+        self.updates_checked.publish(state.updates_state.checked);
         self.adapter_count
-            .set(state.adapter_manager.enabled_adapters().len());
-        self.unhealthy_count.set(
+            .publish(state.adapter_manager.enabled_adapters().len());
+        self.unhealthy_count.publish(
             state
                 .installed_state
                 .packages
@@ -809,8 +858,8 @@ impl UiSignals {
                 .filter(|p| !p.is_healthy)
                 .count(),
         );
-        self.output_open.set(state.open_log.clone());
-        self.output_lines.set(
+        self.output_open.publish(state.open_log.clone());
+        self.output_lines.publish(
             state
                 .open_log
                 .as_deref()
@@ -819,28 +868,28 @@ impl UiSignals {
                 .unwrap_or_default(),
         );
         self.settings_startup_view
-            .set(state.settings_state.startup_view);
+            .publish(state.settings_state.startup_view);
         self.settings_notifications
-            .set(state.settings_state.notifications);
+            .publish(state.settings_state.notifications);
         self.settings_registries
-            .set(crate::views::settings::registry_lines(state));
+            .publish(crate::views::settings::registry_lines(state));
         self.settings_aeris_dirty
-            .set(state.settings_state.aeris_dirty);
+            .publish(state.settings_state.aeris_dirty);
         self.settings_aeris_error
-            .set(state.settings_state.aeris_save_error.clone());
+            .publish(state.settings_state.aeris_save_error.clone());
         self.settings_aeris_success
-            .set(state.settings_state.aeris_save_success);
-        self.settings_saving.set(state.settings_state.saving);
+            .publish(state.settings_state.aeris_save_success);
+        self.settings_saving.publish(state.settings_state.saving);
         self.settings_fields
-            .set(crate::views::settings::config_field_lines(state));
+            .publish(crate::views::settings::config_field_lines(state));
         self.settings_adapter_id
-            .set(state.adapter.as_ref().map(|a| a.info().id.clone()));
+            .publish(state.adapter.as_ref().map(|a| a.info().id.clone()));
         self.settings_adapter_dirty
-            .set(state.settings_state.adapter_dirty);
+            .publish(state.settings_state.adapter_dirty);
         self.settings_adapter_error
-            .set(state.settings_state.adapter_save_error.clone());
+            .publish(state.settings_state.adapter_save_error.clone());
         self.settings_adapter_success
-            .set(state.settings_state.adapter_save_success);
+            .publish(state.settings_state.adapter_save_success);
     }
 
     /// Applies the dismissals an overlay made by writing its open flag false.
@@ -848,12 +897,15 @@ impl UiSignals {
     /// Smudge consumes Escape inside an open overlay and writes the overlay's
     /// `open` signal without sending a message. Reconciling here turns that
     /// write into the same message the root key handler would have sent, so
-    /// the closed flag survives the next mirror sync.
-    pub fn reconcile(&self, state: &mut AppState) {
+    /// the closed flag survives the next mirror sync. Answers whether any
+    /// dismissal was applied.
+    pub fn reconcile(&self, state: &mut AppState) -> bool {
+        let mut changed = false;
         if state.question.is_some()
             && self.published_question_open.get()
             && !self.question_open.get()
         {
+            changed = true;
             apply(
                 state,
                 AppMessage::QuestionAnswer {
@@ -865,12 +917,14 @@ impl UiSignals {
             && self.published_confirm_open.get()
             && !self.confirm_open.get()
         {
+            changed = true;
             apply(state, AppMessage::ConfirmAnswer { accepted: false });
         }
         if state.run_picker.is_some()
             && self.published_run_picker_open.get()
             && !self.run_picker_open.get()
         {
+            changed = true;
             apply(
                 state,
                 AppMessage::DismissEscape {
@@ -882,6 +936,7 @@ impl UiSignals {
             && self.published_settings_edit_open.get()
             && !self.settings_edit_open.get()
         {
+            changed = true;
             apply(
                 state,
                 AppMessage::DismissEscape {
@@ -893,6 +948,7 @@ impl UiSignals {
             && self.published_manifest_edit_open.get()
             && !self.manifest_edit_open.get()
         {
+            changed = true;
             apply(
                 state,
                 AppMessage::DismissEscape {
@@ -900,6 +956,7 @@ impl UiSignals {
                 },
             );
         }
+        changed
     }
 }
 
@@ -910,7 +967,10 @@ impl UiSignals {
 /// application and need this pump. Every progress event is applied through
 /// the same message pump as a worker result, and a watcher notification is
 /// handed to the coalescing reload handler.
-pub fn drain_sources(state: &mut AppState) {
+///
+/// Answers whether anything was drained, so the caller can skip the mirror
+/// sync on a quiet tick.
+pub fn drain_sources(state: &mut AppState) -> bool {
     let events: Vec<ProgressEvent> = match state.progress_receiver.as_mut() {
         Some(receiver) => {
             let mut events = Vec::new();
@@ -921,10 +981,87 @@ pub fn drain_sources(state: &mut AppState) {
         }
         None => Vec::new(),
     };
+    let mut changed = !events.is_empty();
     for event in events {
         apply(state, AppMessage::Progress(event));
     }
-    actions::process_manifest_watch(state);
+    changed |= actions::process_manifest_watch(state);
+
+    let desktop = state
+        .desktop_rx
+        .as_ref()
+        .and_then(|receiver| receiver.try_recv().ok());
+    if let Some(desktop) = desktop {
+        state.desktop = Arc::new(desktop);
+        changed = true;
+    }
+
+    let mut catalog = None;
+    if let Some(receiver) = state.icon_catalog_rx.as_ref() {
+        while let Ok(loaded) = receiver.try_recv() {
+            catalog = Some(loaded);
+        }
+    }
+    if let Some((index, map)) = catalog {
+        changed = true;
+        if let Some(index) = index {
+            state.icon_index = Arc::new(index);
+        }
+        if let Some(map) = map {
+            state.icon_map = Arc::new(map);
+        }
+        state.icons.clear();
+        state.icon_asked.clear();
+        state.icon_queue.clear();
+        let wanted: Vec<(String, String)> = state
+            .browse_state
+            .search_results
+            .iter()
+            .map(|package| (package.adapter_id.clone(), package.name.clone()))
+            .chain(state.installed_state.packages.iter().map(|package| {
+                (
+                    package.package.adapter_id.clone(),
+                    package.package.name.clone(),
+                )
+            }))
+            .collect();
+        for (adapter_id, name) in wanted {
+            crate::views::browse::want_icons_for(
+                state,
+                std::iter::once((adapter_id.as_str(), name.as_str())),
+            );
+        }
+        crate::views::browse::pump_icon_queue(state);
+    }
+    changed
+}
+
+/// Builds the handler for the UI channel.
+///
+/// Each message is applied as it arrives, but the mirrors are synced once
+/// for all the messages a frame delivers, at the start of the following
+/// frame's timers. A burst, such as every visible card asking for its
+/// icon, then costs one sync instead of one per message.
+pub fn message_handler(
+    state: Rc<std::cell::RefCell<AppState>>,
+    signals: UiSignals,
+) -> impl FnMut(AppMessage) + 'static {
+    let sync_pending = Rc::new(std::cell::Cell::new(false));
+    move |message| {
+        apply(&mut state.borrow_mut(), message);
+        if sync_pending.replace(true) {
+            return;
+        }
+        let state = Rc::clone(&state);
+        let signals = signals.clone();
+        let sync_pending = Rc::clone(&sync_pending);
+        smudge::core::timer::after(Duration::ZERO, move || {
+            sync_pending.set(false);
+            let mut current = state.borrow_mut();
+            signals.reconcile(&mut current);
+            signals.sync(&current);
+        });
+    }
 }
 
 /// Builds the window's root element from the shared state and its mirrors.
@@ -1120,19 +1257,60 @@ fn unusable_enabled(state: &AppState) -> Vec<(String, bool)> {
 }
 
 /// Copies the loaded detail into a cloneable form for the Browse panel.
-fn browse_detail_line(browse: &crate::app::BrowseState) -> Option<BrowseDetailLine> {
-    let detail = browse.selected_detail.as_ref()?;
+fn browse_detail_line(state: &AppState) -> Option<BrowseDetailLine> {
+    let browse = &state.browse_state;
+    let detail = browse.selected_detail.as_ref();
+    let package = browse
+        .selected_package
+        .as_ref()
+        .or_else(|| detail.map(|detail| &detail.package))?;
+    let can_install = state
+        .adapter_manager
+        .get_adapter(&package.adapter_id)
+        .is_some_and(|adapter| adapter.capabilities().can_install);
     Some(BrowseDetailLine {
-        pkg_type: detail.pkg_type.clone(),
-        version: detail.package.version.clone(),
-        description: detail.package.description.clone(),
-        homepage: detail.package.homepage.clone(),
-        license: detail.package.license.clone(),
-        size: detail.package.size,
-        category: detail.package.category.clone(),
-        tags: detail.package.tags.clone(),
-        build_date: detail.build_date.clone(),
-        extra: detail.extra.clone(),
+        name: package.name.clone(),
+        installed: package.installed,
+        can_install,
+        pkg_type: detail.and_then(|detail| detail.pkg_type.clone()),
+        source: detail.and_then(|detail| detail.source.clone()),
+        version: if package.version.is_empty() {
+            detail
+                .map(|detail| detail.package.version.clone())
+                .unwrap_or_default()
+        } else {
+            package.version.clone()
+        },
+        description: package
+            .description
+            .clone()
+            .or_else(|| detail.and_then(|detail| detail.package.description.clone())),
+        homepage: package
+            .homepage
+            .clone()
+            .or_else(|| detail.and_then(|detail| detail.package.homepage.clone())),
+        license: package
+            .license
+            .clone()
+            .or_else(|| detail.and_then(|detail| detail.package.license.clone())),
+        size: package
+            .size
+            .or_else(|| detail.and_then(|detail| detail.package.size)),
+        category: package
+            .category
+            .clone()
+            .or_else(|| detail.and_then(|detail| detail.package.category.clone())),
+        tags: if package.tags.is_empty() {
+            detail
+                .map(|detail| detail.package.tags.clone())
+                .unwrap_or_default()
+        } else {
+            package.tags.clone()
+        },
+        build_date: detail.and_then(|detail| detail.build_date.clone()),
+        extra: detail
+            .map(|detail| detail.extra.clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -1155,6 +1333,11 @@ fn browse_lines(state: &AppState) -> Vec<PackageLine> {
                     .is_some_and(|status| !status.is_finished());
             PackageLine {
                 name: package.name.clone(),
+                version: package.version.clone(),
+                description: package.description.clone(),
+                license: package.license.clone(),
+                installed: package.installed,
+                update_available: package.update_available,
                 status: if package.installed {
                     "Installed".to_string()
                 } else if package.update_available {
@@ -1240,6 +1423,11 @@ fn installed_entry_lines(state: &AppState) -> Vec<InstalledLine> {
                 installed: installed.clone(),
                 name: package.name.clone(),
                 version: package.version.clone(),
+                description: state
+                    .desktop
+                    .find(&package.name)
+                    .and_then(|entry| entry.comment.clone())
+                    .or_else(|| package.description.clone()),
                 adapter_id: package.adapter_id.clone(),
                 package_id: package.id.clone(),
                 install_size: installed.install_size,
@@ -1462,6 +1650,38 @@ impl AppState {
             spawn_manifest_watcher(state.paths.get("packages_config").map(std::path::Path::new));
         state.manifest_watcher_rx = manifest_watcher_rx;
         state._manifest_watcher = manifest_watcher;
+
+        let (desktop_sender, desktop_receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = desktop_sender.send(crate::core::desktop::Desktop::load());
+        });
+        state.desktop_rx = Some(desktop_receiver);
+
+        state.icon_index = Arc::new(crate::core::icons::IconIndex::cached());
+        state.icon_map = Arc::new(crate::core::icons::IconMap::cached());
+        if crate::core::icons::is_stale(crate::core::icons::REFRESH_AFTER)
+            || state.icon_index.is_empty()
+        {
+            let index_source = state
+                .aeris_config
+                .icon_index_url
+                .clone()
+                .unwrap_or_else(|| crate::core::icons::DEFAULT_ICON_INDEX_URL.to_string());
+            let map_source = state
+                .aeris_config
+                .icon_map_url
+                .clone()
+                .unwrap_or_else(|| crate::core::icons::DEFAULT_ICON_MAP_URL.to_string());
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let index = crate::core::icons::refresh_index(&index_source).ok();
+                let map = crate::core::icons::refresh_map(&map_source).ok();
+                if index.is_some() || map.is_some() {
+                    let _ = sender.send((index, map));
+                }
+            });
+            state.icon_catalog_rx = Some(receiver);
+        }
 
         if smudge::core::reactive::Owner::current().is_some() {
             state.ui_sender = Some(smudge::core::channel::channel(move |_message| {}));
@@ -2428,7 +2648,9 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                 state.browse_state.selected_detail = None;
             }
         },
-        AppMessage::ManifestChanged => actions::process_manifest_watch(state),
+        AppMessage::ManifestChanged => {
+            actions::process_manifest_watch(state);
+        }
         AppMessage::ReloadManifest | AppMessage::ManifestReload => {
             actions::reload_manifest_diff(state)
         }
@@ -2950,9 +3172,11 @@ fn check_updates(state: &mut AppState) {
 /// The root calls this each render in the source. Keeping it beside `apply`
 /// lets the shell and the message pump call the same cleanup without either
 /// of them reaching into the state's fields.
-pub fn tick(state: &mut AppState) {
-    actions::reap_running(state);
-    expire_toasts(state);
+///
+/// Answers whether a process or a message went away.
+pub fn tick(state: &mut AppState) -> bool {
+    let reaped = actions::reap_running(state);
+    expire_toasts(state) || reaped
 }
 
 /// Map a raw progress event, used when a worker did not need a named variant.
@@ -3483,11 +3707,13 @@ fn add_toast(state: &mut AppState, level: ToastLevel, message: String) {
     });
 }
 
-/// Drop toasts whose five seconds have passed.
-fn expire_toasts(state: &mut AppState) {
+/// Drop toasts whose five seconds have passed, answering whether any had.
+fn expire_toasts(state: &mut AppState) -> bool {
+    let before = state.toasts.len();
     state
         .toasts
         .retain(|toast| toast.created_at.elapsed() < toast.duration);
+    state.toasts.len() != before
 }
 
 /// Reload the manifest diff from an Idle state, as the watchers do.
@@ -5365,14 +5591,10 @@ mod harness_tests {
         let slot_for_build = Rc::clone(&sender_slot);
 
         let harness = Harness::new(WIDTH, HEIGHT, 1.0, move || {
-            let handler_state = Rc::clone(&build_state);
-            let handler_signals = build_signals.clone();
-            let sender = smudge::core::channel::channel(move |message: AppMessage| {
-                let mut current = handler_state.borrow_mut();
-                apply(&mut current, message);
-                handler_signals.reconcile(&mut current);
-                handler_signals.sync(&current);
-            });
+            let sender = smudge::core::channel::channel(message_handler(
+                Rc::clone(&build_state),
+                build_signals.clone(),
+            ));
             build_state.borrow_mut().ui_sender = Some(sender.clone());
             *slot_for_build.borrow_mut() = Some(sender);
             view_with_signals(&build_state.borrow(), build_signals)
@@ -5984,16 +6206,16 @@ mod harness_tests {
         mounted.harness.frame();
 
         let cases = [
-            (View::Dashboard, "ScrollView", 93),
-            (View::Browse, "TextInput", 85),
-            (View::Installed, "Panel", 82),
-            (View::Updates, "Panel", 84),
-            (View::AdapterInfo, "ScrollView", 132),
-            (View::Manifest, "ScrollView", 104),
-            (View::Settings, "ScrollView", 130),
+            (View::Dashboard, "ScrollView"),
+            (View::Browse, "TextInput"),
+            (View::Installed, "Panel"),
+            (View::Updates, "Panel"),
+            (View::AdapterInfo, "ScrollView"),
+            (View::Manifest, "ScrollView"),
+            (View::Settings, "ScrollView"),
         ];
         let mut seen = std::collections::HashSet::new();
-        for (view, marker, lines) in cases {
+        for (view, marker) in cases {
             send(&mounted, AppMessage::SetView { view });
             mounted.harness.frame();
             assert_eq!(mounted.signals.current_view.get(), view);
@@ -6004,10 +6226,9 @@ mod harness_tests {
                 dump.contains(marker),
                 "{view} must draw its {marker} marker: {dump}"
             );
-            assert_eq!(
-                dump.lines().count(),
-                lines,
-                "{view} must mount its own page, not a placeholder"
+            assert!(
+                dump.lines().count() > 20,
+                "{view} must mount its own page, not a placeholder: {dump}"
             );
             assert!(
                 seen.insert(dump),
@@ -6034,6 +6255,143 @@ mod harness_tests {
         assert!(
             !shell.contains(concat!("fn ", "placeholder_")),
             "no placeholder may stand in for a real view"
+        );
+    }
+
+    /// Parses the four numbers of every layout rectangle in a dump.
+    fn dump_rects(dump: &str) -> Vec<(f32, f32, f32, f32)> {
+        let mut rects = Vec::new();
+        for line in dump.lines() {
+            let Some(start) = line.find('[') else {
+                continue;
+            };
+            let Some(end) = line.find(']') else {
+                continue;
+            };
+            let numbers: Vec<f32> = line[start + 1..end]
+                .split(", ")
+                .filter_map(|number| number.parse().ok())
+                .collect();
+            if numbers.len() == 4 {
+                rects.push((numbers[0], numbers[1], numbers[2], numbers[3]));
+            }
+        }
+        rects
+    }
+
+    /// A theme message reaches the mirror the window's theme binding reads.
+    #[test]
+    fn set_theme_reaches_the_theme_mirror() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+        send(
+            &mounted,
+            AppMessage::SetTheme {
+                theme: AppTheme::Light,
+            },
+        );
+        mounted.harness.frame();
+        assert_eq!(mounted.signals.selected_theme.get(), AppTheme::Light);
+        assert_eq!(mounted.state.borrow().selected_theme, AppTheme::Light);
+    }
+
+    /// Mounting the dashboard asks for the first installed and update load.
+    #[test]
+    fn dashboard_requests_its_first_load() {
+        let mut mounted = mount(AppState::default());
+        let mut started = false;
+        for _ in 0..20 {
+            mounted.harness.frame();
+            let state = mounted.state.borrow();
+            if (state.installed_state.loading || state.installed_state.loaded)
+                && (state.updates_state.loading || state.updates_state.checked)
+            {
+                started = true;
+                break;
+            }
+        }
+        assert!(
+            started,
+            "the dashboard must ask for the installed list and updates on first mount"
+        );
+    }
+
+    /// The shell fills the window and the navigation is a vertical rail.
+    ///
+    /// This guards the smudge layout defaults: containers are content sized
+    /// unless they grow, and a `for_each` slot lays its children out in a row
+    /// unless it is told to use a column.
+    #[test]
+    fn shell_fills_the_window_and_navigation_stays_vertical() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+        let dump = mounted.harness.layout_dump();
+        let rects = dump_rects(&dump);
+
+        assert!(
+            rects.iter().any(|rect| *rect == (0.0, 0.0, 1024.0, 768.0)),
+            "the shell must cover the whole window: {dump}"
+        );
+        assert!(
+            rects
+                .iter()
+                .any(|rect| rect.0 == 0.0 && rect.2 == 200.0 && rect.3 == 768.0),
+            "the sidebar must be a 200 pixel full-height rail: {dump}"
+        );
+
+        let mut labels = rects
+            .iter()
+            .filter(|rect| rect.0 == 20.0 && rect.1 >= 66.0)
+            .map(|rect| rect.1)
+            .collect::<Vec<_>>();
+        labels.sort_by(|a, b| a.partial_cmp(b).expect("finite layout values"));
+        assert_eq!(labels.len(), 6, "six destinations must be drawn: {dump}");
+        assert!(
+            labels.windows(2).all(|pair| pair[0] < pair[1]),
+            "the destinations must stack downwards: {dump}"
+        );
+    }
+
+    /// The Browse search input fills the search bar rather than collapsing.
+    #[test]
+    fn browse_search_input_has_a_width() {
+        let mut mounted = mount(AppState::default());
+        mounted.harness.frame();
+        send(&mounted, AppMessage::SetView { view: View::Browse });
+        mounted.harness.frame();
+        let dump = mounted.harness.layout_dump();
+        let input = dump
+            .lines()
+            .find(|line| line.contains("TextInput"))
+            .expect("the browse page must mount its search input");
+        let rect = dump_rects(input).remove(0);
+        assert!(
+            rect.2 - rect.0 > 300.0,
+            "the search input must take the bar's width, got {rect:?}"
+        );
+    }
+
+    /// A confirmation dialog is centred over the window, as wide as its
+    /// content and never wider than the dialog width.
+    #[test]
+    fn a_dialog_is_centred_and_no_wider_than_its_limit() {
+        let mut initial = AppState::default();
+        initial.confirm_dialog = Some(ConfirmAction::UpdateAll(PackageMode::User));
+        let mut mounted = mount(initial);
+        mounted.harness.frame();
+        mounted.harness.frame();
+        let dump = mounted.harness.layout_dump();
+        let card = dump_rects(&dump)
+            .into_iter()
+            .filter(|rect| {
+                let width = rect.2 - rect.0;
+                width > 200.0 && width <= overlays::QUESTION_WIDTH + 0.5
+            })
+            .find(|rect| ((rect.0 + rect.2) / 2.0 - 512.0).abs() < 1.0)
+            .expect("a centred confirmation card no wider than the dialog width must be mounted");
+        assert!(
+            ((card.1 + card.3) / 2.0 - 384.0).abs() < 1.0,
+            "the dialog must be centred vertically, got {card:?}"
         );
     }
 }

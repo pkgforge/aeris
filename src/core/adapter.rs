@@ -149,7 +149,7 @@ pub enum AdapterError {
 pub type Result<T> = std::result::Result<T, AdapterError>;
 
 /// What an adapter says about itself.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AdapterInfo {
     /// The manager's unique identifier.
     pub id: AdapterId,
