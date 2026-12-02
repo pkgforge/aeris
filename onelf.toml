@@ -16,9 +16,8 @@ homepage = "https://github.com/pkgforge/aeris"
 
 [compression]
 level = 22
+payload = "stipple"
 
 [bundle]
 strip = true
 scan-dlopen = true
-vulkan = true
-include = ["libvulkan.so.1", "libvulkan_lvp.so"]
