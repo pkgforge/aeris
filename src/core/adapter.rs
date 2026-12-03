@@ -37,8 +37,6 @@ pub enum ProgressEvent {
         package_id: String,
         /// The manager's name for the stage.
         phase: String,
-        /// How far through the stage the manager is, from 0 to 100.
-        progress_percent: f32,
     },
     /// One line as the manager wrote it, kept whole for the output log.
     /// [`ProgressEvent::Phase`] carries the shortened form shown on a card.
@@ -80,17 +78,6 @@ pub enum ProgressEvent {
         /// What the manager said about the failure.
         error: String,
     },
-    /// Progress across all the packages of one batch.
-    BatchProgress {
-        /// The manager running the batch.
-        adapter_id: AdapterId,
-        /// How many packages are done.
-        completed: u32,
-        /// How many packages the batch holds.
-        total: u32,
-        /// How many of the completed packages failed.
-        failed: u32,
-    },
 }
 
 /// Tells one manager's package from another's of the same name.
@@ -116,18 +103,12 @@ pub fn manager_progress_key(adapter_id: &str) -> String {
 /// Why an adapter could not carry out an operation.
 #[derive(Debug, thiserror::Error)]
 pub enum AdapterError {
-    /// No adapter with the requested id is registered.
-    #[error("Adapter not found: {0}")]
-    NotFound(String),
     /// The adapter has no package with the requested id.
     #[error("Package not found: {0}")]
     PackageNotFound(String),
     /// The manager refused for lack of rights; its own words are kept.
     #[error("{0}")]
     PermissionDenied(String),
-    /// A request to a remote source failed.
-    #[error("Network error: {0}")]
-    NetworkError(String),
     /// The manager's output could not be read in the expected form.
     #[error("Parse error: {0}")]
     ParseError(String),
@@ -173,21 +154,6 @@ pub struct AdapterInfo {
     pub description: String,
     /// An icon name or path for the manager, when it has one.
     pub icon: Option<String>,
-}
-
-/// The outcome of asking an adapter whether it is working.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct HealthStatus {
-    /// Whether the manager answered and its state looks sound.
-    pub healthy: bool,
-    /// What the manager said about its state.
-    pub message: String,
-    /// How many packages it holds, when it reports that.
-    pub package_count: Option<u64>,
-    /// How many repositories it holds, when it reports that.
-    pub repo_count: Option<u32>,
-    /// How much space its cache takes, when it reports that.
-    pub cache_size: Option<u64>,
 }
 
 /// The operations a package manager adapter can be asked to perform.
@@ -264,11 +230,6 @@ pub trait Adapter: Send + Sync {
         Err(AdapterError::NotSupported)
     }
 
-    /// The profile the manager is currently using.
-    async fn active_profile(&self) -> Result<Profile> {
-        Err(AdapterError::NotSupported)
-    }
-
     /// Change the manager's active profile.
     async fn switch_profile(&self, _profile_id: &str) -> Result<()> {
         Err(AdapterError::NotSupported)
@@ -276,16 +237,6 @@ pub trait Adapter: Send + Sync {
 
     /// List the repositories the manager reads packages from.
     async fn list_repositories(&self) -> Result<Vec<Repository>> {
-        Err(AdapterError::NotSupported)
-    }
-
-    /// Add a repository to the manager.
-    async fn add_repository(&self, _repo: &Repository) -> Result<()> {
-        Err(AdapterError::NotSupported)
-    }
-
-    /// Remove a repository by name.
-    async fn remove_repository(&self, _repo_name: &str) -> Result<()> {
         Err(AdapterError::NotSupported)
     }
 
@@ -309,11 +260,6 @@ pub trait Adapter: Send + Sync {
         None
     }
 
-    /// The settings currently stored for the manager.
-    async fn get_config(&self) -> Result<AdapterConfig> {
-        Err(AdapterError::NotSupported)
-    }
-
     /// Replace the settings stored for the manager.
     async fn set_config(&self, _config: &AdapterConfig) -> Result<()> {
         Err(AdapterError::NotSupported)
@@ -322,16 +268,6 @@ pub trait Adapter: Send + Sync {
     /// Replace the settings for one scope, falling back to the general write.
     async fn set_config_for_mode(&self, config: &AdapterConfig, _mode: PackageMode) -> Result<()> {
         self.set_config(config).await
-    }
-
-    /// Run an installed package with the given arguments.
-    async fn run_package(&self, _package: &Package, _args: &[String]) -> Result<()> {
-        Err(AdapterError::NotSupported)
-    }
-
-    /// Ask the manager whether it is working and what it holds.
-    async fn health_check(&self) -> Result<HealthStatus> {
-        Ok(HealthStatus::default())
     }
 
     /// Where this manager keeps the files a frontend may read or edit, keyed
@@ -398,20 +334,12 @@ mod tests {
         #[test]
         fn every_adapter_error_has_its_exact_display_text() {
             assert_eq!(
-                AdapterError::NotFound("soar".into()).to_string(),
-                "Adapter not found: soar"
-            );
-            assert_eq!(
                 AdapterError::PackageNotFound("neofetch".into()).to_string(),
                 "Package not found: neofetch"
             );
             assert_eq!(
                 AdapterError::PermissionDenied("not allowed".into()).to_string(),
                 "not allowed"
-            );
-            assert_eq!(
-                AdapterError::NetworkError("offline".into()).to_string(),
-                "Network error: offline"
             );
             assert_eq!(
                 AdapterError::ParseError("bad line".into()).to_string(),
@@ -447,7 +375,7 @@ mod tests {
         //! The trait's declared method set is pinned against drift.
 
         /// The 28 methods in the order the trait declares them.
-        const METHODS: [&str; 28] = [
+        const METHODS: [&str; 22] = [
             "info",
             "capabilities",
             "search",
@@ -460,19 +388,13 @@ mod tests {
             "list_updates",
             "sync",
             "list_profiles",
-            "active_profile",
             "switch_profile",
             "list_repositories",
-            "add_repository",
-            "remove_repository",
             "set_repo_enabled",
             "config_schema",
             "initial_config",
-            "get_config",
             "set_config",
             "set_config_for_mode",
-            "run_package",
-            "health_check",
             "paths",
             "declarative_diff",
             "declarative_apply",

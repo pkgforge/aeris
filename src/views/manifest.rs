@@ -361,15 +361,6 @@ pub enum ManifestSection {
     NotFound,
 }
 
-/// A plain snapshot of one manifest status, for the status banner.
-#[derive(Debug, Clone)]
-pub struct ManifestStatusLine {
-    /// The short label shown in the banner.
-    pub text: String,
-    /// Whether the banner reports a problem.
-    pub error: bool,
-}
-
 /// Copies the diff groups into reactive rows with their section labels.
 ///
 /// Invalid-profile annotations follow the package name, including a name
@@ -426,33 +417,15 @@ pub fn base_name(name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
-/// Copies a status into the banner text the page shows.
-pub fn manifest_status_line(status: &ManifestStatus) -> ManifestStatusLine {
+/// Writes a status as the short banner text the page shows.
+pub fn manifest_status_text(status: &ManifestStatus) -> String {
     match status {
-        ManifestStatus::Idle => ManifestStatusLine {
-            text: "Idle".into(),
-            error: false,
-        },
-        ManifestStatus::Loading => ManifestStatusLine {
-            text: "Loading".into(),
-            error: false,
-        },
-        ManifestStatus::FileMissing => ManifestStatusLine {
-            text: "Manifest file is missing".into(),
-            error: true,
-        },
-        ManifestStatus::ParseError(error) => ManifestStatusLine {
-            text: format!("Parse error: {error}"),
-            error: true,
-        },
-        ManifestStatus::Loaded(_) => ManifestStatusLine {
-            text: "Loaded".into(),
-            error: false,
-        },
-        ManifestStatus::Failed(error) => ManifestStatusLine {
-            text: format!("Failed: {error}"),
-            error: true,
-        },
+        ManifestStatus::Idle => "Idle".into(),
+        ManifestStatus::Loading => "Loading".into(),
+        ManifestStatus::FileMissing => "Manifest file is missing".into(),
+        ManifestStatus::ParseError(error) => format!("Parse error: {error}"),
+        ManifestStatus::Loaded(_) => "Loaded".into(),
+        ManifestStatus::Failed(error) => format!("Failed: {error}"),
     }
 }
 
@@ -2152,38 +2125,36 @@ mod render_tests {
 }
 
 #[cfg(test)]
-/// Tests for the status banner text and error classification.
+/// Tests for the status banner text.
 mod status_tests {
-    use super::{ManifestStatus, manifest_status_line};
+    use super::{ManifestStatus, manifest_status_text};
 
     /// A missing manifest names its exact error string.
     #[test]
     fn a_missing_manifest_uses_the_exact_error_string() {
-        let line = manifest_status_line(&ManifestStatus::FileMissing);
-        assert_eq!(line.text, "Manifest file is missing");
-        assert!(line.error);
+        assert_eq!(
+            manifest_status_text(&ManifestStatus::FileMissing),
+            "Manifest file is missing"
+        );
     }
 
     /// A parse error keeps the manager's message after the banner prefix.
     #[test]
     fn a_parse_error_keeps_its_reason() {
-        let line = manifest_status_line(&ManifestStatus::ParseError("bad TOML".into()));
-        assert_eq!(line.text, "Parse error: bad TOML");
-        assert!(line.error);
+        assert_eq!(
+            manifest_status_text(&ManifestStatus::ParseError("bad TOML".into())),
+            "Parse error: bad TOML"
+        );
     }
 
-    /// The other statuses stay short and are not errors.
+    /// The other statuses stay short.
     #[test]
-    fn idle_loading_and_loaded_banners_are_not_errors() {
-        assert_eq!(manifest_status_line(&ManifestStatus::Idle).text, "Idle");
+    fn idle_loading_and_loaded_banners_are_short() {
+        assert_eq!(manifest_status_text(&ManifestStatus::Idle), "Idle");
+        assert_eq!(manifest_status_text(&ManifestStatus::Loading), "Loading");
         assert_eq!(
-            manifest_status_line(&ManifestStatus::Loading).text,
-            "Loading"
-        );
-        assert_eq!(
-            manifest_status_line(&ManifestStatus::Loaded(Default::default())).text,
+            manifest_status_text(&ManifestStatus::Loaded(Default::default())),
             "Loaded"
         );
-        assert!(!manifest_status_line(&ManifestStatus::Idle).error);
     }
 }

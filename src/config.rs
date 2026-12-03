@@ -48,16 +48,6 @@ pub enum View {
     Settings,
 }
 
-impl View {
-    /// The destinations that may be chosen as the startup view.
-    pub const ALL: [View; 4] = [
-        View::Dashboard,
-        View::Browse,
-        View::Installed,
-        View::Updates,
-    ];
-}
-
 /// The choices the user has saved on disk.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AerisConfig {
@@ -173,14 +163,6 @@ impl AerisConfig {
             .get(adapter_id)
             .and_then(|settings| settings.get(key))
             .map(|s| s.as_str())
-    }
-
-    /// Store one setting value for one adapter.
-    pub fn set_adapter_setting(&mut self, adapter_id: &str, key: &str, value: &str) {
-        self.adapters
-            .entry(adapter_id.to_string())
-            .or_default()
-            .insert(key.to_string(), value.to_string());
     }
 
     /// Resolve the saved theme name, defaulting to the system preference.

@@ -32,9 +32,10 @@ impl SettingsState {
     /// Only aeris-managed fields take a saved value. Every other field starts
     /// with no override, so a manager's own value is shown read-only until
     /// the person types one. The manager's current configuration is kept
-    /// apart from the edit state for the same reason.
-    pub fn load(aeris_config: &AerisConfig, adapter: &dyn Adapter) -> Self {
-        let schema = adapter.config_schema();
+    /// apart from the edit state for the same reason. Without a manager the
+    /// saved aeris choices still load and the manager section stays empty.
+    pub fn load(aeris_config: &AerisConfig, adapter: Option<&dyn Adapter>) -> Self {
+        let schema = adapter.and_then(|adapter| adapter.config_schema());
         let mut adapter_settings = HashMap::new();
 
         if let Some(ref schema) = schema {
@@ -58,7 +59,9 @@ impl SettingsState {
             aeris_save_error: None,
             aeris_save_success: false,
             adapter_schema: schema,
-            current_config: adapter.initial_config().unwrap_or_default(),
+            current_config: adapter
+                .and_then(|adapter| adapter.initial_config())
+                .unwrap_or_default(),
             adapter_config: crate::core::config::AdapterConfig::default(),
             adapter_config_original: crate::core::config::AdapterConfig::default(),
             adapter_settings,
@@ -1551,7 +1554,7 @@ mod tests {
     /// the aeris overrides, not the manager's current configuration.
     #[test]
     fn aeris_managed_fields_use_only_aeris_overrides() {
-        use crate::core::config::{AdapterConfig, ConfigSchema, ConfigValue};
+        use crate::core::config::{ConfigSchema, ConfigValue};
 
         let mut state = AppState::default();
         state.settings_state.adapter_schema = Some(ConfigSchema {
@@ -1645,8 +1648,14 @@ mod tests {
         }
 
         let mut config = AerisConfig::default();
-        config.set_adapter_setting("soar", "cache_dir", "/saved/cache");
-        config.set_adapter_setting("soar", "threads", "9");
+        config.adapters.insert(
+            "soar".into(),
+            [
+                ("cache_dir".to_string(), "/saved/cache".to_string()),
+                ("threads".to_string(), "9".to_string()),
+            ]
+            .into(),
+        );
         let schema = ConfigSchema {
             adapter_id: "soar".into(),
             fields: vec![
@@ -1675,7 +1684,7 @@ mod tests {
             schema,
             current,
         };
-        let loaded = SettingsState::load(&config, &adapter);
+        let loaded = SettingsState::load(&config, Some(&adapter));
         assert_eq!(
             loaded.adapter_settings.get("cache_dir").map(String::as_str),
             Some("/saved/cache")
@@ -1687,6 +1696,27 @@ mod tests {
             Some(&ConfigValue::Integer(4))
         );
         assert!(loaded.edit.is_none());
+    }
+
+    /// Without a manager the saved aeris choices still reach the page.
+    #[test]
+    fn saved_choices_load_without_a_manager() {
+        let config = AerisConfig {
+            theme: Some("dark".into()),
+            notifications: Some(false),
+            registries: vec![crate::core::registry::Source::Url(
+                "https://example.invalid/r.toml".into(),
+            )],
+            ..AerisConfig::default()
+        };
+        let loaded = SettingsState::load(&config, None);
+        assert_eq!(loaded.selected_theme, AppTheme::Dark);
+        assert!(!loaded.notifications);
+        assert!(matches!(
+            loaded.registries.as_slice(),
+            [crate::core::registry::Source::Url(url)] if url == "https://example.invalid/r.toml"
+        ));
+        assert!(loaded.adapter_schema.is_none());
     }
 
     /// The page and its mirrors can be built without a running window.

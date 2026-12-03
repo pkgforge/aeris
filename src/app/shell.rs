@@ -212,57 +212,13 @@ fn sidebar(state: &AppState, signals: &UiSignals) -> impl IntoElement {
 
 /// Builds the header beside the navigation rail.
 ///
-/// It names the current destination, shows what work is in flight, reports a
-/// batch's progress, offers the scope switch when it applies, and ends with
-/// the window controls.
+/// It names the current destination, offers the scope switch when it
+/// applies, and ends with the window controls.
 fn header(state: &AppState, signals: &UiSignals) -> impl IntoElement {
     let mut trailing = row().align_items(Align::Center).gap(Size {
         width: spacing::MD,
         height: spacing::MD,
     });
-
-    let operation = signals.active_operation.clone();
-    let operation_for_build = operation.clone();
-    trailing = trailing.child(shown(
-        move || operation.get().is_some(),
-        move || {
-            let operation = operation_for_build.clone();
-            header_pill(
-                label(move || {
-                    operation
-                        .get()
-                        .map(|line| format!("{}: {}", line.operation, line.status))
-                        .unwrap_or_default()
-                })
-                .text_size(font_size::CAPTION),
-                ColorToken("warning_faint"),
-            )
-        },
-    ));
-
-    let batch = signals.batch_progress.clone();
-    let batch_for_build = batch.clone();
-    trailing = trailing.child(shown(
-        move || batch.get().is_some(),
-        move || {
-            let batch = batch_for_build.clone();
-            let text = label(move || {
-                batch
-                    .get()
-                    .map(|line| {
-                        batch_progress_text(
-                            &line.adapter_id,
-                            line.completed,
-                            line.total,
-                            line.failed,
-                        )
-                    })
-                    .unwrap_or_default()
-            })
-            .text_size(font_size::CAPTION);
-            header_pill(text, ColorToken("primary_faint"))
-        },
-    ));
 
     let toggle = signals.mode_toggle_visible.clone();
     let mode = signals.current_mode.clone();
@@ -313,18 +269,6 @@ fn header(state: &AppState, signals: &UiSignals) -> impl IntoElement {
         )
         .child(trailing)
         .on_pointer_down(|_| crate::views::titlebar::start_move())
-}
-
-/// Wraps a header status line in a rounded pill tinted with `tint`.
-fn header_pill(text: impl IntoElement, tint: ColorToken) -> impl IntoElement {
-    row()
-        .padding_xy(Size {
-            width: spacing::MD,
-            height: spacing::XXS,
-        })
-        .corner_radius(radius::FULL)
-        .background(tint)
-        .child(text)
 }
 
 /// Builds the page area for the destination currently selected.
@@ -436,15 +380,6 @@ fn nav_items(manifest_visible: bool) -> Vec<(View, &'static str)> {
     items
 }
 
-/// Writes one batch's counts in the words the header uses.
-fn batch_progress_text(adapter_id: &str, completed: u32, total: u32, failed: u32) -> String {
-    if failed > 0 {
-        format!("{adapter_id} batch: {completed}/{total} ({failed} failed)")
-    } else {
-        format!("{adapter_id} batch: {completed}/{total}")
-    }
-}
-
 /// Tests whether any registered adapter declares a capability.
 fn any_capability(manager: &AdapterManager, accepts: impl Fn(&Capabilities) -> bool) -> bool {
     manager
@@ -475,22 +410,6 @@ pub struct KeyContext {
     pub installed_selection: bool,
     /// Whether a browse detail panel is open.
     pub browse_detail: bool,
-}
-
-impl KeyContext {
-    /// Reads the flags from the state the shell was built with.
-    pub fn from_state(state: &AppState) -> Self {
-        Self {
-            question: state.question.is_some(),
-            settings_edit: state.settings_state.edit.is_some(),
-            manifest_edit: state.manifest_state.edit.is_some(),
-            run_picker: state.run_picker.is_some(),
-            confirm: state.confirm_dialog.is_some(),
-            browse_selection: !state.browse_state.selected.is_empty(),
-            installed_selection: !state.installed_state.selected.is_empty(),
-            browse_detail: state.browse_state.selected_package.is_some(),
-        }
-    }
 }
 
 /// The decision a root key handler makes for one key press.
@@ -796,21 +715,6 @@ mod tests {
 
         context.question = false;
         assert_eq!(enter_action(&context), KeyAction::Confirm);
-    }
-
-    /// The key snapshot reads each overlay and selection from the state.
-    #[test]
-    fn key_context_reads_the_state_flags() {
-        let state = AppState::default();
-        let context = KeyContext::from_state(&state);
-        assert!(!context.question);
-        assert!(!context.settings_edit);
-        assert!(!context.manifest_edit);
-        assert!(!context.run_picker);
-        assert!(!context.confirm);
-        assert!(!context.browse_selection);
-        assert!(!context.installed_selection);
-        assert!(!context.browse_detail);
     }
 
     /// Every destination in the dispatch mounts a real page.

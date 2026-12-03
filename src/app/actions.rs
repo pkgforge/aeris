@@ -14,12 +14,11 @@ use std::time::{Duration, Instant};
 
 use smudge::core::channel::{Closed, UiSender};
 use smudge::core::reactive::Get;
-use smudge::core::timer::{TimerHandle, after_cancellable};
+use smudge::core::timer::after_cancellable;
 
 use crate::adapters::command::CommandAdapter;
 use crate::adapters::command::adapter::capabilities_from;
 use crate::adapters::command::manifest as command_manifest;
-use crate::config::AerisConfig;
 use crate::core::adapter::{Adapter, AdapterInfo, package_key, progress_key};
 use crate::core::adapter_manager::AdapterManager;
 use crate::core::config::{ConfigFieldType, ConfigValue};
@@ -46,8 +45,8 @@ use crate::views::manifest::{
 };
 
 use super::{
-    AppMessage, AppState, AppTheme, ConfirmAction, OperationStatus, RepoInfo, RunPicker,
-    RunningProcess, SOAR_ID, SettingsEdit, SettingsEditScope, Toast, ToastLevel, View,
+    AppMessage, AppState, AppTheme, ConfirmAction, OperationStatus, RepoInfo, RunPicker, SOAR_ID,
+    SettingsEdit, SettingsEditScope, Toast, ToastLevel, View,
     state::{
         MANIFEST_RELOAD_COALESCE_MS, SEARCH_DEBOUNCE, SEARCH_RESULT_LIMIT, SELF_WRITE_DEBOUNCE,
     },
@@ -1081,54 +1080,6 @@ pub fn open_settings_edit(
         input: initial,
     });
     state.pending_settings_edit_focus = true;
-}
-
-/// Applies one value to the named field without opening an editor.
-///
-/// A Select option or a path from the native picker reaches this path, so a
-/// value chosen outside the text modal follows the same override rules as a
-/// typed value.
-pub fn apply_settings_edit_for(state: &mut AppState, key: &str, raw: String) {
-    let field_type = state
-        .settings_state
-        .adapter_schema
-        .as_ref()
-        .and_then(|schema| schema.fields.iter().find(|field| field.key == key))
-        .map(|field| field.field_type.clone())
-        .unwrap_or_default();
-    let new_value = match field_type {
-        ConfigFieldType::Number => match raw.trim().parse::<i64>() {
-            Ok(number) => ConfigValue::Integer(number),
-            Err(_) => {
-                toast(
-                    state,
-                    ToastLevel::Error,
-                    format!("'{raw}' is not a valid number"),
-                );
-                return;
-            }
-        },
-        ConfigFieldType::Toggle => return,
-        _ => ConfigValue::String(raw),
-    };
-    let empty_text = matches!(&new_value, ConfigValue::String(text) if text.trim().is_empty());
-    let matches_current = state
-        .settings_state
-        .current_config
-        .values
-        .get(key)
-        .is_some_and(|current| current == &new_value);
-    if empty_text || matches_current {
-        state.settings_state.adapter_config.values.remove(key);
-    } else {
-        state
-            .settings_state
-            .adapter_config
-            .values
-            .insert(key.to_string(), new_value);
-    }
-    state.settings_state.adapter_dirty =
-        state.settings_state.adapter_config != state.settings_state.adapter_config_original;
 }
 
 /// Close the settings editor without applying anything.
@@ -2345,17 +2296,11 @@ pub fn spawn_binary(state: &mut AppState, path: &Path, package_key: &str) {
         .to_string();
     match std::process::Command::new(path).spawn() {
         Ok(child) => {
-            let id = state.next_run_id;
-            state.next_run_id = state.next_run_id.wrapping_add(1);
             state
                 .running_processes
                 .entry(package_key.to_string())
                 .or_default()
-                .push(RunningProcess {
-                    id,
-                    label: label.clone(),
-                    child,
-                });
+                .push(child);
             toast(state, ToastLevel::Info, format!("Launched {label}"));
         }
         Err(error) => toast(
@@ -2375,7 +2320,7 @@ pub fn stop_running(state: &mut AppState, package_key: &str) {
     let mut killed = 0;
     if let Some(processes) = state.running_processes.get_mut(package_key) {
         for process in processes.iter_mut() {
-            if process.child.kill().is_ok() {
+            if process.kill().is_ok() {
                 killed += 1;
             }
         }
@@ -2401,7 +2346,7 @@ pub fn reap_running(state: &mut AppState) -> bool {
     let mut empty_keys = Vec::new();
     for (key, processes) in state.running_processes.iter_mut() {
         let before = processes.len();
-        processes.retain_mut(|process| matches!(process.child.try_wait(), Ok(None)));
+        processes.retain_mut(|process| matches!(process.try_wait(), Ok(None)));
         reaped |= processes.len() != before;
         if processes.is_empty() {
             empty_keys.push(key.clone());
@@ -3171,9 +3116,6 @@ mod tests {
         assert_eq!(last_message(&state), "Launched sleeper");
         assert_eq!(state.toasts.last().expect("toast").level, ToastLevel::Info);
         assert_eq!(state.running_processes[&key].len(), 1);
-        assert_eq!(state.running_processes[&key][0].label, "sleeper");
-        assert_eq!(state.running_processes[&key][0].id, 1);
-        assert_eq!(state.next_run_id, 2);
 
         super::stop_running(&mut state, &key);
         assert_eq!(last_message(&state), "Stopped 1 process(es)");
@@ -3250,37 +3192,24 @@ mod tests {
             .arg("30")
             .spawn()
             .expect("a long process starts");
-        state.running_processes.insert(
-            key.clone(),
-            vec![
-                crate::app::RunningProcess {
-                    id: 1,
-                    label: "done".into(),
-                    child: finished,
-                },
-                crate::app::RunningProcess {
-                    id: 2,
-                    label: "waiting".into(),
-                    child: running,
-                },
-            ],
-        );
+        let waiting = running.id();
+        state
+            .running_processes
+            .insert(key.clone(), vec![finished, running]);
         state.running_processes.insert(
             "soar:other@2.0".into(),
-            vec![crate::app::RunningProcess {
-                id: 3,
-                label: "gone".into(),
-                child: std::process::Command::new("true")
+            vec![
+                std::process::Command::new("true")
                     .spawn()
                     .expect("a quick process starts"),
-            }],
+            ],
         );
 
         std::thread::sleep(std::time::Duration::from_millis(150));
         super::reap_running(&mut state);
         let survivors = state.running_processes.get(&key).expect("key survives");
         assert_eq!(survivors.len(), 1);
-        assert_eq!(survivors[0].label, "waiting");
+        assert_eq!(survivors[0].id(), waiting);
         assert!(!state.running_processes.contains_key("soar:other@2.0"));
 
         super::stop_running(&mut state, &key);

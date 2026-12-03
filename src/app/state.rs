@@ -23,11 +23,10 @@ use crate::core::privilege::PackageMode;
 use crate::core::profile::Profile;
 use crate::core::registry::{PluginEntry, Source};
 use crate::core::repository::Repository;
-use crate::views::manifest::{ManifestApplyReport, ManifestDiff, ManifestEditKind, ManifestState};
+use crate::views::manifest::{ManifestApplyReport, ManifestDiff, ManifestState};
 
 use super::{
-    ActiveOperation, AppTheme, ConfirmAction, OperationStatus, RepoInfo, RunPicker, RunningProcess,
-    Toast, ToastLevel, View,
+    AppTheme, ConfirmAction, OperationStatus, RepoInfo, RunPicker, Toast, ToastLevel, View,
 };
 
 /// How long a change arriving after one of our own writes is treated as ours.
@@ -296,8 +295,6 @@ pub struct AdapterViewState {
     pub registry_considered: bool,
     /// The plugin being installed, if any.
     pub installing_plugin: Option<String>,
-    /// The plugin being removed, if any.
-    pub removing_plugin: Option<String>,
     /// The repositories each manager reported.
     pub repos_by_adapter: HashMap<String, Vec<RepoInfo>>,
     /// Whether each manager's repository load is in flight.
@@ -343,8 +340,6 @@ pub struct AppState {
     pub selected_theme: AppTheme,
     /// The destination currently shown.
     pub current_view: View,
-    /// Whether the sidebar is expanded.
-    pub sidebar_expanded: bool,
     /// The settings loaded from disk.
     pub aeris_config: AerisConfig,
     /// The manager aeris drives, absent when none could be reached.
@@ -396,29 +391,17 @@ pub struct AppState {
     /// The package binaries offered when one package has several.
     pub run_picker: Option<RunPicker>,
     /// Running processes launched via Run, keyed by package unique key.
-    pub running_processes: HashMap<String, Vec<RunningProcess>>,
-    /// The identifier for the next launched process.
-    pub next_run_id: u64,
-    /// The work currently in flight, if any.
-    pub active_operation: Option<ActiveOperation>,
+    pub running_processes: HashMap<String, Vec<std::process::Child>>,
     /// The last reported status of each package, keyed by progress key.
     pub package_progress: HashMap<String, OperationStatus>,
-    /// The identifier for the next operation record.
-    pub next_operation_id: u64,
     /// The transient messages waiting to be shown.
     pub toasts: Vec<Toast>,
     /// The identifier for the next toast.
     pub next_toast_id: u64,
-    /// The latest batch progress: adapter id, completed, total and failed.
-    pub batch_progress: Option<(String, u32, u32, u32)>,
     /// What each manager has written, keyed by progress key.
     pub output_log: HashMap<String, VecDeque<String>>,
     /// The operation whose output is open, if any.
     pub open_log: Option<String>,
-    /// Where the question text is scrolled to.
-    pub question_scroll: RwSignal<f32>,
-    /// Where the open output log is scrolled to.
-    pub output_scroll: RwSignal<f32>,
     /// Where operations write their progress.
     pub progress_sender: ProgressSender,
     /// The receiving end of the progress channel, drained by the UI timer.
@@ -464,7 +447,6 @@ impl Default for AppState {
         Self {
             selected_theme: AppTheme::System,
             current_view: View::Dashboard,
-            sidebar_expanded: false,
             aeris_config: AerisConfig::default(),
             adapter: None,
             soar_problem: None,
@@ -491,17 +473,11 @@ impl Default for AppState {
             answer_input: RwSignal::new(String::new()),
             run_picker: None,
             running_processes: HashMap::new(),
-            next_run_id: 1,
-            active_operation: None,
             package_progress: HashMap::new(),
-            next_operation_id: 1,
             toasts: Vec::new(),
             next_toast_id: 1,
-            batch_progress: None,
             output_log: HashMap::new(),
             open_log: None,
-            question_scroll: RwSignal::new(0.0),
-            output_scroll: RwSignal::new(0.0),
             progress_sender,
             progress_receiver: Some(progress_receiver),
             selected_install_mode: PackageMode::User,
@@ -581,8 +557,6 @@ pub enum AppMessage {
         package_id: String,
         /// The manager's name for the stage.
         phase: String,
-        /// How far through the stage the manager is, from 0 to 100.
-        progress_percent: f32,
     },
     /// One line as the manager wrote it, kept whole for the output log.
     ProgressStatus {
@@ -619,17 +593,6 @@ pub enum AppMessage {
         package_id: String,
         /// What the manager said about the failure.
         error: String,
-    },
-    /// Progress across all the packages of one batch.
-    ProgressBatch {
-        /// The manager running the batch.
-        adapter_id: AdapterId,
-        /// How many packages are done.
-        completed: u32,
-        /// How many packages the batch holds.
-        total: u32,
-        /// How many of the completed packages failed.
-        failed: u32,
     },
     /// A raw progress event, for the cases that do not need a distinct name.
     Progress(ProgressEvent),
@@ -695,13 +658,6 @@ pub enum AppMessage {
         /// The reason the read failed, when it did.
         error: Option<String>,
     },
-    /// The complete set of repositories, keyed by manager.
-    ReposList {
-        /// The repositories of each manager.
-        repos: HashMap<String, Vec<RepoInfo>>,
-        /// The reason the load failed, when it did.
-        error: Option<String>,
-    },
     /// The profiles one manager reported.
     ProfilesResult {
         /// The manager whose profiles were read.
@@ -709,13 +665,6 @@ pub enum AppMessage {
         /// The profiles it reported.
         profiles: Vec<Profile>,
         /// The reason the read failed, when it did.
-        error: Option<String>,
-    },
-    /// The complete set of profiles, keyed by manager.
-    ProfilesList {
-        /// The profiles of each manager.
-        profiles: HashMap<String, Vec<Profile>>,
-        /// The reason the load failed, when it did.
         error: Option<String>,
     },
     /// The repositories of one manager after a sync.
@@ -737,13 +686,6 @@ pub enum AppMessage {
         /// The counts from the apply, or the reason it failed.
         report: Result<ManifestApplyReport, String>,
     },
-    /// The manifest entry an editor is about to open.
-    ManifestEdit {
-        /// What kind of edit is being made.
-        kind: ManifestEditKind,
-        /// The values shown in the editor.
-        fields: HashMap<String, String>,
-    },
     /// The result of probing one registry's adapters.
     RegistryTestResult {
         /// The URL of the registry that was probed.
@@ -763,18 +705,6 @@ pub enum AppMessage {
         error: Option<String>,
         /// The constructed adapter, which the app registers with `register_new`.
         adapter: Option<RegisteredAdapter>,
-    },
-    /// The result of removing one registry plugin.
-    PluginRemoved {
-        /// The name of the plugin.
-        name: String,
-        /// The reason the removal failed, when it did.
-        error: Option<String>,
-    },
-    /// The result of saving aeris's own settings.
-    AerisSettingsSaved {
-        /// The reason the save failed, when it did.
-        error: Option<String>,
     },
     /// A settings save ended, so the saving flag can be cleared.
     SettingsSaveFinished,
@@ -817,24 +747,12 @@ pub enum AppMessage {
         /// The manager's answer, or the reason it failed.
         paths: crate::core::adapter::Result<HashMap<String, String>>,
     },
-    /// The result of trying to launch a binary.
-    Launched {
-        /// The name shown on the Stop button.
-        label: String,
-        /// The reason the launch failed, when it did.
-        error: Option<String>,
-    },
     /// A transient message to show for five seconds.
     Toast {
         /// How urgently the message should be read.
         level: ToastLevel,
         /// The words shown to the person.
         message: String,
-    },
-    /// Remove a toast by its identifier.
-    RemoveToast {
-        /// The identifier of the toast to remove.
-        id: u64,
     },
     /// An action the person confirmed or declined.
     ConfirmAnswer {
@@ -891,8 +809,6 @@ pub enum AppMessage {
         /// Which overlay or selection should be cleared.
         item: EscapeTarget,
     },
-    /// A change to the manifest file was noticed on disk.
-    ManifestChanged,
     /// The manifest file needs to be reloaded from disk.
     ReloadManifest,
     /// The Manifest view's Reload button was pressed.
@@ -913,8 +829,6 @@ pub enum AppMessage {
     },
     /// The Manifest view's Import installed button was pressed.
     ManifestImportRequest,
-    /// The Import installed confirmation was accepted.
-    ManifestImport,
     /// The Manifest view's Create empty button was pressed.
     CreateEmptyManifest,
     /// A row in the Manifest diff was selected for the detail panel.
@@ -926,22 +840,11 @@ pub enum AppMessage {
     ClearManifestSelection,
     /// The Manifest view's prune switch was pressed.
     ToggleManifestPrune,
-    /// A manager was retried or forgotten.
-    AdapterAvailability {
-        /// The manager whose availability changed.
-        adapter_id: String,
-        /// Whether it can now be reached.
-        available: bool,
-        /// The reason it cannot be reached, when it cannot.
-        reason: Option<String>,
-    },
     /// The search box was edited and the managers must be asked again.
     SearchEdited {
         /// The text now in the search box.
         query: String,
     },
-    /// The search box was cleared, abandoning any search in flight.
-    SearchAbandoned,
     /// A Browse manager chip was pressed.
     ToggleBrowseManager {
         /// The manager whose chip was pressed.
@@ -1050,30 +953,6 @@ pub enum AppMessage {
     ToggleNotifications,
     /// The Settings Add registry button was pressed.
     AddRegistry,
-    /// A registry's name or address was clicked for editing.
-    OpenRegistryEdit {
-        /// The position of the registry in the trust order.
-        at: usize,
-        /// Whether the address is being edited rather than the name.
-        url: bool,
-    },
-    /// A registry's Test button was pressed.
-    TestRegistry {
-        /// The position of the registry in the trust order.
-        at: usize,
-    },
-    /// A registry's up or down button was pressed.
-    MoveRegistry {
-        /// The position of the registry in the trust order.
-        at: usize,
-        /// Whether the registry moves toward the front of the order.
-        up: bool,
-    },
-    /// A registry's Remove button was pressed.
-    RemoveRegistry {
-        /// The position of the registry in the trust order.
-        at: usize,
-    },
     /// The Settings Save Aeris Settings button was pressed.
     SaveAerisSettings,
     /// The Settings Save Adapter Settings button was pressed.
@@ -1089,27 +968,6 @@ pub enum AppMessage {
     ToggleAdapterField {
         /// The key of the field being toggled.
         key: String,
-    },
-    /// A Select field offered one of its named alternatives.
-    SelectAdapterValue {
-        /// The field key.
-        key: String,
-        /// The chosen option.
-        value: String,
-    },
-    /// A path field's Browse button was pressed.
-    PickPath {
-        /// The field key whose value will be replaced.
-        key: String,
-        /// Whether a folder is wanted rather than a file.
-        folder: bool,
-    },
-    /// The native picker finished and its chosen path is applied.
-    ApplyPickedPath {
-        /// The field key whose value is replaced.
-        key: String,
-        /// The chosen path, or nothing when the dialog was dismissed.
-        path: Option<String>,
     },
     /// A registry's name was clicked, addressed by its stable URL.
     EditRegistryByName {
@@ -1319,7 +1177,6 @@ mod tests {
             registry_read_at: None,
             registry_considered: true,
             installing_plugin: None,
-            removing_plugin: None,
             repos_by_adapter: HashMap::new(),
             repos_loading: HashMap::new(),
             repos_loaded: HashMap::new(),
@@ -1388,8 +1245,6 @@ mod tests {
         assert_eq!(state.current_view, View::Dashboard);
         assert_eq!(state.current_mode, PackageMode::User);
         assert_eq!(state.selected_install_mode, PackageMode::User);
-        assert_eq!(state.next_run_id, 1);
-        assert_eq!(state.next_operation_id, 1);
         assert_eq!(state.next_toast_id, 1);
         assert!(state.browse_list_version == u64::MAX);
         assert!(state.installed_list_version == u64::MAX);
@@ -1472,7 +1327,6 @@ mod tests {
                 adapter_id: "soar".into(),
                 package_id: "pkg".into(),
                 phase: "unpacking".into(),
-                progress_percent: 0.5,
             },
             AppMessage::ProgressStatus {
                 adapter_id: "soar".into(),
@@ -1493,12 +1347,6 @@ mod tests {
                 adapter_id: "soar".into(),
                 package_id: "pkg".into(),
                 error: "bad".into(),
-            },
-            AppMessage::ProgressBatch {
-                adapter_id: "soar".into(),
-                completed: 1,
-                total: 2,
-                failed: 0,
             },
             AppMessage::Progress(ProgressEvent::Download {
                 adapter_id: "soar".into(),
@@ -1575,17 +1423,9 @@ mod tests {
                 repos: Vec::new(),
                 error: None,
             },
-            AppMessage::ReposList {
-                repos: HashMap::new(),
-                error: None,
-            },
             AppMessage::ProfilesResult {
                 adapter_id: "soar".into(),
                 profiles: Vec::new(),
-                error: None,
-            },
-            AppMessage::ProfilesList {
-                profiles: HashMap::new(),
                 error: None,
             },
             AppMessage::ReposSynced {
@@ -1599,10 +1439,6 @@ mod tests {
             AppMessage::ManifestApplied {
                 report: Ok(ManifestApplyReport::default()),
             },
-            AppMessage::ManifestEdit {
-                kind: ManifestEditKind::Add,
-                fields: HashMap::new(),
-            },
             AppMessage::RegistryTestResult {
                 url: "https://example.invalid/repo".into(),
                 result: Ok(2),
@@ -1614,11 +1450,6 @@ mod tests {
                 error: None,
                 adapter: None,
             },
-            AppMessage::PluginRemoved {
-                name: "demo".into(),
-                error: None,
-            },
-            AppMessage::AerisSettingsSaved { error: None },
             AppMessage::SettingsSaveFinished,
             AppMessage::WorkFinished {
                 scope: crate::app::WorkScope::Registry,
@@ -1656,15 +1487,10 @@ mod tests {
                 install_path: PathBuf::from("/tmp/demo"),
                 paths: Ok(HashMap::new()),
             },
-            AppMessage::Launched {
-                label: "demo".into(),
-                error: None,
-            },
             AppMessage::Toast {
                 level: ToastLevel::Info,
                 message: "hello".into(),
             },
-            AppMessage::RemoveToast { id: 9 },
             AppMessage::ConfirmAnswer { accepted: true },
             AppMessage::QuestionAnswer {
                 answer: "yes".into(),
@@ -1683,7 +1509,6 @@ mod tests {
                 path: std::path::PathBuf::from("/bin/demo"),
                 package_key: "soar:demo@1.0".into(),
             },
-            AppMessage::ManifestChanged,
             AppMessage::ReloadManifest,
             AppMessage::ManifestReload,
             AppMessage::ManifestApplyRequest,
@@ -1695,18 +1520,12 @@ mod tests {
                 name: "demo".into(),
             },
             AppMessage::ManifestImportRequest,
-            AppMessage::ManifestImport,
             AppMessage::CreateEmptyManifest,
             AppMessage::SelectManifestEntry {
                 name: "demo".into(),
             },
             AppMessage::ClearManifestSelection,
             AppMessage::ToggleManifestPrune,
-            AppMessage::AdapterAvailability {
-                adapter_id: "soar".into(),
-                available: true,
-                reason: None,
-            },
             AppMessage::DashboardAutoLoad,
             AppMessage::RefreshInstalled,
             AppMessage::CheckUpdates,
@@ -1717,7 +1536,6 @@ mod tests {
             AppMessage::SearchEdited {
                 query: "demo".into(),
             },
-            AppMessage::SearchAbandoned,
             AppMessage::ToggleBrowseManager {
                 adapter_id: "soar".into(),
             },
@@ -1853,10 +1671,6 @@ mod tests {
             },
             AppMessage::ToggleNotifications,
             AppMessage::AddRegistry,
-            AppMessage::OpenRegistryEdit { at: 0, url: true },
-            AppMessage::TestRegistry { at: 0 },
-            AppMessage::MoveRegistry { at: 0, up: true },
-            AppMessage::RemoveRegistry { at: 0 },
             AppMessage::SaveAerisSettings,
             AppMessage::SaveAdapterSettings,
             AppMessage::RevertAdapterSettings,
@@ -1865,18 +1679,6 @@ mod tests {
             },
             AppMessage::ToggleAdapterField {
                 key: "verbose".into(),
-            },
-            AppMessage::SelectAdapterValue {
-                key: "mode".into(),
-                value: "fast".into(),
-            },
-            AppMessage::PickPath {
-                key: "cache_dir".into(),
-                folder: true,
-            },
-            AppMessage::ApplyPickedPath {
-                key: "cache_dir".into(),
-                path: Some("/tmp/cache".into()),
             },
             AppMessage::EditRegistryByName {
                 url: "https://a.invalid".into(),
@@ -1941,7 +1743,7 @@ mod tests {
                 profile_id: "gaming".into(),
             },
         ];
-        assert_eq!(messages.len(), 120);
+        assert_eq!(messages.len(), 101);
         assert!(messages.iter().any(
             |message| matches!(message, AppMessage::ProgressAsked { question, .. } if question == "Continue?")
         ));
@@ -1956,109 +1758,20 @@ mod tests {
         );
         assert!(messages.iter().any(|message| matches!(
             message,
-            AppMessage::ManifestEdit {
-                kind: ManifestEditKind::Add,
-                ..
-            }
-        )));
-        assert!(messages.iter().any(|message| matches!(
-            message,
             AppMessage::RegistryTestResult { result: Ok(2), .. }
         )));
-        assert!(
-            messages
-                .iter()
-                .any(|message| matches!(message, AppMessage::AerisSettingsSaved { error: None }))
-        );
-        assert!(
-            messages
-                .iter()
-                .any(|message| matches!(message, AppMessage::ManifestChanged))
-        );
         assert!(
             messages
                 .iter()
                 .any(|message| matches!(message, AppMessage::ReloadManifest))
         );
 
-        let wrapped: AppMessage = ProgressEvent::BatchProgress {
+        let wrapped: AppMessage = ProgressEvent::Status {
             adapter_id: "soar".into(),
-            completed: 1,
-            total: 1,
-            failed: 0,
+            package_id: "pkg".into(),
+            message: "working".into(),
         }
         .into();
         assert!(matches!(wrapped, AppMessage::Progress(_)));
-    }
-
-    /// AppState keeps all 54 source fields plus the search timer handle that
-    /// makes the debounce cancellable, in the same roles.
-    #[test]
-    fn app_state_has_fifty_five_fields() {
-        let state = AppState::default();
-        macro_rules! count_fields {
-            () => { 0usize };
-            ($head:expr $(, $tail:expr)*) => {{ let _ = &$head; 1usize + count_fields!($($tail),*) }};
-        }
-        assert_eq!(
-            count_fields!(
-                &state.selected_theme,
-                &state.current_view,
-                &state.sidebar_expanded,
-                &state.aeris_config,
-                &state.adapter,
-                &state.soar_problem,
-                &state.paths,
-                &state.desktop,
-                &state.icon_index,
-                &state.icon_map,
-                &state.icons,
-                &state.icon_queue,
-                &state.icon_asked,
-                &state.icons_in_flight,
-                &state.browse_list,
-                &state.browse_list_version,
-                &state.installed_list,
-                &state.installed_list_version,
-                &state.updates_list,
-                &state.updates_list_version,
-                &state.last_self_write,
-                &state.adapter_manager,
-                &state.adapter_view,
-                &state.confirm_dialog,
-                &state.question,
-                &state.answer_input,
-                &state.run_picker,
-                &state.running_processes,
-                &state.next_run_id,
-                &state.active_operation,
-                &state.package_progress,
-                &state.next_operation_id,
-                &state.toasts,
-                &state.next_toast_id,
-                &state.batch_progress,
-                &state.output_log,
-                &state.open_log,
-                &state.question_scroll,
-                &state.output_scroll,
-                &state.progress_sender,
-                &state.progress_receiver,
-                &state.selected_install_mode,
-                &state.current_mode,
-                &state.browse_state,
-                &state.installed_state,
-                &state.updates_state,
-                &state.settings_state,
-                &state.manifest_state,
-                &state.search_input,
-                &state.pending_settings_edit_focus,
-                &state.manifest_watcher_rx,
-                &state._manifest_watcher,
-                &state.manifest_reload_due,
-                &state.ui_sender,
-                &state.search_timer
-            ),
-            55
-        );
     }
 }

@@ -446,7 +446,7 @@ fn render_notes(
                     })
                     .child(
                         for_each(
-                            { move || all_limits.get() },
+                            move || all_limits.get(),
                             |limit: &ManagerLimit| limit.adapter_id.clone(),
                             {
                                 let sender = sender.clone();

@@ -137,7 +137,6 @@ dependencies = [
  "tokio",
  "toml",
  "toml_edit",
- "unicode-segmentation",
  "ureq",
  "which",
 ]

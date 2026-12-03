@@ -905,7 +905,6 @@ mod tests {
     use std::sync::Arc;
 
     use crate::core::adapter::{Adapter, AdapterInfo};
-    use crate::core::adapter_manager::AdapterManager;
     use crate::core::capabilities::Capabilities;
     use crate::core::privilege::PackageMode;
 

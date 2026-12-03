@@ -5,7 +5,7 @@
 //! Each overlay reads the state it is given and sends an [`AppMessage`] when
 //! the person acts. Nothing here calls an adapter or changes the machine;
 //! the message pump applies the answers the overlays collect. The root mounts
-//! them in the fixed order recorded by [`overlay_order`].
+//! them in a fixed stacking order, toasts first.
 
 use smudge::core::channel::UiSender;
 use smudge::core::element::{Layer, Placement};
@@ -44,24 +44,6 @@ pub const TOAST_BORDER_ALPHA: f32 = 0.3;
 pub const QUESTION_WIDTH: f32 = 560.0;
 /// The width of a settings editor, in logical pixels.
 pub const SETTINGS_EDIT_WIDTH: f32 = 640.0;
-
-/// The overlays the root mounts, in the order they are drawn.
-///
-/// The output log is absent on purpose: the three view cards embed it
-/// themselves. The resize edges belong to the window frame, after these.
-pub const OVERLAY_ORDER: [&str; 6] = [
-    "toasts",
-    "question",
-    "confirm",
-    "run_picker",
-    "settings_edit",
-    "manifest_edit",
-];
-
-/// Returns the overlay names in the order the root mounts them.
-pub fn overlay_order() -> &'static [&'static str] {
-    &OVERLAY_ORDER
-}
 
 /// Converts one palette entry and an alpha fraction into an RGBA color.
 fn tinted(color: [f32; 4], alpha: f32) -> Color {
@@ -465,7 +447,7 @@ fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
             let cancel = dialog_button("Cancel", font_size::HEADING)
                 .on_press(close_overlay(sender.clone(), EscapeTarget::SettingsEdit));
 
-            let mut body = column()
+            let body = column()
                 .width(px(SETTINGS_EDIT_WIDTH))
                 .padding(px(spacing::XXL))
                 .gap(Size {
@@ -706,23 +688,6 @@ mod tests {
         assert_ne!(success, error);
         assert_ne!(success, info);
         assert_ne!(error, info);
-    }
-
-    /// The root mounts the overlays in their fixed stacking order.
-    #[test]
-    fn overlays_mount_in_the_fixed_order() {
-        assert_eq!(
-            overlay_order(),
-            [
-                "toasts",
-                "question",
-                "confirm",
-                "run_picker",
-                "settings_edit",
-                "manifest_edit",
-            ]
-        );
-        assert!(!overlay_order().contains(&"output_log"));
     }
 
     /// Single-package confirmations carry the mode suffix.

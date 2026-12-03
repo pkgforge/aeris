@@ -29,6 +29,7 @@ pub fn init() {
 /// other tests that call [`init`] directly. A second `init` panics by design,
 /// so this wrapper catches it and treats an already-installed runtime as the
 /// state it wanted.
+#[cfg(test)]
 pub fn ensure_init() {
     let _ = std::panic::catch_unwind(init);
 }

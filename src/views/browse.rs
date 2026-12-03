@@ -9,6 +9,7 @@
 use smudge::core::channel::UiSender;
 use smudge::core::element::for_each;
 use smudge::core::style::Edges;
+use smudge::core::theme::ColorValue;
 use smudge::image::{ImageSource, load_image, load_svg, load_svg_bytes};
 use smudge::prelude::*;
 use smudge::widgets::virtual_list_keyed;
@@ -535,20 +536,20 @@ fn package_card_row(
         .clone()
         .unwrap_or_else(|| "No description".to_string());
     let license = line.license.clone();
-    let installed = line.installed;
-    let update_available = line.update_available;
+    let entry = row_entry(&rows, &line.adapter_id, &line.package_id);
+    let installed = {
+        let entry = entry.clone();
+        let built = line.installed;
+        move || entry.get().map_or(built, |line| line.installed)
+    };
+    let update_available = {
+        let entry = entry.clone();
+        let built = line.update_available;
+        move || entry.get().map_or(built, |line| line.update_available)
+    };
 
-    let icon_rows = rows.clone();
-    let icon_adapter = line.adapter_id.clone();
-    let icon_package = line.package_id.clone();
-    let icon = reactive_icon(move || {
-        icon_rows.with(|lines| {
-            lines
-                .iter()
-                .find(|entry| entry.adapter_id == icon_adapter && entry.package_id == icon_package)
-                .and_then(|entry| entry.icon_path.clone())
-        })
-    });
+    let icon_entry = entry.clone();
+    let icon = reactive_icon(move || icon_entry.get().and_then(|line| line.icon_path));
 
     let mut header = row()
         .width(pct(100.0))
@@ -650,7 +651,10 @@ fn package_card_row(
         .cursor(Cursor::Pointer)
         .align_items(Align::Center)
         .justify_content(Justify::Center)
-        .hidden(move || installed)
+        .hidden({
+            let installed = installed.clone();
+            move || installed()
+        })
         .on_press(move || {
             if let Some(sender) = &tick_sender {
                 let _ = sender.send(AppMessage::ToggleBrowseSelection {
@@ -702,40 +706,65 @@ fn package_card_row(
         .child(tick)
         .child(middle);
 
-    let installing_key = key.clone();
-    let installing_progress = progress.clone();
-    let installing = move || {
-        installing_progress
-            .get()
-            .iter()
-            .any(|entry| format!("{}:{}", entry.adapter_id, entry.package_id) == installing_key)
+    let status = {
+        let progress = progress.clone();
+        let adapter_id = line.adapter_id.clone();
+        let package_id = line.package_id.clone();
+        Memo::new(move || {
+            progress.with(|lines| {
+                lines
+                    .iter()
+                    .find(|entry| entry.adapter_id == adapter_id && entry.package_id == package_id)
+                    .map(|entry| entry.status.clone())
+            })
+        })
     };
-    let pill_hide = installing.clone();
+    let installing = {
+        let status = status.clone();
+        move || status.get().is_some()
+    };
+    let pill_status = status.clone();
+    let pill_installed = installed.clone();
+    let pill_installing = installing.clone();
     let pill = panel()
-        .child(crate::views::output::status_pill_owned(
+        .child(crate::views::output::status_pill_reactive(
             sender.clone(),
             output_open.clone(),
-            true,
+            || true,
             &key,
-            "Installing...".to_string(),
+            move || {
+                pill_status
+                    .get()
+                    .unwrap_or_else(|| "Installing...".to_string())
+            },
         ))
-        .hidden(move || !pill_hide());
+        .hidden(move || pill_installed() || !pill_installing());
 
-    let (badge_text, badge_color, badge_fill, badge_border) = if update_available {
-        (
-            "Update Available",
-            ColorToken("warning"),
-            ColorToken("warning_faint"),
-            ColorToken("warning_soft"),
-        )
-    } else {
-        (
-            "Installed",
-            ColorToken("success"),
-            ColorToken("success_faint"),
-            ColorToken("success_soft"),
-        )
+    let badge = {
+        let update_available = update_available.clone();
+        move || {
+            if update_available() {
+                (
+                    "Update Available",
+                    ColorToken("warning"),
+                    ColorToken("warning_faint"),
+                    ColorToken("warning_soft"),
+                )
+            } else {
+                (
+                    "Installed",
+                    ColorToken("success"),
+                    ColorToken("success_faint"),
+                    ColorToken("success_soft"),
+                )
+            }
+        }
     };
+    let badge_text = badge.clone();
+    let badge_color = badge.clone();
+    let badge_fill = badge.clone();
+    let badge_border = badge;
+    let badge_installed = installed.clone();
     let installed_badge = panel()
         .shrink(0.0)
         .padding_xy(Size {
@@ -743,15 +772,15 @@ fn package_card_row(
             height: spacing::XXS,
         })
         .corner_radius(radius::SM)
-        .background(badge_fill)
+        .background(move || ColorValue::from(badge_fill().2))
         .border(1.0)
-        .border_color(badge_border)
-        .hidden(move || !installed)
+        .border_color(move || ColorValue::from(badge_border().3))
+        .hidden(move || !badge_installed())
         .child(
-            label(badge_text)
+            label(move || badge_text().0.to_string())
                 .text_size(font_size::CAPTION)
                 .weight(FontWeight::MEDIUM)
-                .text_color(badge_color),
+                .text_color(move || ColorValue::from(badge_color().1)),
         );
 
     let install_sender = sender.clone();
@@ -780,7 +809,7 @@ fn package_card_row(
                 }
             }),
         )
-        .hidden(move || installed || button_hide());
+        .hidden(move || installed() || button_hide());
     card = card.child(pill).child(installed_badge).child(install);
 
     let detail_sender = sender.clone();
@@ -1129,6 +1158,26 @@ fn detail_status(detail: &RwSignal<Option<crate::app::BrowseDetailLine>>) -> Any
         .into_any()
 }
 
+/// Follows the search result for one package, so a card's bindings see it
+/// become installed without the card being rebuilt.
+fn row_entry(
+    rows: &RwSignal<std::rc::Rc<[crate::app::PackageLine]>>,
+    adapter_id: &str,
+    package_id: &str,
+) -> Memo<Option<crate::app::PackageLine>> {
+    let rows = rows.clone();
+    let adapter_id = adapter_id.to_string();
+    let package_id = package_id.to_string();
+    Memo::new(move || {
+        rows.with(|lines| {
+            lines
+                .iter()
+                .find(|line| line.adapter_id == adapter_id && line.package_id == package_id)
+                .cloned()
+        })
+    })
+}
+
 /// Builds the rows the manager reported beyond the fields aeris knows.
 fn extra_detail_rows(detail: &RwSignal<Option<crate::app::BrowseDetailLine>>) -> AnyElement {
     let source = detail.clone();
@@ -1157,6 +1206,8 @@ fn detail_buttons(
     sender: Option<UiSender<AppMessage>>,
 ) -> AnyElement {
     let install_hidden = detail.clone();
+    let status_text = detail.clone();
+    let status_hidden = detail.clone();
     let install_name = detail.clone();
     let install_sender = sender.clone();
     let close_sender = sender;
@@ -1178,9 +1229,9 @@ fn detail_buttons(
                 .background(ColorToken::ACCENT)
                 .cursor(Cursor::Pointer)
                 .hidden(move || {
-                    !install_hidden
-                        .get()
-                        .is_some_and(|line| line.can_install && !line.installed)
+                    !install_hidden.get().is_some_and(|line| {
+                        line.can_install && !line.installed && line.install_status.is_none()
+                    })
                 })
                 .on_press(move || {
                     let name = install_name.get().map(|line| line.name).unwrap_or_default();
@@ -1192,6 +1243,33 @@ fn detail_buttons(
                     label("Install")
                         .text_size(font_size::SMALL)
                         .text_color(ColorToken::ACCENT_TEXT),
+                ),
+        )
+        .child(
+            panel()
+                .shrink(1.0)
+                .min_width(px(0.0))
+                .padding_xy(Size {
+                    width: spacing::LG,
+                    height: spacing::XS,
+                })
+                .corner_radius(radius::MD)
+                .background(ColorToken("primary_soft"))
+                .hidden(move || {
+                    !status_hidden.get().is_some_and(|line| {
+                        line.can_install && !line.installed && line.install_status.is_some()
+                    })
+                })
+                .child(
+                    label(move || {
+                        status_text
+                            .get()
+                            .and_then(|line| line.install_status)
+                            .unwrap_or_default()
+                    })
+                    .text_size(font_size::SMALL)
+                    .text_color(ColorToken::TEXT_MUTED)
+                    .max_lines(Some(1)),
                 ),
         )
         .child(
@@ -1301,22 +1379,6 @@ pub fn adapter_badge(adapter_id: &str) -> AnyElement {
                 .text_color(color),
         )
         .into_any()
-}
-
-/// The icon a package installed, a published icon, or the package placeholder.
-///
-/// The slot is drawn whichever it is, so a list where only some have an icon
-/// still reads down one edge.
-pub fn package_icon(state: &AppState, adapter_id: &str, name: &str) -> AnyElement {
-    let path = state
-        .desktop
-        .find(name)
-        .and_then(|entry| entry.icon.clone())
-        .or_else(|| {
-            let icon = state.icon_map.icon_of(adapter_id, name);
-            state.icons.get(icon).cloned()
-        });
-    icon_from_path(path.as_deref().and_then(|path| path.to_str()))
 }
 
 /// Builds the icon for one resolved path, or the package placeholder.
@@ -1470,7 +1532,8 @@ fn pump_icon_queue_with(
 /// Tests for the Browse formatting, icon cap and stale-request guard.
 mod tests {
     use super::*;
-    use crate::app::{AppMessage, BrowseState};
+    use crate::app::AppMessage;
+    use crate::app::state::BrowseState;
     use crate::core::package::{Package, PackageDetail};
     use smudge::core::reactive::Get;
 

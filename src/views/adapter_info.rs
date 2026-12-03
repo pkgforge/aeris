@@ -8,7 +8,6 @@
 //! binding, so a write repaints only the text that shows it.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use smudge::core::channel::UiSender;
@@ -21,14 +20,11 @@ use smudge::prelude::*;
 use crate::app::{AppMessage, AppState, OfferedPlugin, RepoInfo, UiSignals};
 use crate::components::button::{outlined_button, sized_button};
 use crate::components::shown::shown;
-use crate::core::adapter::{AdapterInfo, HealthStatus};
+use crate::core::adapter::AdapterInfo;
 use crate::core::capabilities::Capabilities;
 use crate::core::privilege::PackageMode;
 use crate::core::profile::Profile;
 use crate::styles::{font_size, radius, spacing};
-
-/// The exact sentence shown when a manager reports no paths of its own.
-pub const NO_PATHS: &str = "This manager did not say where it keeps its files.";
 
 /// Builds the Adapters page from the state and its signal mirrors.
 ///
@@ -78,7 +74,6 @@ pub fn render_adapter_info(state: &AppState, signals: &UiSignals) -> impl IntoEl
         .width(pct(100.0))
         .child(label("Installed Adapters").text_size(font_size::HEADING))
         .child(adapter_cards(
-            state.paths.clone(),
             cards.clone(),
             mode.clone(),
             repos.clone(),
@@ -284,7 +279,6 @@ fn hidden_section(visible: impl Fn() -> bool + 'static, child: impl IntoElement)
 /// first render through [`render_profiles_section`].
 #[allow(clippy::too_many_arguments)]
 fn adapter_cards(
-    paths: HashMap<String, String>,
     cards: RwSignal<Vec<(AdapterInfo, bool)>>,
     mode: RwSignal<PackageMode>,
     repos: RwSignal<Vec<(String, Vec<RepoInfo>)>>,
@@ -324,8 +318,7 @@ fn adapter_cards(
                             watch_enabled.set(live);
                         }
                     });
-                    let card =
-                        render_adapter_card(&info, enabled_signal.clone(), &paths, &sender.clone());
+                    let card = render_adapter_card(&info, enabled_signal.clone(), &sender.clone());
                     let mut section = column().width(pct(100.0)).gap(Size {
                         width: spacing::MD,
                         height: spacing::MD,
@@ -389,14 +382,12 @@ fn adapter_cards(
 /// Builds one installed manager's card.
 ///
 /// The card names the manager and the versions it knows, marks it built-in or
-/// a plugin, reports its health and capabilities, and names the paths the
-/// manager uses. The enable label, button and health badge read the live flag
-/// from the signal inside bindings; the toggle and Remove buttons send
+/// a plugin, and lists its capabilities. The enable toggle reads the live
+/// flag from the signal inside bindings; the toggle and Remove buttons send
 /// messages, and a reply repaints only the parts that show the flag.
 pub fn render_adapter_card(
     info: &AdapterInfo,
     enabled: RwSignal<bool>,
-    _paths: &HashMap<String, String>,
     sender: &Option<UiSender<AppMessage>>,
 ) -> AnyElement {
     let type_label = if info.is_builtin {
@@ -525,7 +516,7 @@ pub fn render_adapter_card(
         );
     }
 
-    let mut card = column()
+    let card = column()
         .width(pct(100.0))
         .min_width(px(0.0))
         .gap(Size {
@@ -752,11 +743,6 @@ pub fn render_repos_section(
                 ),
         );
 
-    let loading_when = loading.clone();
-    let loading_key = id.clone();
-    let errors_when = errors.clone();
-    let errors_key = id.clone();
-
     let mut section = column()
         .gap(Size {
             width: spacing::MD,
@@ -948,7 +934,6 @@ pub fn render_repo_card(
     let sync_sender = sender.clone();
     let sync_name = repo.name.clone();
     let sync_id = adapter_id.to_string();
-    let sync_key = repo.name.clone();
     let sync_busy = syncing.clone();
     let sync_busy_key = repo.name.clone();
     let sync_background = syncing.clone();
@@ -1596,30 +1581,6 @@ fn plugin_cards(
     .into_any()
 }
 
-/// Turns a health status into the short label a badge shows.
-pub fn health_label(status: &HealthStatus) -> String {
-    if status.healthy {
-        "Healthy".to_string()
-    } else if status.message.is_empty() {
-        "Unhealthy".to_string()
-    } else {
-        status.message.clone()
-    }
-}
-
-/// Formats the paths a manager reported, one sorted line per path.
-pub fn path_lines(paths: &HashMap<String, String>) -> Vec<String> {
-    if paths.is_empty() {
-        return vec![NO_PATHS.to_string()];
-    }
-    let mut entries: Vec<(&String, &String)> = paths.iter().collect();
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    entries
-        .into_iter()
-        .map(|(key, value)| format!("{key}: {value}"))
-        .collect()
-}
-
 /// Builds one colored badge with the source's small type size.
 fn badge(text: impl Into<String>, color: ColorToken) -> AnyElement {
     let (background, border) = match color.0 {
@@ -1733,22 +1694,6 @@ mod tests {
                 "{text} is shown by the adapters page"
             );
         }
-    }
-
-    /// Health is named plainly, and missing paths get a sentence.
-    #[test]
-    fn health_and_paths_are_named() {
-        let mut status = HealthStatus::default();
-        status.healthy = true;
-        assert_eq!(health_label(&status), "Healthy");
-        status.healthy = false;
-        assert_eq!(health_label(&status), "Unhealthy");
-        status.message = "cannot reach the command".into();
-        assert_eq!(health_label(&status), "cannot reach the command");
-        assert_eq!(
-            NO_PATHS,
-            "This manager did not say where it keeps its files."
-        );
     }
 
     /// Capability badges name only the operations a manager supports.

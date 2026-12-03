@@ -20,50 +20,11 @@ use crate::core::privilege::PackageMode;
 use crate::styles::{font_size, radius, spacing};
 use crate::theme::current_theme;
 
-/// The six numbers the dashboard summarizes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DashboardStats {
-    /// How many packages are installed in the current scope.
-    pub installed_count: usize,
-    /// How many updates the managers reported.
-    pub update_count: usize,
-    /// Whether an update check has completed at least once.
-    pub updates_checked: bool,
-    /// The scope the dashboard is counting.
-    pub current_mode: PackageMode,
-    /// How many installed packages reported a problem.
-    pub unhealthy_count: usize,
-    /// How many managers are enabled.
-    pub adapter_count: usize,
-}
-
-/// Computes the dashboard's six values from the application's state.
-///
-/// The installed and update counts come from the most recent results, the
-/// health count from the packages that reported a problem, and the adapter
-/// count from the managers that are still enabled. A manager turned off does
-/// not contribute to the count it would otherwise have.
-pub fn dashboard_stats(state: &AppState) -> DashboardStats {
-    DashboardStats {
-        installed_count: state.installed_state.packages.len(),
-        update_count: state.updates_state.updates.len(),
-        updates_checked: state.updates_state.checked,
-        current_mode: state.current_mode,
-        unhealthy_count: state
-            .installed_state
-            .packages
-            .iter()
-            .filter(|package| !package.is_healthy)
-            .count(),
-        adapter_count: state.adapter_manager.enabled_adapters().len(),
-    }
-}
-
 /// Builds the dashboard page from the state and its signal mirrors.
 ///
-/// The three cards navigate to their pages. The quick actions repeat the
-/// source's Search, Refresh, Check Updates and Sync Repos actions, each
-/// carried as a message rather than started here. The health warning appears
+/// The three cards navigate to their pages. The quick actions are Search,
+/// Refresh, Check Updates and Sync Repos, each carried as a message rather
+/// than started here. The health warning appears
 /// only while at least one installed package is unhealthy and offers a button
 /// that opens the Installed page.
 pub fn render_dashboard(state: &AppState, signals: &UiSignals) -> impl IntoElement {
@@ -393,9 +354,9 @@ fn tinted(color: [f32; 4], alpha: f32) -> Color {
 
 #[cfg(test)]
 mod tests {
-    //! The six-field count test and the danger tints.
+    //! The counts the dashboard reads and the danger tints.
 
-    use super::{DashboardStats, danger_tints, dashboard_stats};
+    use super::danger_tints;
     use crate::app::{AppState, UiSignals};
     use crate::core::package::{InstalledPackage, Package, Update};
     use crate::core::privilege::PackageMode;
@@ -447,24 +408,9 @@ mod tests {
         }
     }
 
-    /// Every field of `DashboardStats` is present and reads its own count.
+    /// The mirrors carry the counts the dashboard cards show.
     #[test]
-    fn dashboard_stats_constructs_all_six_fields_and_matches_the_mirrors() {
-        let constructed = DashboardStats {
-            installed_count: 3,
-            update_count: 2,
-            updates_checked: true,
-            current_mode: PackageMode::System,
-            unhealthy_count: 1,
-            adapter_count: 4,
-        };
-        assert_eq!(constructed.installed_count, 3);
-        assert_eq!(constructed.update_count, 2);
-        assert!(constructed.updates_checked);
-        assert_eq!(constructed.current_mode, PackageMode::System);
-        assert_eq!(constructed.unhealthy_count, 1);
-        assert_eq!(constructed.adapter_count, 4);
-
+    fn the_mirrors_carry_the_dashboard_counts() {
         let mut state = AppState::default();
         state.installed_state.packages = vec![
             installed("healthy", true),
@@ -477,20 +423,10 @@ mod tests {
 
         let signals = UiSignals::from_state(&state);
         signals.sync(&state);
-        let computed = dashboard_stats(&state);
 
-        assert_eq!(
-            computed.installed_count,
-            signals.installed_packages.get().len()
-        );
-        assert_eq!(computed.update_count, signals.updates.get().len());
-        assert_eq!(computed.current_mode, signals.current_mode.get());
-        assert!(computed.updates_checked);
-        assert_eq!(computed.unhealthy_count, 1);
-        assert_eq!(
-            computed.adapter_count,
-            state.adapter_manager.enabled_adapters().len()
-        );
+        assert_eq!(signals.installed_packages.get().len(), 3);
+        assert_eq!(signals.updates.get().len(), 2);
+        assert_eq!(signals.current_mode.get(), PackageMode::System);
     }
 
     /// The health banner uses the twelve and thirty percent danger tints.

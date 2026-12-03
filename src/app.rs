@@ -19,17 +19,12 @@ use std::time::{Duration, Instant};
 
 pub use crate::config::View;
 pub use crate::theme::AppTheme;
-pub use actions::{
-    active_bin_path, adapters_for, changed_between, held_by, held_keys, list_package_binaries,
-    missing_manifest, perform_search, rank_results, readable, register_new, scope_note,
-    searchable_adapter_ids, searching_adapters, subsequence_score, toggle_manager, update_outcome,
-    version_of, wholesale_outcome,
-};
+pub use actions::{readable, register_new, scope_note, searchable_adapter_ids};
 pub use message::{ConfirmAction, RepoInfo, WorkScope};
 pub use state::{
-    AdapterViewState, AppMessage, AppState, BrowseState, EscapeTarget, InstalledState,
-    ManagerLimit, OUTPUT_LOG_LINES, Question, RegisteredAdapter, RegistryTest, SettingsEdit,
-    SettingsEditScope, SettingsState, TOAST_DURATION, UpdatesState,
+    AppMessage, AppState, EscapeTarget, ManagerLimit, OUTPUT_LOG_LINES, Question,
+    RegisteredAdapter, RegistryTest, SettingsEdit, SettingsEditScope, SettingsState,
+    TOAST_DURATION,
 };
 
 use smudge::core::channel::UiSender;
@@ -38,7 +33,7 @@ use smudge::core::reactive::{Get, Read, RwSignal, Set};
 use crate::adapters::command::{CommandAdapter, DESCRIBE_ARGS};
 use crate::core::adapter::{Adapter, AdapterError, ProgressEvent, progress_key};
 use crate::core::config::ConfigFieldType;
-use crate::core::package::{InstalledPackage, Package, failure_among};
+use crate::core::package::{Package, failure_among};
 use crate::core::privilege::PackageMode;
 use crate::core::registry;
 use crate::runtime::tokio_spawn;
@@ -153,28 +148,6 @@ pub struct InstalledLine {
     pub icon_path: Option<String>,
 }
 
-/// A compact, cloneable snapshot of the active operation's label.
-#[derive(Debug, Clone, PartialEq)]
-pub struct OperationLine {
-    /// The verb naming what is being done.
-    pub operation: String,
-    /// The status of that work.
-    pub status: String,
-}
-
-/// A compact, cloneable snapshot of one batch's progress.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BatchLine {
-    /// The manager running the batch.
-    pub adapter_id: String,
-    /// How many packages are done.
-    pub completed: u32,
-    /// How many packages the batch holds.
-    pub total: u32,
-    /// How many completed packages failed.
-    pub failed: u32,
-}
-
 /// A compact, cloneable snapshot of the detail a Browse card shows.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BrowseDetailLine {
@@ -184,6 +157,9 @@ pub struct BrowseDetailLine {
     pub installed: bool,
     /// Whether the active manager can install it.
     pub can_install: bool,
+    /// The short status of an install still going, shown in place of the
+    /// Install button.
+    pub install_status: Option<String>,
     /// What the package is built as, when the manager said.
     pub pkg_type: Option<String>,
     /// Where the package is built from, when the manager said.
@@ -277,10 +253,6 @@ pub struct UiSignals {
     pub manifest_visible: RwSignal<bool>,
     /// The manager-wide flag that reveals the scope switch.
     pub mode_toggle_visible: RwSignal<bool>,
-    /// The label of the work in flight, when there is any.
-    pub active_operation: RwSignal<Option<OperationLine>>,
-    /// The adapter, counts and failures of the current batch.
-    pub batch_progress: RwSignal<Option<BatchLine>>,
     /// The names and statuses shown beside progress rows.
     pub package_progress: RwSignal<Vec<PackageLine>>,
     /// The transient messages waiting to be shown.
@@ -506,8 +478,6 @@ impl UiSignals {
             current_mode: RwSignal::new(state.current_mode),
             manifest_visible: RwSignal::new(shell::manifest_visible(state)),
             mode_toggle_visible: RwSignal::new(shell::mode_toggle_visible(state)),
-            active_operation: RwSignal::new(operation_line(state)),
-            batch_progress: RwSignal::new(batch_line(state)),
             package_progress: RwSignal::new(package_lines(state)),
             toasts: RwSignal::new(toast_lines(state)),
             toasts_open: RwSignal::new(!state.toasts.is_empty()),
@@ -595,7 +565,9 @@ impl UiSignals {
             unusable_enabled: RwSignal::new(unusable_enabled(state)),
             updates_loading: RwSignal::new(state.updates_state.loading),
             answer_input: state.answer_input.clone(),
-            manifest_status: RwSignal::new(manifest_status_text(&state.manifest_state.status)),
+            manifest_status: RwSignal::new(crate::views::manifest::manifest_status_text(
+                &state.manifest_state.status,
+            )),
             manifest_path: RwSignal::new(
                 state
                     .manifest_state
@@ -678,8 +650,6 @@ impl UiSignals {
             .publish(shell::manifest_visible(state));
         self.mode_toggle_visible
             .publish(shell::mode_toggle_visible(state));
-        self.active_operation.publish(operation_line(state));
-        self.batch_progress.publish(batch_line(state));
         self.package_progress.publish(package_lines(state));
         self.toasts.publish(toast_lines(state));
         self.toasts_open.publish(!state.toasts.is_empty());
@@ -828,7 +798,9 @@ impl UiSignals {
         self.unusable_enabled.publish(unusable_enabled(state));
         self.updates_loading.publish(state.updates_state.loading);
         self.manifest_status
-            .publish(manifest_status_text(&state.manifest_state.status));
+            .publish(crate::views::manifest::manifest_status_text(
+                &state.manifest_state.status,
+            ));
         self.manifest_path.publish(
             state
                 .manifest_state
@@ -1088,39 +1060,6 @@ pub fn view_with_signals(
         .children(crate::views::titlebar::render_resize_edges())
 }
 
-/// The root element for a state whose mirrors can be built on the spot.
-///
-/// Tests and headless harnesses use this path; the window uses
-/// [`view_with_signals`] with mirrors that outlive a single build.
-pub fn view(state: &AppState) -> impl smudge::core::element::IntoElement + use<> {
-    let signals = UiSignals::from_state(state);
-    view_with_signals(state, signals)
-}
-
-/// Formats the label the header shows for the work in flight.
-fn operation_line(state: &AppState) -> Option<OperationLine> {
-    state
-        .active_operation
-        .as_ref()
-        .map(|operation| OperationLine {
-            operation: operation.operation_type.to_string(),
-            status: operation.status.label(),
-        })
-}
-
-/// Formats the label the header shows for a batch in flight.
-fn batch_line(state: &AppState) -> Option<BatchLine> {
-    state
-        .batch_progress
-        .as_ref()
-        .map(|(adapter_id, completed, total, failed)| BatchLine {
-            adapter_id: adapter_id.clone(),
-            completed: *completed,
-            total: *total,
-            failed: *failed,
-        })
-}
-
 /// Copies the Browse card progress rows, keyed by adapter and package id.
 fn browse_progress_lines(state: &AppState) -> Vec<PackageLine> {
     let mut lines: Vec<PackageLine> = state
@@ -1331,10 +1270,17 @@ fn browse_detail_line(state: &AppState) -> Option<BrowseDetailLine> {
         .adapter_manager
         .get_adapter(&package.adapter_id)
         .is_some_and(|adapter| adapter.capabilities().can_install);
+    let key = crate::core::adapter::progress_key(&package.adapter_id, &package.id);
+    let install_status = match browse.package_progress.get(&key) {
+        Some(status) if !status.is_finished() => Some(status.short_label()),
+        _ => (browse.installing.as_deref() == Some(key.as_str()))
+            .then(|| "Installing...".to_string()),
+    };
     Some(BrowseDetailLine {
         name: package.name.clone(),
         installed: package.installed,
         can_install,
+        install_status,
         pkg_type: detail.and_then(|detail| detail.pkg_type.clone()),
         source: detail.and_then(|detail| detail.source.clone()),
         version: if package.version.is_empty() {
@@ -1518,11 +1464,6 @@ fn installed_entry_lines(state: &AppState) -> Vec<InstalledLine> {
         .collect()
 }
 
-/// Writes the manifest status as the short banner text a view can show.
-fn manifest_status_text(status: &ManifestStatus) -> String {
-    crate::views::manifest::manifest_status_line(status).text
-}
-
 /// Copies the loaded diff's rows, or an empty list when nothing was loaded.
 fn manifest_rows(status: &ManifestStatus) -> Vec<crate::views::manifest::ManifestEntryLine> {
     match status {
@@ -1628,9 +1569,6 @@ pub const APP_ID: &str = "aeris";
 /// The manager aeris ships knowing about.
 pub const SOAR_ID: &str = "soar";
 
-/// The version built into this binary, from the package manifest.
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-
 impl AppState {
     /// Builds the application's starting state.
     ///
@@ -1710,7 +1648,7 @@ impl AppState {
         state.adapter = adapter;
         state.soar_problem = soar_problem;
 
-        state.settings_state = settings_state(&state);
+        state.settings_state = SettingsState::load(&state.aeris_config, state.adapter.as_deref());
         state.search_input = RwSignal::new(String::new());
         state.answer_input = RwSignal::new(String::new());
         state.browse_state.search_query = RwSignal::new(String::new());
@@ -1757,48 +1695,6 @@ impl AppState {
         }
 
         state
-    }
-
-    /// Builds a state that sends worker results into the supplied UI channel.
-    ///
-    /// The build closure of the window owns the channel, so it can hand the
-    /// sending half here after creating it. Everything else is built by
-    /// [`AppState::new`].
-    pub fn with_ui_sender(sender: UiSender<AppMessage>) -> Self {
-        let mut state = Self::new();
-        state.ui_sender = Some(sender);
-        state
-    }
-}
-
-/// Fills the settings page from the saved choices and the active manager.
-fn settings_state(state: &AppState) -> SettingsState {
-    let Some(adapter) = state.adapter.as_ref() else {
-        return SettingsState::default();
-    };
-    let schema = adapter.config_schema();
-    let mut adapter_settings = HashMap::new();
-    if let Some(schema) = &schema {
-        for field in &schema.fields {
-            if field.aeris_managed
-                && let Some(value) = state
-                    .aeris_config
-                    .get_adapter_setting(&schema.adapter_id, &field.key)
-            {
-                adapter_settings.insert(field.key.clone(), value.to_string());
-            }
-        }
-    }
-
-    SettingsState {
-        selected_theme: state.selected_theme,
-        startup_view: state.current_view,
-        notifications: state.aeris_config.notifications.unwrap_or(true),
-        registries: state.aeris_config.registries(),
-        adapter_schema: schema,
-        current_config: adapter.initial_config().unwrap_or_default(),
-        adapter_settings,
-        ..SettingsState::default()
     }
 }
 
@@ -1952,30 +1848,6 @@ impl std::fmt::Display for View {
     }
 }
 
-/// The kind of work an operation record describes.
-pub enum OperationType {
-    /// Bringing a package onto the machine.
-    Install,
-    /// Taking a package off the machine.
-    Remove,
-    /// Bringing one package up to date.
-    Update,
-    /// Bringing every available package up to date.
-    UpdateAll,
-}
-
-impl std::fmt::Display for OperationType {
-    /// Writes the action in the progressive voice the interface uses.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            OperationType::Install => write!(f, "Installing"),
-            OperationType::Remove => write!(f, "Removing"),
-            OperationType::Update => write!(f, "Updating"),
-            OperationType::UpdateAll => write!(f, "Updating all"),
-        }
-    }
-}
-
 /// How far along an operation is, in the words its manager used.
 #[derive(Debug, Clone)]
 pub enum OperationStatus {
@@ -2055,16 +1927,6 @@ impl OperationStatus {
     }
 }
 
-/// One package's place in the current work queue.
-pub struct ActiveOperation {
-    /// What is being done to the package.
-    pub operation_type: OperationType,
-    /// The name shown to the person watching.
-    pub package_name: String,
-    /// How far the work has got.
-    pub status: OperationStatus,
-}
-
 /// How urgently a transient message should be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
@@ -2099,17 +1961,6 @@ pub struct RunPicker {
     pub package_key: String,
     /// Absolute paths of executable candidates inside the install dir.
     pub binaries: Vec<PathBuf>,
-}
-
-/// A binary the user launched via Run. Tracked so we can offer a Stop button
-/// and reap exited processes periodically.
-pub struct RunningProcess {
-    /// The identifier used to find and stop this process.
-    pub id: u64,
-    /// The name shown on the Stop button.
-    pub label: String,
-    /// The child process handle, kept so it can be killed and reaped.
-    pub child: std::process::Child,
 }
 
 /// Apply one message to the state, without calling an adapter or waiting.
@@ -2180,7 +2031,9 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             package_id,
         } => {
             let key = crate::core::adapter::progress_key(&adapter_id, &package_id);
-            record_progress(state, key, OperationStatus::Completed);
+            if progress_tracked(state, &key) {
+                record_progress(state, key, OperationStatus::Completed);
+            }
         }
         AppMessage::ProgressFailed {
             adapter_id,
@@ -2188,19 +2041,9 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             error,
         } => {
             let key = crate::core::adapter::progress_key(&adapter_id, &package_id);
-            record_progress(state, key, OperationStatus::Failed(error));
-        }
-        AppMessage::ProgressBatch {
-            adapter_id,
-            completed,
-            total,
-            failed,
-        } => {
-            state.batch_progress = if completed >= total && total > 0 {
-                None
-            } else {
-                Some((adapter_id, completed, total, failed))
-            };
+            if progress_tracked(state, &key) {
+                record_progress(state, key, OperationStatus::Failed(error));
+            }
         }
         AppMessage::Progress(event) => apply_progress(state, event),
         AppMessage::SearchResults {
@@ -2318,11 +2161,6 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             state.adapter_view.repos_loaded.insert(adapter_id, true);
             state.adapter_view.repos_version += 1;
         }
-        AppMessage::ReposList { repos, error } => {
-            state.adapter_view.repos_by_adapter = repos;
-            state.adapter_view.registry_error = error;
-            state.adapter_view.repos_version += 1;
-        }
         AppMessage::ProfilesResult {
             adapter_id,
             profiles,
@@ -2347,10 +2185,6 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                 .adapter_view
                 .profiles_loading
                 .insert(adapter_id, false);
-        }
-        AppMessage::ProfilesList { profiles, error } => {
-            state.adapter_view.profiles_by_adapter = profiles;
-            state.adapter_view.registry_error = error;
         }
         AppMessage::ReposSynced {
             adapter_id,
@@ -2432,55 +2266,6 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             state.installed_state.loaded = false;
             state.updates_state.checked = false;
         }
-        AppMessage::ManifestEdit { kind, fields } => {
-            let name = fields.get("name").cloned().unwrap_or_default();
-            let snapshot = ManifestEntrySnapshot {
-                name: if name.is_empty() {
-                    match &kind {
-                        ManifestEditKind::Edit(name) => name.clone(),
-                        ManifestEditKind::Add => String::new(),
-                    }
-                } else {
-                    name
-                },
-                version: fields.get("version").cloned().unwrap_or_default(),
-                repo: fields.get("repo").cloned().unwrap_or_default(),
-                url: fields.get("url").cloned().unwrap_or_default(),
-                github: fields.get("github").cloned().unwrap_or_default(),
-                gitlab: fields.get("gitlab").cloned().unwrap_or_default(),
-                asset_pattern: fields.get("asset_pattern").cloned().unwrap_or_default(),
-                tag_pattern: fields.get("tag_pattern").cloned().unwrap_or_default(),
-                include_prerelease: fields.contains_key("include_prerelease"),
-                build_commands: fields.get("build_commands").cloned().unwrap_or_default(),
-                build_dependencies: fields
-                    .get("build_dependencies")
-                    .cloned()
-                    .unwrap_or_default(),
-                install_patterns: fields.get("install_patterns").cloned().unwrap_or_default(),
-                profile: fields.get("profile").cloned().unwrap_or_default(),
-                pinned: fields.contains_key("pinned"),
-                binary_only: fields.contains_key("binary_only"),
-            };
-            state.manifest_state.edit = Some(ManifestEditModal {
-                kind,
-                name_input: snapshot.name.clone(),
-                version_input: snapshot.version,
-                repo_input: snapshot.repo,
-                url_input: snapshot.url,
-                github_input: snapshot.github,
-                gitlab_input: snapshot.gitlab,
-                asset_pattern_input: snapshot.asset_pattern,
-                tag_pattern_input: snapshot.tag_pattern,
-                build_commands_input: snapshot.build_commands,
-                build_dependencies_input: snapshot.build_dependencies,
-                install_patterns_input: snapshot.install_patterns,
-                profile_input: snapshot.profile,
-                include_prerelease: snapshot.include_prerelease,
-                pinned: snapshot.pinned,
-                binary_only: snapshot.binary_only,
-            });
-            state.manifest_state.pending_edit_focus = true;
-        }
         AppMessage::RegistryTestResult { url, result } => {
             let outcome = match result {
                 Ok(count) => RegistryTest::Offered(count),
@@ -2508,32 +2293,6 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                 None => state.adapter_problems.remove(&id),
             };
             state.adapter_view.unavailable = actions::load_unusable_adapters(state);
-        }
-        AppMessage::PluginRemoved { name, error } => {
-            state.adapter_view.removing_plugin = None;
-            state.adapter_view.unavailable = actions::load_unusable_adapters(state);
-            match error {
-                Some(error) => add_toast(
-                    state,
-                    ToastLevel::Error,
-                    format!("Could not remove {name}: {error}"),
-                ),
-                None => add_toast(state, ToastLevel::Success, format!("Removed {name}")),
-            }
-        }
-        AppMessage::AerisSettingsSaved { error } => {
-            state.settings_state.saving = false;
-            match error {
-                Some(error) => {
-                    state.settings_state.aeris_save_error = Some(error);
-                    state.settings_state.aeris_save_success = false;
-                }
-                None => {
-                    state.settings_state.aeris_save_error = None;
-                    state.settings_state.aeris_save_success = true;
-                    state.settings_state.aeris_dirty = false;
-                }
-            }
         }
         AppMessage::SettingsSaveFinished => {
             state.settings_state.saving = false;
@@ -2621,16 +2380,7 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             install_path,
             paths,
         } => actions::apply_run_paths(state, package_name, package_key, install_path, paths),
-        AppMessage::Launched { label, error } => match error {
-            Some(error) => add_toast(
-                state,
-                ToastLevel::Error,
-                format!("Failed to run {label}: {error}"),
-            ),
-            None => add_toast(state, ToastLevel::Info, format!("Launched {label}")),
-        },
         AppMessage::Toast { level, message } => add_toast(state, level, message),
-        AppMessage::RemoveToast { id } => state.toasts.retain(|toast| toast.id != id),
         AppMessage::ConfirmAnswer { accepted } => {
             let action = state.confirm_dialog.take();
             if accepted && let Some(action) = action {
@@ -2724,9 +2474,6 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                 state.browse_state.selected_detail = None;
             }
         },
-        AppMessage::ManifestChanged => {
-            actions::process_manifest_watch(state);
-        }
         AppMessage::ReloadManifest | AppMessage::ManifestReload => {
             actions::reload_manifest_diff(state)
         }
@@ -2739,7 +2486,6 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
         AppMessage::ManifestImportRequest => {
             state.confirm_dialog = Some(ConfirmAction::ImportInstalledManifest);
         }
-        AppMessage::ManifestImport => actions::import_installed_into_manifest(state),
         AppMessage::CreateEmptyManifest => actions::create_empty_manifest(state),
         AppMessage::SelectManifestEntry { name } => {
             let snapshot = actions::read_manifest_entry(state, &name);
@@ -2752,18 +2498,6 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
         }
         AppMessage::ToggleManifestPrune => {
             state.manifest_state.prune = !state.manifest_state.prune;
-        }
-        AppMessage::AdapterAvailability {
-            adapter_id,
-            available,
-            reason,
-        } => {
-            state
-                .adapter_manager
-                .set_adapter_enabled(&adapter_id, available);
-            if !available {
-                state.soar_problem = reason;
-            }
         }
         AppMessage::SearchEdited { query } => {
             let changed = state.browse_state.search_query.get() != query;
@@ -2779,10 +2513,6 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                     actions::perform_search(state);
                 }
             }
-        }
-        AppMessage::SearchAbandoned => {
-            state.browse_state.search_query.set(String::new());
-            actions::abandon_search(state);
         }
         AppMessage::ToggleBrowseManager { adapter_id } => {
             actions::toggle_search_manager(state, &adapter_id);
@@ -2934,23 +2664,6 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             state.settings_state.aeris_dirty = true;
             open_registry_edit(state, at, true);
         }
-        AppMessage::OpenRegistryEdit { at, url } => open_registry_edit(state, at, url),
-        AppMessage::TestRegistry { at } => test_registry(state, at),
-        AppMessage::MoveRegistry { at, up } => {
-            let to = match up {
-                true if at > 0 => at - 1,
-                false if at + 1 < state.settings_state.registries.len() => at + 1,
-                _ => return,
-            };
-            state.settings_state.registries.swap(at, to);
-            state.settings_state.aeris_dirty = true;
-        }
-        AppMessage::RemoveRegistry { at } => {
-            if at < state.settings_state.registries.len() {
-                state.settings_state.registries.remove(at);
-                state.settings_state.aeris_dirty = true;
-            }
-        }
         AppMessage::SaveAerisSettings => actions::save_aeris_settings(state),
         AppMessage::SaveAdapterSettings => actions::save_adapter_settings(state),
         AppMessage::RevertAdapterSettings => {
@@ -2966,25 +2679,6 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             actions::open_settings_edit(state, &key, &label, field_type);
         }
         AppMessage::ToggleAdapterField { key } => actions::toggle_adapter_config(state, &key),
-        AppMessage::SelectAdapterValue { key, value } => {
-            actions::apply_settings_edit_for(state, &key, value);
-        }
-        AppMessage::PickPath { key, folder } => {
-            let chosen = if folder {
-                rfd::FileDialog::new().pick_folder()
-            } else {
-                rfd::FileDialog::new().pick_file()
-            }
-            .map(|path| path.to_string_lossy().into_owned());
-            if let Some(sender) = &state.ui_sender {
-                let _ = sender.send(AppMessage::ApplyPickedPath { key, path: chosen });
-            }
-        }
-        AppMessage::ApplyPickedPath { key, path } => {
-            if let Some(path) = path {
-                actions::apply_settings_edit_for(state, &key, path);
-            }
-        }
         AppMessage::EditRegistryByName { url } => {
             if let Some(at) = registry_at(state, &url) {
                 open_registry_edit(state, at, false);
@@ -3060,7 +2754,10 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
         }
         AppMessage::RemovePlugin { adapter_id } => {
             state.adapter_manager.unregister(&adapter_id);
-            match registry::remove_plugin(&adapter_id) {
+            state.adapter_problems.remove(&adapter_id);
+            let removed = registry::remove_plugin(&adapter_id);
+            state.adapter_view.unavailable = actions::load_unusable_adapters(state);
+            match removed {
                 Ok(()) => add_toast(
                     state,
                     ToastLevel::Success,
@@ -3276,14 +2973,12 @@ fn apply_progress(state: &mut AppState, event: ProgressEvent) {
             adapter_id,
             package_id,
             phase,
-            progress_percent,
         } => apply(
             state,
             AppMessage::ProgressPhase {
                 adapter_id,
                 package_id,
                 phase,
-                progress_percent,
             },
         ),
         ProgressEvent::Status {
@@ -3332,20 +3027,6 @@ fn apply_progress(state: &mut AppState, event: ProgressEvent) {
                 adapter_id,
                 package_id,
                 error,
-            },
-        ),
-        ProgressEvent::BatchProgress {
-            adapter_id,
-            completed,
-            total,
-            failed,
-        } => apply(
-            state,
-            AppMessage::ProgressBatch {
-                adapter_id,
-                completed,
-                total,
-                failed,
             },
         ),
     }
@@ -3748,6 +3429,17 @@ fn remove_selected(state: &mut AppState) {
 }
 
 /// Remember a status everywhere a view shows the progress of one operation.
+/// Whether an operation on `key` still has a progress entry.
+///
+/// Every operation records one when it starts and clears it when it
+/// finishes, so an outcome a manager reports after that is not recorded
+/// again as a pill that never goes away.
+fn progress_tracked(state: &AppState, key: &str) -> bool {
+    state.browse_state.package_progress.contains_key(key)
+        || state.installed_state.package_progress.contains_key(key)
+        || state.updates_state.package_progress.contains_key(key)
+}
+
 fn record_progress(state: &mut AppState, key: String, status: OperationStatus) {
     state
         .browse_state
@@ -3789,12 +3481,6 @@ fn expire_toasts(state: &mut AppState) -> bool {
         .toasts
         .retain(|toast| toast.created_at.elapsed() < toast.duration);
     state.toasts.len() != before
-}
-
-/// Reload the manifest diff from an Idle state, as the watchers do.
-fn reload_manifest_diff(state: &mut AppState) {
-    state.manifest_state.status = ManifestStatus::Idle;
-    actions::reload_manifest_diff(state);
 }
 
 #[cfg(test)]
@@ -3883,7 +3569,6 @@ mod tests {
         }
     }
 
-    /// Startup registers the builtin first and ignores a second id.
     /// The constructor wires config and mode without a running app.
     #[test]
     fn constructor_new_loads_config_and_initializes_state() {
@@ -3894,6 +3579,8 @@ mod tests {
         assert_eq!(state.current_mode, state.selected_install_mode);
     }
 
+    /// Startup registers the builtin first and ignores a second id.
+    #[test]
     fn constructor_registers_builtin_then_manifests_and_ignores_duplicates() {
         let mut manager = crate::core::adapter_manager::AdapterManager::new();
         let builtin: Arc<dyn Adapter> = Arc::new(StubAdapter(stub_info(SOAR_ID, true, false)));
@@ -4087,7 +3774,7 @@ mod tests {
     }
 
     /// The seven destinations display by their interface names and default
-    /// to the dashboard, with only four offered at startup.
+    /// to the dashboard.
     #[test]
     fn view_variants_display_and_default() {
         assert_eq!(View::Dashboard.to_string(), "Dashboard");
@@ -4098,24 +3785,6 @@ mod tests {
         assert_eq!(View::Manifest.to_string(), "Manifest");
         assert_eq!(View::Settings.to_string(), "Settings");
         assert_eq!(View::default(), View::Dashboard);
-        assert_eq!(
-            View::ALL,
-            [
-                View::Dashboard,
-                View::Browse,
-                View::Installed,
-                View::Updates
-            ]
-        );
-    }
-
-    /// Operation types are named in the progressive voice.
-    #[test]
-    fn operation_types_display_exactly() {
-        assert_eq!(OperationType::Install.to_string(), "Installing");
-        assert_eq!(OperationType::Remove.to_string(), "Removing");
-        assert_eq!(OperationType::Update.to_string(), "Updating");
-        assert_eq!(OperationType::UpdateAll.to_string(), "Updating all");
     }
 
     /// Every status spells out its label and says when the work is over.
@@ -4187,13 +3856,12 @@ mod tests {
         assert_eq!(ToastLevel::Info as u8, 2);
     }
 
-    /// The app constants name the binary and the version it was built with.
+    /// The app constants name the binary and its manager.
     #[test]
     fn app_constants_are_exact() {
         assert_eq!(APP_NAME, "Aeris");
         assert_eq!(APP_ID, "aeris");
         assert_eq!(SOAR_ID, "soar");
-        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
     }
 
     /// A toast lives for five seconds: the constant and the applied record
@@ -4253,7 +3921,7 @@ mod tests {
         use crate::core::capabilities::Capabilities;
         use crate::core::package::{InstalledPackage, Package, PackageDetail};
         use crate::views::manifest::{ManifestApplyReport, ManifestDiff};
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashSet;
         use std::sync::Arc;
 
         fn package() -> Package {
@@ -4364,7 +4032,6 @@ mod tests {
                 adapter_id: "soar".into(),
                 package_id: "pkg".into(),
                 phase: "install_package".into(),
-                progress_percent: 0.5,
             },
         );
         assert_eq!(
@@ -4411,26 +4078,6 @@ mod tests {
             state.browse_state.package_progress["soar:pkg"].label(),
             "Failed: bad"
         );
-        apply(
-            &mut state,
-            AppMessage::ProgressBatch {
-                adapter_id: "soar".into(),
-                completed: 2,
-                total: 3,
-                failed: 0,
-            },
-        );
-        assert_eq!(state.batch_progress, Some(("soar".into(), 2, 3, 0)));
-        apply(
-            &mut state,
-            AppMessage::ProgressBatch {
-                adapter_id: "soar".into(),
-                completed: 3,
-                total: 3,
-                failed: 0,
-            },
-        );
-        assert_eq!(state.batch_progress, None);
         apply(
             &mut state,
             AppMessage::Progress(ProgressEvent::Download {
@@ -4615,14 +4262,6 @@ mod tests {
             },
         );
         assert_eq!(state.adapter_view.repos_error["soar"].as_str(), "offline");
-        apply(
-            &mut state,
-            AppMessage::ReposList {
-                repos: HashMap::new(),
-                error: None,
-            },
-        );
-        assert!(state.adapter_view.repos_by_adapter.is_empty());
 
         apply(
             &mut state,
@@ -4645,14 +4284,6 @@ mod tests {
             state.adapter_view.profiles_error["soar"].as_str(),
             "no profiles"
         );
-        apply(
-            &mut state,
-            AppMessage::ProfilesList {
-                profiles: HashMap::new(),
-                error: None,
-            },
-        );
-        assert!(state.adapter_view.profiles_by_adapter.is_empty());
 
         state.adapter_view.syncing = Some("__all__".into());
         apply(
@@ -4701,18 +4332,6 @@ mod tests {
         assert_eq!(
             state.manifest_state.apply_error.as_deref(),
             Some("apply failed")
-        );
-
-        apply(
-            &mut state,
-            AppMessage::ManifestEdit {
-                kind: ManifestEditKind::Add,
-                fields: HashMap::from([("name".into(), "demo".into())]),
-            },
-        );
-        assert_eq!(
-            state.manifest_state.edit.as_ref().unwrap().name_input,
-            "demo"
         );
 
         apply(
@@ -4781,29 +4400,6 @@ mod tests {
         );
         assert_eq!(state.toasts.len(), toasts_before_plugin);
 
-        state.adapter_view.removing_plugin = Some("demo".into());
-        apply(
-            &mut state,
-            AppMessage::PluginRemoved {
-                name: "demo".into(),
-                error: None,
-            },
-        );
-        assert!(state.adapter_view.removing_plugin.is_none());
-        assert_eq!(state.toasts.last().unwrap().message, "Removed demo");
-
-        state.settings_state.saving = true;
-        apply(
-            &mut state,
-            AppMessage::AerisSettingsSaved {
-                error: Some("bad config".into()),
-            },
-        );
-        assert!(!state.settings_state.saving);
-        assert_eq!(
-            state.settings_state.aeris_save_error.as_deref(),
-            Some("bad config")
-        );
         state.settings_state.saving = true;
         apply(&mut state, AppMessage::SettingsSaveFinished);
         assert!(!state.settings_state.saving);
@@ -4889,6 +4485,26 @@ mod tests {
         assert_eq!(state.toasts.last().unwrap().message, "Installed pkg");
         assert_eq!(state.browse_state.result_version, browse_version + 1);
 
+        apply(
+            &mut state,
+            AppMessage::ProgressCompleted {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+            },
+        );
+        apply(
+            &mut state,
+            AppMessage::ProgressFailed {
+                adapter_id: "soar".into(),
+                package_id: "pkg".into(),
+                error: "disk full".into(),
+            },
+        );
+        assert!(
+            !state.browse_state.package_progress.contains_key("soar:pkg"),
+            "an outcome reported after the operation finished leaves no pill"
+        );
+
         state.installed_state.removing = Some("soar@pkg@1.0".into());
         apply(
             &mut state,
@@ -4933,30 +4549,6 @@ mod tests {
             },
         );
         assert!(state.updates_state.updating.is_none());
-
-        apply(
-            &mut state,
-            AppMessage::Launched {
-                label: "demo".into(),
-                error: None,
-            },
-        );
-        assert_eq!(state.toasts.last().unwrap().message, "Launched demo");
-        apply(
-            &mut state,
-            AppMessage::Launched {
-                label: "demo".into(),
-                error: Some("missing".into()),
-            },
-        );
-        assert_eq!(
-            state.toasts.last().unwrap().message,
-            "Failed to run demo: missing"
-        );
-
-        let toast_id = state.toasts.last().unwrap().id;
-        apply(&mut state, AppMessage::RemoveToast { id: toast_id });
-        assert!(!state.toasts.iter().any(|toast| toast.id == toast_id));
 
         state.confirm_dialog = Some(ConfirmAction::Install(package(), PackageMode::User));
         apply(&mut state, AppMessage::ConfirmAnswer { accepted: false });
@@ -5033,27 +4625,16 @@ mod tests {
         let (watch_tx, watch_rx) = std::sync::mpsc::channel();
         watch_tx.send(()).unwrap();
         state.manifest_watcher_rx = Some(watch_rx);
-        apply(&mut state, AppMessage::ManifestChanged);
+        actions::process_manifest_watch(&mut state);
         assert!(state.manifest_reload_due.is_some());
         state.manifest_reload_due = Some(Instant::now() - Duration::from_secs(1));
-        apply(&mut state, AppMessage::ManifestChanged);
+        actions::process_manifest_watch(&mut state);
         assert!(state.manifest_reload_due.is_none());
         apply(&mut state, AppMessage::ReloadManifest);
         assert!(matches!(
             state.manifest_state.status,
             ManifestStatus::Idle | ManifestStatus::Failed(_) | ManifestStatus::Loading
         ));
-
-        apply(
-            &mut state,
-            AppMessage::AdapterAvailability {
-                adapter_id: "soar".into(),
-                available: false,
-                reason: Some("soar is not installed".into()),
-            },
-        );
-        assert!(!state.adapter_manager.is_enabled("soar"));
-        assert_eq!(state.soar_problem.as_deref(), Some("soar is not installed"));
 
         apply(
             &mut state,
@@ -5313,7 +4894,7 @@ mod tests {
     #[test]
     fn root_view_mounts_shell_and_overlays() {
         let state = AppState::default();
-        let _ = view(&state);
+        let _ = view_with_signals(&state, UiSignals::from_state(&state));
     }
 
     /// The mirrors follow the state after each message and each tick.
@@ -5352,15 +4933,14 @@ mod tests {
         assert!(!signals.toasts_open.get());
     }
 
-    /// A detail selection and a batch progress are mirrored for the views.
+    /// A detail selection is mirrored for the views.
     #[test]
-    fn signals_mirror_selection_and_batch_progress() {
+    fn signals_mirror_selection() {
         let mut state = AppState::default();
         let signals = UiSignals::from_state(&state);
 
         state.browse_state.selected.insert("soar:demo".into());
         state.installed_state.selected.insert("soar:other".into());
-        state.batch_progress = Some(("soar".into(), 1, 2, 0));
         signals.sync(&state);
 
         assert_eq!(
@@ -5371,9 +4951,6 @@ mod tests {
             signals.installed_selection.get(),
             vec!["soar:other".to_string()]
         );
-        let batch = signals.batch_progress.get().unwrap();
-        assert_eq!(batch.adapter_id, "soar");
-        assert_eq!((batch.completed, batch.total, batch.failed), (1, 2, 0));
     }
 
     /// The Tokio progress receiver is drained through the message pump.
@@ -5382,11 +4959,14 @@ mod tests {
         use crate::core::adapter::ProgressEvent;
 
         let mut state = AppState::default();
-        state.progress_sender.send(ProgressEvent::Status {
-            adapter_id: "soar".into(),
-            package_id: "demo".into(),
-            message: "a line".into(),
-        });
+        state
+            .progress_sender
+            .send(ProgressEvent::Status {
+                adapter_id: "soar".into(),
+                package_id: "demo".into(),
+                message: "a line".into(),
+            })
+            .expect("the receiver is held by the state");
         assert!(state.output_log.is_empty());
 
         drain_sources(&mut state);
@@ -6059,7 +5639,6 @@ mod harness_tests {
                 adapter_id: "harness".into(),
                 package_id: "phase-pkg".into(),
                 phase: "install_package".into(),
-                progress_percent: 50.0,
             },
         );
 
@@ -6151,6 +5730,11 @@ mod harness_tests {
     fn channel_delivers_completed_progress() {
         let mut mounted = mount(AppState::default());
         mounted.harness.frame();
+        record_progress(
+            &mut mounted.state.borrow_mut(),
+            "harness:completed-pkg".into(),
+            OperationStatus::Starting,
+        );
 
         send_progress(
             &mut mounted,
@@ -6188,6 +5772,11 @@ mod harness_tests {
     fn channel_delivers_failed_progress() {
         let mut mounted = mount(AppState::default());
         mounted.harness.frame();
+        record_progress(
+            &mut mounted.state.borrow_mut(),
+            "harness:failed-pkg".into(),
+            OperationStatus::Starting,
+        );
 
         send_progress(
             &mut mounted,
@@ -6219,61 +5808,6 @@ mod harness_tests {
                     |line| line.package_id == "failed-pkg" && line.status == "Failed: bad checksum"
                 ),
             "the mirror must show the failure reason"
-        );
-    }
-
-    /// `BatchProgress` clears the header batch only when the work is done and
-    /// the total is positive; a zero total never counts as a finished batch.
-    #[test]
-    fn channel_delivers_batch_progress_and_clears_it_only_when_complete() {
-        let mut mounted = mount(AppState::default());
-        mounted.harness.frame();
-
-        send_progress(
-            &mut mounted,
-            ProgressEvent::BatchProgress {
-                adapter_id: "harness".into(),
-                completed: 1,
-                total: 3,
-                failed: 0,
-            },
-        );
-        assert_eq!(
-            mounted.state.borrow().batch_progress.clone(),
-            Some(("harness".into(), 1, 3, 0))
-        );
-        let batch = mounted
-            .signals
-            .batch_progress
-            .get()
-            .expect("a batch is shown");
-        assert_eq!((batch.completed, batch.total, batch.failed), (1, 3, 0));
-
-        send_progress(
-            &mut mounted,
-            ProgressEvent::BatchProgress {
-                adapter_id: "harness".into(),
-                completed: 3,
-                total: 3,
-                failed: 0,
-            },
-        );
-        assert_eq!(mounted.state.borrow().batch_progress, None);
-        assert!(mounted.signals.batch_progress.get().is_none());
-
-        send_progress(
-            &mut mounted,
-            ProgressEvent::BatchProgress {
-                adapter_id: "harness".into(),
-                completed: 0,
-                total: 0,
-                failed: 0,
-            },
-        );
-        assert_eq!(
-            mounted.state.borrow().batch_progress.clone(),
-            Some(("harness".into(), 0, 0, 0)),
-            "a batch clears only when completed >= total > 0"
         );
     }
 

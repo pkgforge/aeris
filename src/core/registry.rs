@@ -101,8 +101,6 @@ pub struct Registry {
 pub struct RegistryMeta {
     /// The format version the listing declares.
     pub version: u32,
-    /// When the listing was published, as the listing states it.
-    pub updated: String,
 }
 
 /// One adapter the registry offers, which is a manifest and nothing more.
