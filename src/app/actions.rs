@@ -4,9 +4,9 @@
 //! Pure helpers settle the strings and orderings the views rely on. The async
 //! handlers fan out over adapters on the shared runtime and hand their results
 //! back to the UI through [`UiSender`], carrying the generation or request id
-//! that lets a stale reply be discarded. They take `&mut AppState` in place of
-//! GPUI's `cx` and `Entity`. Manifest-file edits are delegated to
-//! `crate::manifest_file`, which owns the in-place TOML reader and writer.
+//! that lets a stale reply be discarded. They take `&mut AppState`.
+//! Manifest-file edits are delegated to `crate::manifest_file`, which owns
+//! the in-place TOML reader and writer.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1270,7 +1270,7 @@ fn plugin_warning_message(name: &str, error: &crate::core::adapter::AdapterError
 ///
 /// The manifest is kept whether or not the manager it names can be reached,
 /// so installing the manager later is all it takes. The exact toasts are sent
-/// through the UI channel for T22 to show.
+/// through the UI channel to be shown.
 pub fn install_plugin(state: &mut AppState, entry: crate::core::registry::PluginEntry) {
     let id = entry.id.clone();
     let name = entry.name.clone();
@@ -2408,8 +2408,7 @@ pub fn reap_running(state: &mut AppState) -> bool {
     reaped
 }
 
-/// The tests ported from the original app root, with the exact assertions and
-/// strings of section 6.4.
+/// Tests for the actions, with the exact strings their toasts carry.
 #[cfg(test)]
 mod tests {
     use super::readable;
@@ -2840,14 +2839,14 @@ mod tests {
     }
 
     /// A manifest declaration written by these helpers reads back through
-    /// T09's configuration shapes with its version and fields intact.
+    /// the saved configuration shapes with its version and fields intact.
     #[test]
     fn a_manifest_entry_round_trips_through_the_saved_formats() {
         use crate::config::AerisConfig;
         use crate::core::registry::Source;
         use crate::views::manifest::ManifestEntrySnapshot;
 
-        let path = crate::test_scratch_dir().join("aeris-t20-round-trip.toml");
+        let path = crate::test_scratch_dir().join("aeris-manifest-round-trip.toml");
         let _ = std::fs::remove_file(&path);
         let written = ManifestEntrySnapshot {
             name: "tool".into(),
@@ -2934,10 +2933,10 @@ mod tests {
         ));
     }
 
-    /// A missing manifest file is named by the exact section 6.4 string.
+    /// A missing manifest file is named by its exact error string.
     #[test]
     fn a_missing_manifest_file_says_the_manifest_is_missing() {
-        let path = crate::test_scratch_dir().join("aeris-t20-missing.toml");
+        let path = crate::test_scratch_dir().join("aeris-manifest-file-missing.toml");
         let _ = std::fs::remove_file(&path);
         assert_eq!(
             super::check_readable(&path).unwrap_err().to_string(),
@@ -2957,7 +2956,7 @@ mod tests {
     /// A distinct directory name keeps each run's fixtures apart on disk.
     fn scratch(name: &str) -> std::path::PathBuf {
         let path = crate::test_scratch_dir().join(format!(
-            "aeris-t21-{}-{}-{}",
+            "aeris-binaries-{}-{}-{}",
             name,
             std::process::id(),
             std::time::SystemTime::now()
@@ -3001,7 +3000,7 @@ mod tests {
         }
     }
 
-    /// The last toast's message, for asserting the exact section 6.4 strings.
+    /// The last toast's message, for asserting its exact string.
     fn last_message(state: &crate::app::AppState) -> &str {
         state
             .toasts

@@ -1,8 +1,7 @@
 //! View state and the messages that move the application forward.
 //!
-//! The five view states mirror the fields their source views kept in `App`.
-//! [`AppState`] holds everything the root owns, with GPUI handles replaced by
-//! plain values, and [`AppMessage`] is what a worker sends back to the UI.
+//! [`AppState`] holds everything the root owns as plain values, and
+//! [`AppMessage`] is what a worker sends back to the UI.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -757,7 +756,7 @@ pub enum AppMessage {
         warning: Option<String>,
         /// The reason the install failed, when it did.
         error: Option<String>,
-        /// The constructed adapter, which T22 registers with `register_new`.
+        /// The constructed adapter, which the app registers with `register_new`.
         adapter: Option<RegisteredAdapter>,
     },
     /// The result of removing one registry plugin.
@@ -882,7 +881,7 @@ pub enum AppMessage {
     /// The topmost dismissible item should be closed without an answer.
     ///
     /// Carry which item the root key handler chose, so one message covers
-    /// the editor, picker and selection cases of the section 6.8 order.
+    /// the editor, picker and selection cases of the Escape order.
     DismissEscape {
         /// Which overlay or selection should be cleared.
         item: EscapeTarget,
@@ -1397,7 +1396,7 @@ mod tests {
         assert!(state.output_log.is_empty());
     }
 
-    /// The exact constants from section 6.1 are carried in this module.
+    /// The app's exact constants are carried in this module.
     #[test]
     fn app_constants_are_exact() {
         assert_eq!(SELF_WRITE_DEBOUNCE, Duration::from_millis(750));

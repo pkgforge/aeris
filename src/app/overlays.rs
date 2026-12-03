@@ -675,7 +675,7 @@ mod tests {
         }
     }
 
-    /// The toast layer keeps the exact constants from section 6.9.
+    /// The toast layer keeps its exact size and timing constants.
     #[test]
     fn toast_constants_match_the_spec() {
         assert_eq!(TOAST_MAX_WIDTH, 420.0);
@@ -708,7 +708,7 @@ mod tests {
         assert_ne!(error, info);
     }
 
-    /// The root mounts the overlays in the order section 6.8 fixes.
+    /// The root mounts the overlays in their fixed stacking order.
     #[test]
     fn overlays_mount_in_the_fixed_order() {
         assert_eq!(

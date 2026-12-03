@@ -1577,7 +1577,7 @@ impl AppState {
     /// enabled managers can actually work in. Each step is recorded in the
     /// state so the views can explain what was found. No adapter call is
     /// awaited here: the probe runs the manager's describe command directly,
-    /// as the source did during construction.
+    /// while the state is constructed.
     pub fn new() -> Self {
         let aeris_config = crate::config::AerisConfig::load();
         let selected_theme = aeris_config.theme();
@@ -3277,9 +3277,8 @@ fn apply_progress(state: &mut AppState, event: ProgressEvent) {
 
 /// Run the action a person accepted.
 ///
-/// Single-package and manifest actions go straight to the T19/T20 handlers.
-/// The four batch actions are the ones the source handles as one grouped
-/// operation per manager: they set a shared in-flight flag, ask each manager
+/// Single-package and manifest actions go straight to their handlers. The
+/// four batch actions are handled as one grouped operation per manager: they set a shared in-flight flag, ask each manager
 /// once with all its packages, then report one result for the whole batch.
 /// Their completion is delivered back through `AppMessage` so no worker
 /// writes the state directly.
@@ -4930,7 +4929,7 @@ mod tests {
         assert!(state.manifest_state.edit.is_none());
         assert!(state.manifest_state.save_error.is_some());
 
-        let missing = std::path::PathBuf::from("/does/not/exist/aeris-t25-binary");
+        let missing = std::path::PathBuf::from("/does/not/exist/aeris-binary");
         apply(
             &mut state,
             AppMessage::LaunchBinary {
@@ -6199,7 +6198,7 @@ mod harness_tests {
     /// mounts its own page. The layout dump carries widget markers rather
     /// than label text, so each page is identified by a widget only it draws
     /// (for example Browse's `TextInput`) and by its distinct node count.
-    /// All seven dumps differ, and the shell source has no stub arm.
+    /// All seven dumps differ.
     #[test]
     fn shell_navigation_mounts_all_seven_real_view_arms() {
         let mut mounted = mount(AppState::default());

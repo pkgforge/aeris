@@ -2156,7 +2156,7 @@ mod render_tests {
 mod status_tests {
     use super::{ManifestStatus, manifest_status_line};
 
-    /// A missing manifest names the exact section 6.4 error string.
+    /// A missing manifest names its exact error string.
     #[test]
     fn a_missing_manifest_uses_the_exact_error_string() {
         let line = manifest_status_line(&ManifestStatus::FileMissing);

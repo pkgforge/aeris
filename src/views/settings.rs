@@ -634,7 +634,7 @@ fn theme_choice(choice: AppTheme, sender: &Option<UiSender<AppMessage>>) -> Elem
 /// Builds the inert notifications switch from its mirror.
 ///
 /// The setting is stored and shown but sends no notification; the message
-/// pump only records the choice, as the source does.
+/// pump only records the choice.
 fn render_notifications_toggle(
     checked: &RwSignal<bool>,
     sender: &Option<UiSender<AppMessage>>,

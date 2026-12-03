@@ -296,7 +296,7 @@ pub fn smudge_theme_with(theme: AppTheme, system_dark: bool) -> smudge::core::th
 mod tests {
     use super::*;
 
-    /// The light palette converts to the twenty tuples in section 6.1.
+    /// The light palette converts to its twenty colour tuples.
     #[test]
     fn light_colors_are_the_exact_rgba8_tuples() {
         let palette = light();
@@ -374,7 +374,7 @@ mod tests {
         );
     }
 
-    /// The dark palette converts to the twenty tuples in section 6.1.
+    /// The dark palette converts to its twenty colour tuples.
     #[test]
     fn dark_colors_are_the_exact_rgba8_tuples() {
         let palette = dark();

@@ -407,7 +407,8 @@ fn installed_action_bar(
 ///
 /// A card can change after the page is built, so the checkbox, progress label,
 /// status pill and Run/Stop visibility read their mirrors inside bindings. The
-/// buttons send the messages T22 applies rather than calling a manager here.
+/// buttons send messages for the app to apply rather than calling a manager
+/// here.
 fn installed_card(
     line: &InstalledLine,
     entry: Memo<Option<InstalledLine>>,

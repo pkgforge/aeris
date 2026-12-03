@@ -21,8 +21,8 @@ use crate::styles::{font_size, radius, spacing};
 ///
 /// The sidebar sits at a fixed 200 logical pixels, the header fills the space
 /// beside it, and the selected view's page fills what remains. A key that
-/// reaches the root is offered to the Escape and Enter handlers in the order
-/// section 6.8 sets, before it is allowed to bubble further.
+/// reaches the root is offered to the Escape and Enter handlers in their
+/// priority order, before it is allowed to bubble further.
 pub fn view(state: &AppState, signals: &UiSignals) -> impl IntoElement + use<> {
     let question = signals.question.clone();
     let settings_edit = signals.settings_edit.clone();
@@ -330,7 +330,7 @@ fn header_pill(text: impl IntoElement, tint: ColorToken) -> impl IntoElement {
 /// Builds the page area for the destination currently selected.
 ///
 /// Each arm mounts its real view inside a panel that is hidden unless the
-/// matching destination is selected. T62 mounted the last one, Adapters.
+/// matching destination is selected.
 fn content(state: &AppState, signals: &UiSignals) -> AnyElement {
     let dashboard = signals.current_view.clone();
     let browse = signals.current_view.clone();
@@ -520,7 +520,7 @@ pub enum KeyAction {
     Confirm,
 }
 
-/// Chooses the Escape action in the fixed priority order of section 6.8.
+/// Chooses the Escape action in its fixed priority order.
 pub fn escape_action(context: &KeyContext) -> KeyAction {
     if context.question {
         KeyAction::DismissQuestion
@@ -741,7 +741,7 @@ mod tests {
         assert!(!mode_toggle_visible(&state));
     }
 
-    /// Escape clears the topmost item in the order section 6.8 fixes.
+    /// Escape clears the topmost item first.
     #[test]
     fn escape_follows_the_overlay_priority() {
         let mut context = KeyContext::default();
@@ -813,7 +813,7 @@ mod tests {
         assert!(!context.browse_detail);
     }
 
-    /// The dispatch holds no stub arms now that every page is mounted.
+    /// Every destination in the dispatch mounts a real page.
     #[test]
     fn dispatch_has_no_stub_arms() {
         let marker = concat!("fn ", "placeholder_");
