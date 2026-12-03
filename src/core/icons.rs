@@ -39,7 +39,7 @@ const ICON_EXTENSIONS: [&str; 2] = ["svg", "png"];
 /// channel a project already draws its icon for, changes nothing about what a
 /// program is. What is absent is anything branded apart, such as `-nightly` or
 /// `-beta`, where the same program really is drawn differently.
-const PACKAGING_SUFFIXES: [&str; 7] = [
+const PACKAGING_SUFFIXES: [&str; 10] = [
     "-bin",
     "-deb",
     "-app",
@@ -47,6 +47,9 @@ const PACKAGING_SUFFIXES: [&str; 7] = [
     "-static",
     "-git",
     "-stable",
+    "-desktop",
+    ".onelf",
+    "-onelf",
 ];
 
 /// What a package's icon might be called, the name it goes by first.
@@ -147,6 +150,7 @@ impl IconIndex {
         named(icon).find_map(|name| Some((name, self.icons.get(name)?.as_str())))
     }
 
+    /// Whether the index names no icons at all.
     pub fn is_empty(&self) -> bool {
         self.icons.is_empty()
     }
@@ -162,6 +166,7 @@ pub fn refresh_index(source: &str) -> Result<IconIndex, String> {
     refresh_into(source, index_path())
 }
 
+/// Read and parse a published set, then keep its text at the given path.
 fn refresh_into<T: Default + for<'de> Deserialize<'de>>(
     source: &str,
     keep_at: PathBuf,
@@ -177,6 +182,7 @@ fn refresh_into<T: Default + for<'de> Deserialize<'de>>(
     Ok(parsed)
 }
 
+/// Read a published set from the cache, or an empty set when it is unreadable.
 fn read_cached<T: Default + for<'de> Deserialize<'de>>(from: PathBuf) -> T {
     std::fs::read_to_string(from)
         .ok()
@@ -184,6 +190,7 @@ fn read_cached<T: Default + for<'de> Deserialize<'de>>(from: PathBuf) -> T {
         .unwrap_or_default()
 }
 
+/// Read a source from the network when fetchable, or from a local path.
 fn read(source: &str) -> Result<String, String> {
     if is_fetchable(source) {
         return ureq::get(source)
@@ -223,8 +230,6 @@ pub fn cached_icon(icon: &str) -> Option<PathBuf> {
 pub fn fetch_icon(index: &IconIndex, icon: &str) -> Result<PathBuf, String> {
     let (url, name) = match (index.url_of(icon), index.file_name(icon)) {
         (Some(url), Some(name)) => (url, name),
-        // An icon named outright rather than published: fetched as given, and
-        // kept under the digest of where it came from.
         _ if is_fetchable(icon) => (icon.to_string(), digest_of(icon)),
         _ => return Err(format!("nothing publishes an icon for {icon}")),
     };
@@ -270,28 +275,37 @@ fn digest_of(url: &str) -> String {
     digest
 }
 
+/// Where fetched icons are kept.
 fn icon_dir() -> PathBuf {
     cache_dir().join("icons")
 }
 
+/// Where the published exceptions are kept.
 fn map_path() -> PathBuf {
     cache_dir().join("icons.toml")
 }
 
+/// Where the published index is kept.
 fn index_path() -> PathBuf {
     cache_dir().join("index.toml")
 }
 
+/// The aeris cache directory under the user's cache home.
 fn cache_dir() -> PathBuf {
     crate::xdg::cache_home().join("aeris")
 }
 
 /// Whether what is on disk is old enough to be worth reading again.
 pub fn is_stale(within: std::time::Duration) -> bool {
-    let Ok(written) = std::fs::metadata(index_path()).and_then(|m| m.modified()) else {
+    [index_path(), map_path()]
+        .into_iter()
+        .any(|path| file_is_stale(&path, within))
+}
+
+fn file_is_stale(path: &std::path::Path, within: std::time::Duration) -> bool {
+    let Ok(written) = std::fs::metadata(path).and_then(|metadata| metadata.modified()) else {
         return true;
     };
-
     written
         .elapsed()
         .map(|since| since > within)
@@ -300,8 +314,12 @@ pub fn is_stale(within: std::time::Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    //! Checks mapping precedence, suffix fallback, index URLs, staleness and
+    //! fetchability.
+
     use super::*;
 
+    /// An exception map with one shared and one manager-specific entry.
     fn exceptions() -> IconMap {
         toml::from_str(
             r#"
@@ -315,6 +333,7 @@ mod tests {
         .expect("the sample should read")
     }
 
+    /// An index naming two published icons.
     fn index() -> IconIndex {
         toml::from_str(
             r#"
@@ -328,6 +347,7 @@ mod tests {
         .expect("the sample should read")
     }
 
+    /// A package nobody has spoken for is drawn with its own name.
     #[test]
     fn a_package_nobody_has_spoken_for_is_drawn_with_its_own_name() {
         assert_eq!(
@@ -337,6 +357,7 @@ mod tests {
         );
     }
 
+    /// One package can be drawn with another name.
     #[test]
     fn one_package_can_be_drawn_with_another_name() {
         assert_eq!(
@@ -346,6 +367,7 @@ mod tests {
         );
     }
 
+    /// Saying it of a name says it of how that was packaged.
     #[test]
     fn saying_it_of_a_name_says_it_of_how_that_was_packaged() {
         let map: IconMap = toml::from_str(
@@ -369,6 +391,7 @@ mod tests {
         }
     }
 
+    /// A manager that means something else by a name wins.
     #[test]
     fn a_manager_that_means_something_else_by_a_name_wins() {
         let map = exceptions();
@@ -381,6 +404,7 @@ mod tests {
         );
     }
 
+    /// An icon is asked for where the index says it is.
     #[test]
     fn an_icon_is_asked_for_where_the_index_says_it_is() {
         let index = index();
@@ -393,6 +417,7 @@ mod tests {
         assert_eq!(index.file_name("krita").as_deref(), Some("krita.png"));
     }
 
+    /// A suffix saying how it was packaged is not part of the name.
     #[test]
     fn a_suffix_saying_how_it_was_packaged_is_not_part_of_the_name() {
         let index = index();
@@ -415,6 +440,7 @@ mod tests {
         );
     }
 
+    /// More than one suffix comes off.
     #[test]
     fn more_than_one_suffix_comes_off() {
         let index: IconIndex = toml::from_str(
@@ -434,6 +460,7 @@ mod tests {
         );
     }
 
+    /// A package with an icon of its own keeps it.
     #[test]
     fn a_package_with_an_icon_of_its_own_keeps_it() {
         let index: IconIndex = toml::from_str(
@@ -454,6 +481,7 @@ mod tests {
         );
     }
 
+    /// A package the index does not name is never asked for.
     #[test]
     fn a_package_the_index_does_not_name_is_never_asked_for() {
         let index = index();
@@ -465,6 +493,7 @@ mod tests {
         );
     }
 
+    /// An icon named outright is kept under the digest of where it came from.
     #[test]
     fn an_icon_named_outright_is_kept_under_the_digest_of_where_it_came_from() {
         let one = digest_of("https://example.invalid/a.png");
@@ -473,5 +502,18 @@ mod tests {
         assert_eq!(one, digest_of("https://example.invalid/a.png"));
         assert_ne!(one, other);
         assert!(!one.contains('/'), "a digest has to be a usable file name");
+    }
+
+    /// A URL icon is kept under a digest of exactly thirty-two hex characters.
+    #[test]
+    fn a_url_icon_is_kept_under_a_thirty_two_character_digest() {
+        let digest = digest_of("https://example.invalid/a.png");
+
+        assert_eq!(digest.len(), 32);
+        assert!(
+            digest
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
     }
 }

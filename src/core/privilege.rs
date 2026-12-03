@@ -11,8 +11,10 @@ use std::process::{Command, ExitStatus};
 /// Whose packages an operation is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PackageMode {
+    /// Packages installed for the current user.
     #[default]
     User,
+    /// Packages installed system wide.
     System,
 }
 
@@ -29,8 +31,11 @@ impl std::fmt::Display for PackageMode {
 /// also the binary, which is what [`detect_elevator`] looked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElevatorType {
+    /// The `sudo` command.
     Sudo,
+    /// The `doas` command.
     Doas,
+    /// The `pkexec` command.
     Pkexec,
 }
 
@@ -96,11 +101,15 @@ pub fn elevated(
 /// dismissal has one of its own; everything else it refuses keeps the 127 it
 /// starts with.
 const DISMISSED: i32 = 126;
+/// The exit code pkexec keeps when it refuses for any other reason.
 const NOT_AUTHORISED: i32 = 127;
 
+/// What pkexec calls a prompt the user dismissed.
 const WAS_DISMISSED: &str = "the password prompt was dismissed";
+/// What pkexec says when no authentication agent is running in the session.
 const NO_AGENT: &str = "nothing was there to ask for a password. \
      A polkit authentication agent has to be running in this session";
+/// What pkexec says when the user is not authorised to run the command.
 const NOT_ALLOWED: &str = "not authorised to run this";
 /// Where pkexec refused without saying which of the two it was.
 const REFUSED: &str = "not authorised, and there may be no polkit authentication agent \
@@ -125,9 +134,8 @@ pub fn refused(elevator: ElevatorType, status: ExitStatus, said: &str) -> Option
     }
 }
 
+/// Reads pkexec's own words first and only then its exit code.
 fn pkexec_refused(status: ExitStatus, said: &str) -> Option<String> {
-    // pkexec says which of these it was, and says it on stderr as well as to
-    // the log, so the wording is worth reading before the exit code.
     let lowered = said.to_ascii_lowercase();
     if lowered.contains("request dismissed") {
         return Some(WAS_DISMISSED.into());
@@ -139,9 +147,6 @@ fn pkexec_refused(status: ExitStatus, said: &str) -> Option<String> {
         return Some(NOT_ALLOWED.into());
     }
 
-    // Read the exit code only when nothing was said. A manager can exit 126 or
-    // 127 for reasons of its own, but it would have complained on the way out,
-    // and by then pkexec is only passing that code along.
     if !said.trim().is_empty() {
         return None;
     }
@@ -152,9 +157,13 @@ fn pkexec_refused(status: ExitStatus, said: &str) -> Option<String> {
     }
 }
 
+/// Why asking for more rights could not be attempted at all.
 #[derive(Debug, thiserror::Error)]
 pub enum PrivilegeError {
-    #[error("no way to ask for more rights was found. One of pkexec, sudo or doas has to be installed")]
+    /// No suitable elevation command is installed.
+    #[error(
+        "no way to ask for more rights was found. One of pkexec, sudo or doas has to be installed"
+    )]
     NoElevatorFound,
 }
 
@@ -163,8 +172,8 @@ mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
 
+    /// Builds an exit status carrying the given code.
     fn exited(code: i32) -> ExitStatus {
-        // The wait status packs the exit code into the high byte.
         ExitStatus::from_raw(code << 8)
     }
 
@@ -179,7 +188,6 @@ mod tests {
 
     #[test]
     fn a_missing_agent_is_told_apart_from_being_turned_down() {
-        // pkexec has a message of its own for each, and both leave it on 127.
         let none = "Error executing command as another user: No authentication agent found.";
         assert_eq!(
             refused(ElevatorType::Pkexec, exited(NOT_AUTHORISED), none).as_deref(),
@@ -199,7 +207,6 @@ mod tests {
             refused(ElevatorType::Pkexec, exited(DISMISSED), "").as_deref(),
             Some(WAS_DISMISSED)
         );
-        // Nothing said means the two 127s cannot be separated, so say both.
         assert_eq!(
             refused(ElevatorType::Pkexec, exited(NOT_AUTHORISED), "  \n ").as_deref(),
             Some(REFUSED)
@@ -208,7 +215,6 @@ mod tests {
 
     #[test]
     fn a_manager_exiting_127_is_left_to_speak_for_itself() {
-        // The code alone would say "not authorised", which would be wrong.
         let said = "pacstall: command not found";
         assert_eq!(
             refused(ElevatorType::Pkexec, exited(NOT_AUTHORISED), said),

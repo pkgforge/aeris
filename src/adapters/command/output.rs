@@ -7,6 +7,12 @@ use serde_json::{Map, Value};
 use super::manifest::{Format, Op};
 
 /// Drop the escape sequences a manager writing for a terminal leaves behind.
+///
+/// A control sequence runs until a byte in the `@` to `~` range. An operating
+/// system command carries a payload of its own, such as the target of a
+/// hyperlink, and ends at a bell or at the string terminator: an escape
+/// followed by a backslash. Everything in between is addressed to the
+/// terminal, not to the reader. Any other escape takes only the byte after it.
 pub fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -18,7 +24,6 @@ pub fn strip_ansi(text: &str) -> String {
         }
 
         match chars.next() {
-            // A control sequence runs until a byte in the @ to ~ range.
             Some('[') => {
                 for next in chars.by_ref() {
                     if ('@'..='~').contains(&next) {
@@ -26,25 +31,17 @@ pub fn strip_ansi(text: &str) -> String {
                     }
                 }
             }
-            // An operating system command carries a payload of its own, such
-            // as the target of a hyperlink, and ends at a bell or at the
-            // string terminator. Everything in between is addressed to the
-            // terminal, not to the reader.
             Some(']') => {
                 while let Some(next) = chars.next() {
                     match next {
                         '\u{7}' => break,
-                        '\u{1b}' => {
-                            // The string terminator is ESC followed by \.
-                            if chars.next() == Some('\\') {
-                                break;
-                            }
+                        '\u{1b}' if chars.next() == Some('\\') => {
+                            break;
                         }
                         _ => {}
                     }
                 }
             }
-            // Any other escape takes only the byte after it.
             _ => {}
         }
     }
@@ -163,6 +160,9 @@ fn key_value(op: &Op, printed: &str) -> Option<Value> {
     (!record.is_empty()).then_some(Value::Object(record))
 }
 
+/// Read the named groups one line of text matched into a record.
+///
+/// A line without a match, or a match without a named group, yields nothing.
 fn captures(pattern: &regex::Regex, line: &str) -> Option<Value> {
     let found = pattern.captures(line)?;
     let mut record = Map::new();
@@ -214,6 +214,7 @@ pub fn text(record: &Value, fields: &HashMap<String, String>, key: &str) -> Opti
     }
 }
 
+/// Read a mapped field as a number, accepting a size written out as text too.
 pub fn number(record: &Value, fields: &HashMap<String, String>, key: &str) -> Option<u64> {
     let name = fields.get(key)?;
     let value = record.get(name)?;
@@ -250,6 +251,7 @@ fn size(text: &str) -> Option<u64> {
     (bytes.is_finite() && bytes >= 0.0).then(|| bytes.round() as u64)
 }
 
+/// Read a mapped field as a boolean.
 pub fn flag(record: &Value, fields: &HashMap<String, String>, key: &str) -> Option<bool> {
     let name = fields.get(key)?;
     record.get(name)?.as_bool()
@@ -279,9 +281,12 @@ pub fn fill(template: &str, values: &HashMap<String, String>) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
+    //! Checks parsing of manager output in every format, and cleaning it.
+
     use super::*;
     use crate::adapters::command::manifest;
 
+    /// Build an operation with the given TOML body.
     fn op(body: &str) -> Op {
         let text = format!(
             r#"
@@ -303,6 +308,7 @@ command = "demo"
             .expect("should have the operation")
     }
 
+    /// A JSON document is read through the path its operation names.
     #[test]
     fn a_json_document_is_read_through_its_path() {
         let op = op(r#"args = ["x"]
@@ -317,6 +323,7 @@ output = { format = "json", select = "$.items[*]" }"#);
         assert_eq!(found[0]["name"], "a");
     }
 
+    /// A selection with no matching field reads as no records.
     #[test]
     fn a_path_that_matches_nothing_reads_as_empty() {
         let op = op(r#"args = ["x"]
@@ -325,6 +332,7 @@ output = { format = "json", select = "$.missing[*]" }"#);
         assert!(found.is_empty());
     }
 
+    /// A newline-delimited stream reads one record per non-empty line.
     #[test]
     fn a_stream_reads_a_record_a_line() {
         let op = op(r#"args = ["x"]
@@ -334,6 +342,7 @@ output = { format = "ndjson" }"#);
         assert_eq!(found.len(), 2);
     }
 
+    /// Plain text yields the named captures of its pattern, past any header.
     #[test]
     fn plain_text_is_read_through_its_pattern() {
         let op = op(r#"args = ["x"]
@@ -345,6 +354,7 @@ pattern = "^(?P<name>\\S+)\\s+(?P<version>\\S+)$""#);
         assert_eq!(found[1]["version"], "2.0");
     }
 
+    /// Colour codes are stripped before a line pattern is applied.
     #[test]
     fn colour_is_removed_before_a_pattern_runs() {
         let op = op(r#"args = ["x"]
@@ -354,6 +364,7 @@ pattern = "^(?P<name>\\S+)$""#);
         assert_eq!(found[0]["name"], "foo");
     }
 
+    /// A repeated field joins its values, and an empty list reads as nothing.
     #[test]
     fn several_of_something_reads_as_a_list() {
         let record: Value = serde_json::from_str(
@@ -371,14 +382,12 @@ pattern = "^(?P<name>\\S+)$""#);
             Some("https://a.example, https://b.example")
         );
         assert_eq!(text(&record, &fields, "single").as_deref(), Some("MIT"));
-        // Nothing to show is not the same as an empty list to show.
         assert_eq!(text(&record, &fields, "license"), None);
     }
 
+    /// A bell-terminated hyperlink leaves only the words it wrapped.
     #[test]
     fn a_hyperlink_leaves_only_the_words_it_wrapped() {
-        // Pacstall marks up its repository names as clickable links, and the
-        // address is addressed to the terminal rather than to a reader.
         let linked = concat!(
             "\u{1b}[0;32mneofetch \u{1b}[0;35m@ \u{1b}[0;36m",
             "\u{1b}]8;;https://github.com/pacstall/pacstall-programs/tree/master\u{7}",
@@ -392,19 +401,19 @@ pattern = "^(?P<name>\\S+)$""#);
         );
     }
 
+    /// A string-terminator hyperlink ends just as a bell-terminated one does.
     #[test]
     fn a_hyperlink_closed_the_other_way_is_understood_too() {
-        // The string terminator is as valid an ending as a bell.
         let linked = "\u{1b}]8;;https://example.invalid\u{1b}\\name\u{1b}]8;;\u{1b}\\";
         assert_eq!(strip_ansi(linked), "name");
     }
 
+    /// A block of named values becomes one record, with repeats kept as a list.
     #[test]
     fn a_block_of_named_values_reads_as_one_thing() {
         let op = op(r#"args = ["x"]
 output = { format = "keyvalue", separator = "=" }"#);
 
-        // As pacstall prints it, tabs and repeated names and all.
         let printed = concat!(
             "--- github:pacstall/pacstall-programs ---\n",
             "pkgbase = hello-rhino-bin\n",
@@ -419,15 +428,14 @@ output = { format = "keyvalue", separator = "=" }"#);
         assert_eq!(found.len(), 1, "a block describes one thing");
         assert_eq!(found[0]["pkgver"], "2025.2");
         assert_eq!(found[0]["pkgdesc"], "Rhino Linux Welcome Screen");
-        // The line with no separator is not a named value.
         assert!(found[0].get("--- github").is_none());
-        // Named twice, so kept as both.
         assert_eq!(
             found[0]["depends"],
             serde_json::json!(["libssl-dev", "gettext"])
         );
     }
 
+    /// A colon separates a name from its value unless one is configured.
     #[test]
     fn a_colon_is_what_separates_a_name_by_default() {
         let op = op(r#"args = ["x"]
@@ -436,10 +444,10 @@ output = { format = "keyvalue" }"#);
         let found =
             records(&op, "name: hello\nversion: 1.2\nempty:\n", false).expect("should read");
         assert_eq!(found[0]["version"], "1.2");
-        // Nothing after the separator is nothing to record.
         assert!(found[0].get("empty").is_none());
     }
 
+    /// Text with no named values offers no records.
     #[test]
     fn nothing_named_reads_as_nothing() {
         let op = op(r#"args = ["x"]
@@ -448,6 +456,7 @@ output = { format = "keyvalue" }"#);
         assert!(records(&op, "no names here\n", false).unwrap().is_empty());
     }
 
+    /// Filling a template fails when any placeholder has no value.
     #[test]
     fn a_template_takes_the_first_form_it_can_complete() {
         let values = HashMap::from([
@@ -463,6 +472,7 @@ output = { format = "keyvalue" }"#);
         );
     }
 
+    /// Human-readable sizes and bare byte counts convert to the same number.
     #[test]
     fn a_size_written_for_a_person_is_read_as_bytes() {
         assert_eq!(size("247.54 KiB"), Some(253_481));
@@ -476,6 +486,7 @@ output = { format = "keyvalue" }"#);
         assert_eq!(size("12 parsecs"), None);
     }
 
+    /// A numeric size field and a written size both read as a number.
     #[test]
     fn a_number_field_reads_both_a_number_and_a_written_size() {
         let fields = HashMap::from([("size".to_string(), "size".to_string())]);

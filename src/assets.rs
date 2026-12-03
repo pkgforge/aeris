@@ -1,39 +1,25 @@
-//! The icons drawn from vectors rather than from a font.
-//!
-//! Compiled in rather than read from disk, so aeris stays the single file it
-//! is shipped as.
+//! The vector assets the application draws, embedded in the binary.
 
-use std::borrow::Cow;
+/// The close-window icon's bytes, so it can be drawn in a chosen colour.
+pub const CLOSE_ICON_BYTES: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icons/close.svg"
+));
 
-use gpui::{AssetSource, Result, SharedString};
+/// The generic package icon's bytes, so it can be drawn in a chosen colour.
+pub const PACKAGE_ICON_BYTES: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icons/package.svg"
+));
 
-/// Where an icon lives, and the bytes it is.
-const ICONS: &[(&str, &[u8])] = &[
-    (
-        "icons/close.svg",
-        include_bytes!("../assets/icons/close.svg"),
-    ),
-    (
-        "icons/package.svg",
-        include_bytes!("../assets/icons/package.svg"),
-    ),
-];
-
-pub struct Assets;
-
-impl AssetSource for Assets {
-    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        Ok(ICONS
-            .iter()
-            .find(|(name, _)| *name == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
-    }
-
-    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        Ok(ICONS
-            .iter()
-            .filter(|(name, _)| name.starts_with(path))
-            .map(|(name, _)| SharedString::from(*name))
-            .collect())
-    }
+/// Replaces the SVG's `currentColor` with a concrete colour.
+pub fn svg_with_color(source: &[u8], color: &str) -> Vec<u8> {
+    String::from_utf8_lossy(source)
+        .replace("currentColor", color)
+        .into_bytes()
 }
+
+/// The check mark drawn inside a selected package's box.
+///
+/// Embedded as bytes because the bundled font has no glyph for it reliably.
+pub const CHECK_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><path d="M2 6.5 4.5 9 10 3.5" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;

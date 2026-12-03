@@ -8,14 +8,20 @@ use std::path::Path;
 
 use crate::views::manifest::ManifestEntrySnapshot;
 
+/// Why a manifest could not be loaded.
 #[derive(Debug, Clone)]
 pub enum ManifestLoadError {
+    /// The file the manager named is not there.
     FileMissing,
+    /// The file is not valid TOML.
     Parse(String),
+    /// The file could not be read for another reason.
     Other(String),
 }
 
+/// Render the load error for display to a person.
 impl std::fmt::Display for ManifestLoadError {
+    /// Show the error in words a person can act on.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::FileMissing => write!(f, "Manifest file is missing"),
@@ -25,6 +31,7 @@ impl std::fmt::Display for ManifestLoadError {
     }
 }
 
+/// Split a written-in list into trimmed, non-empty pieces.
 pub fn split_list(s: &str, sep: char) -> Vec<String> {
     s.split(sep)
         .map(|p| p.trim().to_string())
@@ -32,6 +39,7 @@ pub fn split_list(s: &str, sep: char) -> Vec<String> {
         .collect()
 }
 
+/// Set or remove a text key in an inline table.
 fn upsert_str_inline(t: &mut toml_edit::InlineTable, key: &str, value: &str) {
     if value.is_empty() {
         t.remove(key);
@@ -40,6 +48,7 @@ fn upsert_str_inline(t: &mut toml_edit::InlineTable, key: &str, value: &str) {
     }
 }
 
+/// Set or remove a boolean key in an inline table.
 fn upsert_bool_inline(t: &mut toml_edit::InlineTable, key: &str, value: bool) {
     if value {
         t.insert(key, true.into());
@@ -48,6 +57,7 @@ fn upsert_bool_inline(t: &mut toml_edit::InlineTable, key: &str, value: bool) {
     }
 }
 
+/// Set or remove a text key in a full table.
 fn upsert_str_table(t: &mut toml_edit::Table, key: &str, value: &str) {
     if value.is_empty() {
         t.remove(key);
@@ -56,6 +66,7 @@ fn upsert_str_table(t: &mut toml_edit::Table, key: &str, value: &str) {
     }
 }
 
+/// Set or remove a boolean key in a full table.
 fn upsert_bool_table(t: &mut toml_edit::Table, key: &str, value: bool) {
     if value {
         t.insert(key, toml_edit::value(true));
@@ -64,6 +75,7 @@ fn upsert_bool_table(t: &mut toml_edit::Table, key: &str, value: bool) {
     }
 }
 
+/// Write a snapshot's fields into the inline table an entry already used.
 fn upsert_inline_fields(
     t: &mut toml_edit::InlineTable,
     snap: &crate::views::manifest::ManifestEntrySnapshot,
@@ -141,6 +153,7 @@ fn upsert_inline_fields(
     }
 }
 
+/// Write a snapshot's fields into the full table an entry already used.
 fn upsert_table_fields(
     t: &mut toml_edit::Table,
     snap: &crate::views::manifest::ManifestEntrySnapshot,
@@ -209,6 +222,7 @@ fn upsert_table_fields(
     }
 }
 
+/// Open a manifest as an editable document, starting one when absent.
 fn read_or_new(path: &Path) -> std::result::Result<toml_edit::DocumentMut, String> {
     if path.exists() {
         let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -222,6 +236,7 @@ fn read_or_new(path: &Path) -> std::result::Result<toml_edit::DocumentMut, Strin
     }
 }
 
+/// Write a document through a temporary file, then rename it into place.
 fn atomic_write(path: &Path, doc: &toml_edit::DocumentMut) -> std::result::Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -280,7 +295,6 @@ pub fn read_entry(
         ..Default::default()
     };
 
-    // A declaration is either the version on its own or a table saying more.
     if let Some(version) = spec.as_str() {
         snapshot.version = unstarred(version);
         return Ok(Some(snapshot));
@@ -375,8 +389,6 @@ pub fn write_entry(
     );
     let was_table = matches!(existing, Some(toml_edit::Item::Table(_)));
     let existed = existing.is_some();
-    // Anything the user wrote above the declaration belongs to its key, and
-    // replacing the entry would otherwise take it along.
     let surroundings = packages
         .key(&snapshot.name)
         .map(|key| key.leaf_decor().clone());
@@ -440,7 +452,7 @@ pub fn replace_packages(
     atomic_write(path, &document)
 }
 
-/// A declaration that accepts any version is written as `*` and shown empty.
+/// Show a declaration accepting any version as an empty box.
 fn unstarred(version: &str) -> String {
     if version == "*" {
         String::new()
@@ -449,6 +461,7 @@ fn unstarred(version: &str) -> String {
     }
 }
 
+/// Write an empty box as a declaration accepting any version.
 fn starred(version: &str) -> String {
     if version.is_empty() {
         "*".to_string()
@@ -458,15 +471,18 @@ fn starred(version: &str) -> String {
 }
 
 #[cfg(test)]
+/// Tests for the in-place manifest reader and writer.
 mod tests {
     use super::*;
 
+    /// A fixture path in the test scratch directory, free of earlier runs.
     fn scratch(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("aeris-manifest-{name}.toml"));
+        let path = crate::test_scratch_dir().join(format!("aeris-manifest-{name}.toml"));
         let _ = std::fs::remove_file(&path);
         path
     }
 
+    /// A version on its own writes and reads as a simple declaration.
     #[test]
     fn a_declaration_with_nothing_but_a_version_stays_simple() {
         let path = scratch("simple");
@@ -487,6 +503,7 @@ mod tests {
         assert!(read.repo.is_empty());
     }
 
+    /// An empty version writes as a star and reads back as empty.
     #[test]
     fn accepting_any_version_is_written_as_a_star_and_read_back_empty() {
         let path = scratch("any-version");
@@ -508,6 +525,7 @@ mod tests {
         assert_eq!(read.version, "");
     }
 
+    /// Every field of a detailed declaration survives a round trip.
     #[test]
     fn a_declaration_saying_more_survives_a_round_trip() {
         let path = scratch("detailed");
@@ -541,6 +559,7 @@ mod tests {
         assert_eq!(read.install_patterns, "bin/*, share/*");
     }
 
+    /// Comments above the declaration and around it stay in place.
     #[test]
     fn what_the_user_wrote_around_a_declaration_is_left_alone() {
         let path = scratch("comments");
@@ -564,6 +583,7 @@ mod tests {
         assert!(written.contains(r#"eza = "2.0""#), "{written}");
     }
 
+    /// A declaration that is not there reads as nothing.
     #[test]
     fn a_declaration_that_is_not_there_reads_as_nothing() {
         let path = scratch("missing");
@@ -573,6 +593,7 @@ mod tests {
         assert!(read_entry(&path, "rg").expect("should read").is_none());
     }
 
+    /// Removing and replacing declarations leaves a readable manifest.
     #[test]
     fn removing_and_replacing_leave_the_file_readable() {
         let path = scratch("replace");

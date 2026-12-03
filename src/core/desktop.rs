@@ -14,6 +14,7 @@ use std::{
 /// decoding a 512 pixel image to draw it at 28 is waste.
 const PREFERRED_ICON_SIZE: u32 = 64;
 
+/// The extensions an icon may be published under.
 const ICON_EXTENSIONS: [&str; 3] = ["svg", "png", "xpm"];
 
 /// One application, as its desktop entry describes it.
@@ -31,8 +32,11 @@ pub struct DesktopEntry {
 /// Every desktop entry found, indexed by what a package might be called.
 #[derive(Debug, Default)]
 pub struct Desktop {
+    /// The entries in the order they were found.
     entries: Vec<DesktopEntry>,
+    /// The index of the entry that installs each named binary.
     by_binary: HashMap<String, usize>,
+    /// The index of the entry named after each desktop file.
     by_stem: HashMap<String, usize>,
 }
 
@@ -95,11 +99,15 @@ impl Desktop {
 /// A file may carry further groups describing actions, and those repeat `Name`
 /// and `Exec` for something else entirely.
 struct Parsed {
+    /// The one line summary the entry carries.
     comment: Option<String>,
+    /// The named icon the entry carries.
     icon: Option<String>,
+    /// The binary the entry runs.
     binary: Option<String>,
 }
 
+/// Read the first `[Desktop Entry]` group of a desktop entry.
 fn parse(text: &str) -> Option<Parsed> {
     let mut name = None;
     let mut comment = None;
@@ -139,7 +147,6 @@ fn parse(text: &str) -> Option<Parsed> {
         }
     }
 
-    // A entry without a name is not an entry the specification recognises.
     if hidden || name.is_none() {
         return None;
     }
@@ -179,8 +186,6 @@ pub fn icon_path(icon: &str) -> Option<PathBuf> {
     let mut best: Option<(u32, PathBuf)> = None;
 
     for root in icon_dirs() {
-        // A theme directory holds its sizes; a directory of loose icons, such
-        // as pixmaps, holds them directly.
         if let Some(found) = in_flat_dir(&root, icon) {
             best = better(best, (PREFERRED_ICON_SIZE, found));
         }
@@ -236,6 +241,7 @@ fn size_of(directory: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// Find an icon of a known extension directly inside a directory.
 fn in_flat_dir(dir: &Path, icon: &str) -> Option<PathBuf> {
     ICON_EXTENSIONS.iter().find_map(|ext| {
         let candidate = dir.join(format!("{icon}.{ext}"));
@@ -254,6 +260,7 @@ fn exact_or_extended(path: &Path) -> Option<PathBuf> {
     in_flat_dir(path.parent()?, name)
 }
 
+/// The directories desktop entries are read from, in trust order.
 fn application_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![crate::xdg::data_home().join("applications")];
     dirs.extend(
@@ -264,6 +271,7 @@ fn application_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// The directories icon themes are read from, in trust order.
 fn icon_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![crate::xdg::data_home().join("icons")];
 
@@ -281,8 +289,11 @@ fn icon_dirs() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    //! Checks desktop entry parsing, command names and icon size selection.
+
     use super::*;
 
+    /// Only the first group of a desktop entry is read.
     #[test]
     fn only_the_first_group_is_read() {
         let parsed = parse(
@@ -304,6 +315,7 @@ mod tests {
         assert_eq!(parsed.icon.as_deref(), Some("firedragon"));
     }
 
+    /// A command is named without its path or its arguments.
     #[test]
     fn a_command_is_named_without_its_path_or_arguments() {
         assert_eq!(
@@ -317,11 +329,13 @@ mod tests {
         assert_eq!(binary_of("").as_deref(), None);
     }
 
+    /// An entry that asks not to be shown is skipped.
     #[test]
     fn an_entry_that_asks_not_to_be_shown_is_skipped() {
         assert!(parse("[Desktop Entry]\nName=Hidden\nNoDisplay=true\n").is_none());
     }
 
+    /// The size a theme directory holds is read from its name.
     #[test]
     fn the_size_a_theme_directory_holds_is_read_from_its_name() {
         assert_eq!(size_of("128x128"), 128);
@@ -331,6 +345,7 @@ mod tests {
         assert_eq!(size_of("apps"), 0);
     }
 
+    /// The size nearest the one drawn wins.
     #[test]
     fn the_size_nearest_the_one_drawn_wins() {
         let small = better(None, (32, PathBuf::from("small")));
