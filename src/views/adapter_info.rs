@@ -299,10 +299,6 @@ fn adapter_cards(
     sender: Option<UiSender<AppMessage>>,
 ) -> AnyElement {
     column()
-        .gap(Size {
-            width: spacing::MD,
-            height: spacing::MD,
-        })
         .child(
             for_each(
                 {
@@ -1393,10 +1389,6 @@ fn unavailable_cards(
     sender: Option<UiSender<AppMessage>>,
 ) -> AnyElement {
     column()
-        .gap(Size {
-            width: spacing::SM,
-            height: spacing::SM,
-        })
         .width(pct(100.0))
         .child(
             for_each(
@@ -1430,7 +1422,11 @@ fn unavailable_cards(
                     render_unusable_card(&info, &reason, flag, &sender.clone())
                 },
             )
-            .column(),
+            .column()
+            .gap(Size {
+                width: spacing::SM,
+                height: spacing::SM,
+            }),
         )
         .into_any()
 }
@@ -1444,10 +1440,6 @@ fn profile_rows(
 ) -> AnyElement {
     let id = adapter_id.clone();
     column()
-        .gap(Size {
-            width: spacing::XS,
-            height: spacing::XS,
-        })
         .width(pct(100.0))
         .child(
             for_each(
@@ -1517,7 +1509,11 @@ fn profile_rows(
                     row.into_any()
                 },
             )
-            .column(),
+            .column()
+            .gap(Size {
+                width: spacing::XS,
+                height: spacing::XS,
+            }),
         )
         .into_any()
 }
@@ -1532,10 +1528,6 @@ fn repo_rows(
 ) -> AnyElement {
     let id = adapter_id.clone();
     column()
-        .gap(Size {
-            width: spacing::SM,
-            height: spacing::SM,
-        })
         .width(pct(100.0))
         .child(
             for_each(
@@ -1555,7 +1547,11 @@ fn repo_rows(
                     render_repo_card(&repo, &id, mode.clone(), syncing.clone(), &sender.clone())
                 },
             )
-            .column(),
+            .column()
+            .gap(Size {
+                width: spacing::SM,
+                height: spacing::SM,
+            }),
         )
         .into_any()
 }

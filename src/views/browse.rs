@@ -1135,10 +1135,6 @@ fn extra_detail_rows(detail: &RwSignal<Option<crate::app::BrowseDetailLine>>) ->
     let hidden = detail.clone();
     column()
         .width(pct(100.0))
-        .gap(Size {
-            width: 10.0,
-            height: 10.0,
-        })
         .hidden(move || hidden.get().is_none_or(|line| line.extra.is_empty()))
         .child(
             for_each(
@@ -1146,7 +1142,11 @@ fn extra_detail_rows(detail: &RwSignal<Option<crate::app::BrowseDetailLine>>) ->
                 |(label, _)| label.clone(),
                 |(label, value)| detail_row(&label, &value),
             )
-            .column(),
+            .column()
+            .gap(Size {
+                width: 10.0,
+                height: 10.0,
+            }),
         )
         .into_any()
 }
