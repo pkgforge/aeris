@@ -371,6 +371,8 @@ pub struct UiSignals {
     pub repo_sync_error: RwSignal<Option<String>>,
     /// The plugins offered by the registries, as the Adapters page shows them.
     pub registry_plugins: RwSignal<Vec<crate::core::registry::PluginEntry>>,
+    /// The registry plugins the Available Plugins list offers.
+    pub offered_plugins: RwSignal<Vec<OfferedPlugin>>,
     /// Whether a registry listing is in flight.
     pub registry_loading: RwSignal<bool>,
     /// Why the registry listing failed, when it did.
@@ -583,6 +585,7 @@ impl UiSignals {
             repo_syncing: RwSignal::new(state.adapter_view.syncing.clone()),
             repo_sync_error: RwSignal::new(state.adapter_view.sync_error.clone()),
             registry_plugins: RwSignal::new(state.adapter_view.registry_plugins.clone()),
+            offered_plugins: RwSignal::new(offered_plugins(state)),
             registry_loading: RwSignal::new(state.adapter_view.registry_loading),
             registry_error: RwSignal::new(state.adapter_view.registry_error.clone()),
             registry_count: RwSignal::new(state.adapter_view.registry_count),
@@ -810,6 +813,7 @@ impl UiSignals {
             .publish(state.adapter_view.sync_error.clone());
         self.registry_plugins
             .publish(state.adapter_view.registry_plugins.clone());
+        self.offered_plugins.publish(offered_plugins(state));
         self.registry_loading
             .publish(state.adapter_view.registry_loading);
         self.registry_error
@@ -1237,6 +1241,65 @@ fn adapter_cards(state: &AppState) -> Vec<(crate::core::adapter::AdapterInfo, bo
     let mut cards = state.adapter_manager.list_adapters_with_status();
     cards.sort_by(|(a, _), (b, _)| b.is_builtin.cmp(&a.is_builtin));
     cards
+}
+
+/// A registry plugin as the Available Plugins list offers it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfferedPlugin {
+    /// The registry's entry for the plugin.
+    pub entry: crate::core::registry::PluginEntry,
+    /// The adapter version already on disk, when there is one.
+    pub held_version: Option<String>,
+    /// The command a plugin kept on disk but not in use still needs.
+    pub waiting_for: Option<String>,
+    /// Whether the registry offers a newer manifest than the one on disk.
+    pub has_update: bool,
+}
+
+/// Lists the registry plugins worth offering.
+///
+/// An adapter already added is offered again only when the registry has a
+/// newer manifest. The disk is read here rather than when the listing
+/// arrives, so adding or removing a plugin changes its card.
+fn offered_plugins(state: &AppState) -> Vec<OfferedPlugin> {
+    use crate::core::registry;
+
+    if state.adapter_view.registry_plugins.is_empty() {
+        return Vec::new();
+    }
+    let added: Vec<String> = state
+        .adapter_manager
+        .list_adapters_with_status()
+        .into_iter()
+        .map(|(info, _)| info.id)
+        .chain(
+            state
+                .adapter_view
+                .unavailable
+                .iter()
+                .map(|(info, _)| info.id.clone()),
+        )
+        .collect();
+    state
+        .adapter_view
+        .registry_plugins
+        .iter()
+        .filter_map(|entry| {
+            let is_added = added.contains(&entry.id);
+            let has_update = registry::update_for(entry).is_some();
+            if is_added && !has_update {
+                return None;
+            }
+            Some(OfferedPlugin {
+                entry: entry.clone(),
+                held_version: registry::installed_plugin_version(&entry.id),
+                waiting_for: (!is_added)
+                    .then(|| registry::installed_needs(&entry.id))
+                    .flatten(),
+                has_update,
+            })
+        })
+        .collect()
 }
 
 /// Lists the live enable flags of the unusable managers, keyed by id.

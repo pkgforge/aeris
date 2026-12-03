@@ -13,19 +13,18 @@ use std::rc::Rc;
 
 use smudge::core::channel::UiSender;
 use smudge::core::element::{AnyElement, for_each};
-use smudge::core::reactive::RwSignal;
+use smudge::core::reactive::{Memo, RwSignal};
 use smudge::core::style::Edges;
 use smudge::core::theme::ColorValue;
 use smudge::prelude::*;
 
-use crate::app::{AppMessage, AppState, RepoInfo, UiSignals};
+use crate::app::{AppMessage, AppState, OfferedPlugin, RepoInfo, UiSignals};
 use crate::components::button::{outlined_button, sized_button};
 use crate::components::shown::shown;
 use crate::core::adapter::{AdapterInfo, HealthStatus};
 use crate::core::capabilities::Capabilities;
 use crate::core::privilege::PackageMode;
 use crate::core::profile::Profile;
-use crate::core::registry::PluginEntry;
 use crate::styles::{font_size, radius, spacing};
 
 /// The exact sentence shown when a manager reports no paths of its own.
@@ -206,31 +205,29 @@ pub fn render_adapter_info(state: &AppState, signals: &UiSignals) -> impl IntoEl
         loading_section,
     ));
 
-    let plugin_rows = plugins.clone();
-    let plugin_installing = installing.clone();
-    let plugin_count = count.clone();
-    let plugin_sender = sender.clone();
-    let plugin_section = column().gap(Size {
-        width: spacing::MD,
-        height: spacing::MD,
-    });
-    let plugin_section = plugin_section.child(plugin_cards(
-        plugin_rows.clone(),
-        plugin_installing.clone(),
-        plugin_count.clone(),
-        plugin_sender.clone(),
-    ));
-    let plugin_rows_hidden = plugins.clone();
+    let offered = signals.offered_plugins.clone();
+    let offered_when = offered.clone();
+    let offered_loading = loading.clone();
     content = content.child(hidden_section(
-        move || !plugin_rows_hidden.get().is_empty(),
-        plugin_section,
+        move || !offered_when.get().is_empty() && !offered_loading.get(),
+        plugin_cards(
+            offered.clone(),
+            installing.clone(),
+            count.clone(),
+            sender.clone(),
+        ),
     ));
 
     let listed_plugins = plugins.clone();
+    let listed_offered = offered.clone();
     let listed_loading = loading.clone();
     let listed = label("All available plugins are installed.").text_size(font_size::BODY);
     content = content.child(hidden_section(
-        move || !listed_plugins.get().is_empty() && !listed_loading.get(),
+        move || {
+            !listed_plugins.get().is_empty()
+                && listed_offered.get().is_empty()
+                && !listed_loading.get()
+        },
         listed,
     ));
 
@@ -1226,17 +1223,24 @@ pub fn render_unusable_card(
 
 /// Builds one card for a plugin a registry offers.
 ///
-/// The version is named as an adapter version, and the source is named only
-/// when more than one registry took part. The action and its Installing...
-/// feedback are read from mirrors inside bindings, so a worker starting or
-/// finishing repaints only the button that shows it.
+/// The version is named as an adapter version, with the one on disk first
+/// when an update is offered, and the source is named only when more than
+/// one registry took part. The action and its Installing... feedback are
+/// read from mirrors inside bindings, so a worker starting or finishing
+/// repaints only the button that shows it.
 pub fn render_registry_card(
-    entry: &PluginEntry,
-    installing: RwSignal<bool>,
-    waiting_for: Option<String>,
+    offered: &OfferedPlugin,
+    installing: Memo<bool>,
     sources_count: RwSignal<usize>,
     sender: &Option<UiSender<AppMessage>>,
 ) -> AnyElement {
+    let entry = &offered.entry;
+    let version = match &offered.held_version {
+        Some(held) if held != &entry.version => {
+            format!("adapter v{held} \u{2192} v{}", entry.version)
+        }
+        _ => format!("adapter v{}", entry.version),
+    };
     let mut header = row()
         .align_items(Align::Center)
         .gap(Size {
@@ -1245,7 +1249,7 @@ pub fn render_registry_card(
         })
         .child(label(entry.name.clone()).text_size(font_size::BODY))
         .child(
-            label(format!("adapter v{}", entry.version))
+            label(version)
                 .text_size(font_size::SMALL)
                 .text_color(ColorToken::TEXT_MUTED),
         );
@@ -1259,44 +1263,41 @@ pub fn render_registry_card(
 
     let install_sender = sender.clone();
     let wanted = entry.clone();
-    let button_when = installing.clone();
-    let text = match (&waiting_for, crate::core::registry::update_for(entry)) {
-        (Some(_), _) => "Check again".to_string(),
-        (None, Some(_)) => "Update adapter".to_string(),
-        (None, None) => "Install".to_string(),
+    let waiting = offered.waiting_for.is_some();
+    let text = match (waiting, offered.has_update) {
+        (true, _) => "Check again",
+        (false, true) => "Update adapter",
+        (false, false) => "Install",
     };
-    let action = column()
-        .child(shown(
-            {
-                let when = button_when.clone();
-                move || !when.get()
-            },
-            {
-                let text = text.clone();
-                move || {
-                    let install_sender = install_sender.clone();
-                    let wanted = wanted.clone();
-                    sized_button(text.clone(), font_size::SMALL)
-                        .primary()
-                        .on_press(move || {
-                            if let Some(sender) = &install_sender {
-                                let _ = sender.send(AppMessage::InstallPlugin {
-                                    entry: wanted.clone(),
-                                });
-                            }
-                        })
-                        .into_any()
-                }
-            },
-        ))
-        .child(shown(
-            move || button_when.get(),
-            || {
-                label("Installing...")
-                    .text_size(font_size::SMALL)
-                    .into_any()
-            },
-        ));
+    let button = sized_button(text, font_size::SMALL)
+        .padding_xy(Size {
+            width: spacing::SM,
+            height: spacing::XS,
+        })
+        .corner_radius(radius::MD)
+        .style_children(|style| {
+            style.paint.text_color = Some(Color::WHITE.into());
+        })
+        .on_press(move || {
+            if let Some(sender) = &install_sender {
+                let _ = sender.send(AppMessage::InstallPlugin {
+                    entry: wanted.clone(),
+                });
+            }
+        });
+    let button = if waiting {
+        button.background(ColorToken::SURFACE)
+    } else {
+        button.primary()
+    };
+    let button_hidden = installing.clone();
+    let action = row()
+        .child(button.hidden(move || button_hidden.get()))
+        .child(
+            label("Installing...")
+                .text_size(font_size::SMALL)
+                .hidden(move || !installing.get()),
+        );
 
     let mut card = column()
         .width(pct(100.0))
@@ -1316,7 +1317,7 @@ pub fn render_registry_card(
                 .text_size(font_size::SMALL)
                 .text_color(ColorToken::TEXT_MUTED),
         );
-    if let Some(command) = &waiting_for {
+    if let Some(command) = &offered.waiting_for {
         card = card.child(
             label(format!(
                 "Added, but the {command} command is not installed yet"
@@ -1325,7 +1326,7 @@ pub fn render_registry_card(
             .text_color(ColorToken("warning")),
         );
     }
-    card.child(row().child(action)).into_any()
+    card.child(action).into_any()
 }
 
 /// Builds the badges naming the operations a manager supports.
@@ -1559,48 +1560,41 @@ fn repo_rows(
         .into_any()
 }
 
-/// Builds one card per plugin, reading the in-flight and count mirrors.
+/// Builds one card per offered plugin, reading the in-flight and count
+/// mirrors.
+///
+/// A card is keyed by its whole offer, so adding or removing the plugin
+/// rebuilds the card with its new action.
 fn plugin_cards(
-    plugins: RwSignal<Vec<PluginEntry>>,
+    offered: RwSignal<Vec<OfferedPlugin>>,
     installing: RwSignal<Option<String>>,
     count: RwSignal<usize>,
     sender: Option<UiSender<AppMessage>>,
 ) -> AnyElement {
-    column()
-        .gap(Size {
-            width: spacing::SM,
-            height: spacing::SM,
-        })
-        .width(pct(100.0))
-        .child(
-            for_each(
-                move || plugins.get(),
-                |entry: &PluginEntry| entry.id.clone(),
-                move |entry: PluginEntry| {
-                    let installing_when = installing.clone();
-                    let id = entry.id.clone();
-                    let busy = RwSignal::new(installing_when.get().as_deref() == Some(id.as_str()));
-                    let watch_install = installing_when.clone();
-                    let watch_id = id.clone();
-                    let watch_busy = busy.clone();
-                    smudge::core::reactive::RenderEffect::new(move || {
-                        let live = watch_install.get().as_deref() == Some(watch_id.as_str());
-                        if watch_busy.get() != live {
-                            watch_busy.set(live);
-                        }
-                    });
-                    let waiting = registry_needs(&entry);
-                    render_registry_card(&entry, busy, waiting, count.clone(), &sender.clone())
-                },
+    for_each(
+        move || offered.get(),
+        |offer: &OfferedPlugin| {
+            (
+                offer.entry.id.clone(),
+                offer.held_version.clone(),
+                offer.waiting_for.clone(),
+                offer.has_update,
             )
-            .column(),
-        )
-        .into_any()
-}
-
-/// Names the command a plugin already on disk is still missing.
-fn registry_needs(entry: &PluginEntry) -> Option<String> {
-    crate::core::registry::installed_needs(&entry.id)
+        },
+        move |offer: OfferedPlugin| {
+            let id = offer.entry.id.clone();
+            let installing = installing.clone();
+            let busy = Memo::new(move || installing.get().as_deref() == Some(id.as_str()));
+            render_registry_card(&offer, busy, count.clone(), &sender.clone())
+        },
+    )
+    .column()
+    .width(pct(100.0))
+    .gap(Size {
+        width: spacing::LG,
+        height: spacing::LG,
+    })
+    .into_any()
 }
 
 /// Turns a health status into the short label a badge shows.
