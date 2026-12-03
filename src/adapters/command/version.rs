@@ -4,8 +4,10 @@
 ///
 /// Managers print anything from a bare number to a sentence, so the first
 /// token that starts with a digit is taken, with a leading `v` dropped.
+/// Terminal colour codes are removed first, so a coloured warning printed
+/// before the version is not mistaken for one.
 pub fn extract(output: &str) -> Option<String> {
-    output
+    strip_escapes(output)
         .split_whitespace()
         .filter_map(|token| {
             let token = token.strip_prefix('v').unwrap_or(token);
@@ -15,6 +17,26 @@ pub fn extract(output: &str) -> Option<String> {
                 .then(|| trimmed.to_string())
         })
         .next()
+}
+
+/// Removes the terminal control sequences, such as colours, from `text`.
+fn strip_escapes(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            plain.push(c);
+            continue;
+        }
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    plain
 }
 
 /// Whether `found` is at least `required`, compared segment by segment.
@@ -61,6 +83,13 @@ mod tests {
     //! Checks extracting a version and comparing versions segment by segment.
 
     use super::*;
+
+    /// A coloured warning printed before the version is skipped.
+    #[test]
+    fn a_coloured_warning_before_the_version_is_skipped() {
+        let printed = "Missing command(s): \u{1b}[0;32mwget\u{1b}[0m\n10.4.1\n";
+        assert_eq!(extract(printed).as_deref(), Some("10.4.1"));
+    }
 
     /// A version is found beside a manager name and in several written forms.
     #[test]
