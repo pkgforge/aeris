@@ -1677,16 +1677,22 @@ impl AppState {
             }
         }
 
-        for result in crate::adapters::command::load_all() {
-            match result {
+        for (path, manifest) in crate::adapters::command::manifest::discover() {
+            let id = manifest.id.clone();
+            match CommandAdapter::new(manifest, Some(path)) {
                 Ok(manifest_adapter) => {
-                    log::info!("Loaded adapter: {}", manifest_adapter.info().id);
+                    log::info!("Loaded adapter: {id}");
                     register_new(
                         &mut state.adapter_manager,
                         Arc::new(manifest_adapter) as Arc<dyn Adapter>,
                     );
                 }
-                Err(error) => log::warn!("Failed to load adapter: {error}"),
+                Err(error) => {
+                    log::warn!("Failed to load adapter {id}: {error}");
+                    state
+                        .adapter_problems
+                        .insert(id, actions::problem_text(&error));
+                }
             }
         }
 
@@ -2486,19 +2492,26 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             state.settings_state.registry_tests.insert(url, outcome);
         }
         AppMessage::PluginInstalled {
+            id,
             name,
             warning,
             error,
             adapter,
         } => {
-            let _ = (name, warning, error);
+            let _ = (name, error);
             state.adapter_view.installing_plugin = None;
             if let Some(adapter) = adapter {
                 register_new(&mut state.adapter_manager, adapter.0);
             }
+            match warning {
+                Some(reason) => state.adapter_problems.insert(id, reason),
+                None => state.adapter_problems.remove(&id),
+            };
+            state.adapter_view.unavailable = actions::load_unusable_adapters(state);
         }
         AppMessage::PluginRemoved { name, error } => {
             state.adapter_view.removing_plugin = None;
+            state.adapter_view.unavailable = actions::load_unusable_adapters(state);
             match error {
                 Some(error) => add_toast(
                     state,
@@ -4731,6 +4744,7 @@ mod tests {
         apply(
             &mut state,
             AppMessage::PluginInstalled {
+                id: "demo".into(),
                 name: "demo".into(),
                 warning: None,
                 error: None,
@@ -4743,16 +4757,22 @@ mod tests {
         apply(
             &mut state,
             AppMessage::PluginInstalled {
+                id: "demo".into(),
                 name: "demo".into(),
-                warning: Some("Added demo, but too old".into()),
+                warning: Some("demo is 1, older than the 2 this needs".into()),
                 error: None,
                 adapter: None,
             },
         );
         assert_eq!(state.toasts.len(), toasts_before_plugin);
+        assert_eq!(
+            state.adapter_problems.get("demo").map(String::as_str),
+            Some("demo is 1, older than the 2 this needs")
+        );
         apply(
             &mut state,
             AppMessage::PluginInstalled {
+                id: "demo".into(),
                 name: "demo".into(),
                 warning: None,
                 error: Some("Could not add demo: offline".into()),

@@ -1256,14 +1256,12 @@ pub fn fetch_registry(state: &mut AppState) {
 }
 
 /// The exact warning shown when a plugin was added but its manager is absent.
-fn plugin_warning_message(name: &str, error: &crate::core::adapter::AdapterError) -> String {
-    use crate::core::adapter::AdapterError;
-
-    let reason = match error {
-        AdapterError::PluginError(said) => said.clone(),
+/// Says why a manager could not be used, in the words a card or toast shows.
+pub fn problem_text(error: &crate::core::adapter::AdapterError) -> String {
+    match error {
+        crate::core::adapter::AdapterError::PluginError(said) => said.clone(),
         other => other.to_string(),
-    };
-    format!("Added {name}, but {reason}")
+    }
 }
 
 /// Fetch a plugin's manifest and start using it.
@@ -1287,6 +1285,9 @@ pub fn install_plugin(state: &mut AppState, entry: crate::core::registry::Plugin
     let added_name = name.clone();
     let warning_name = name.clone();
     let failed_name = name;
+    let added_id = id.clone();
+    let warning_id = id.clone();
+    let failed_id = id.clone();
     tokio_spawn(async move {
         let result = fetched
             .await
@@ -1297,6 +1298,7 @@ pub fn install_plugin(state: &mut AppState, entry: crate::core::registry::Plugin
                     send(
                         &ui_sender,
                         AppMessage::PluginInstalled {
+                            id: added_id,
                             name: added_name.clone(),
                             warning: None,
                             error: None,
@@ -1314,21 +1316,22 @@ pub fn install_plugin(state: &mut AppState, entry: crate::core::registry::Plugin
                     );
                 }
                 Err(error) => {
-                    let message = plugin_warning_message(&warning_name, &error);
-                    send(
-                        &ui_sender,
-                        AppMessage::PluginInstalled {
-                            name: warning_name,
-                            warning: Some(message.clone()),
-                            error: None,
-                            adapter: None,
-                        },
-                    );
+                    let reason = problem_text(&error);
                     send(
                         &ui_sender,
                         AppMessage::Toast {
                             level: ToastLevel::Error,
-                            message,
+                            message: format!("Added {warning_name}, but {reason}"),
+                        },
+                    );
+                    send(
+                        &ui_sender,
+                        AppMessage::PluginInstalled {
+                            id: warning_id,
+                            name: warning_name,
+                            warning: Some(reason),
+                            error: None,
+                            adapter: None,
                         },
                     );
                 }
@@ -1338,6 +1341,7 @@ pub fn install_plugin(state: &mut AppState, entry: crate::core::registry::Plugin
                 send(
                     &ui_sender,
                     AppMessage::PluginInstalled {
+                        id: failed_id,
                         name: failed_name,
                         warning: None,
                         error: Some(message.clone()),
@@ -1529,7 +1533,11 @@ pub fn load_unusable_adapters(state: &AppState) -> Vec<(AdapterInfo, String)> {
             .filter(|(_, manifest)| state.adapter_manager.get_adapter(&manifest.id).is_none())
             .map(|(path, manifest)| {
                 let capabilities = capabilities_from(&manifest);
-                let reason = format!("{} is not installed", manifest.detect.command);
+                let reason = state
+                    .adapter_problems
+                    .get(&manifest.id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{} is not installed", manifest.detect.command));
 
                 (
                     AdapterInfo {
@@ -1566,15 +1574,12 @@ pub fn retry_adapter(state: &mut AppState, id: String) {
     match CommandAdapter::new(manifest, Some(path)) {
         Ok(adapter) => {
             register_new(&mut state.adapter_manager, Arc::new(adapter));
+            state.adapter_problems.remove(&id);
             toast(state, ToastLevel::Success, format!("{name} is ready"));
         }
         Err(error) => {
-            use crate::core::adapter::AdapterError;
-
-            let reason = match &error {
-                AdapterError::PluginError(said) => said.clone(),
-                other => other.to_string(),
-            };
+            let reason = problem_text(&error);
+            state.adapter_problems.insert(id, reason.clone());
             toast(
                 state,
                 ToastLevel::Error,
@@ -2753,24 +2758,13 @@ mod tests {
         assert_eq!(merged[0].source, "work");
     }
 
-    /// A plugin whose manager is missing is still added, with the reason in
-    /// the exact warning toast install_plugin sends.
+    /// A manager's own explanation is the reason a card or toast shows.
     #[test]
-    fn a_manager_missing_after_install_says_so_in_the_warning() {
+    fn a_plugin_error_reads_as_the_reason_it_gives() {
         use crate::core::adapter::AdapterError;
 
-        let name = "Demo";
         let error = AdapterError::PluginError("demo is not installed".into());
-        let reason = match &error {
-            AdapterError::PluginError(said) => said.clone(),
-            other => other.to_string(),
-        };
-        let message = format!("Added {name}, but {reason}");
-        assert_eq!(message, "Added Demo, but demo is not installed");
-        assert_eq!(
-            super::plugin_warning_message(name, &error),
-            "Added Demo, but demo is not installed"
-        );
+        assert_eq!(super::problem_text(&error), "demo is not installed");
     }
 
     /// A prune confirmation names the first five removals and counts the rest.

@@ -351,6 +351,8 @@ pub struct AppState {
     pub adapter: Option<Arc<dyn crate::core::adapter::Adapter>>,
     /// Why soar could not be used, for the adapters page to explain.
     pub soar_problem: Option<String>,
+    /// Why each manifest on disk could not be used, by adapter id.
+    pub adapter_problems: HashMap<String, String>,
     /// Where the manager keeps its files, read once at startup.
     pub paths: HashMap<String, String>,
     /// What the desktop entries on disk say about installed packages.
@@ -466,6 +468,7 @@ impl Default for AppState {
             aeris_config: AerisConfig::default(),
             adapter: None,
             soar_problem: None,
+            adapter_problems: HashMap::new(),
             paths: HashMap::new(),
             desktop: Arc::new(Desktop::default()),
             icon_index: Arc::new(IconIndex::default()),
@@ -750,9 +753,11 @@ pub enum AppMessage {
     },
     /// The result of installing one registry plugin.
     PluginInstalled {
+        /// The id of the plugin.
+        id: String,
         /// The name of the plugin.
         name: String,
-        /// The reason the install was incomplete, when it was.
+        /// Why the added plugin cannot be used yet, when it cannot.
         warning: Option<String>,
         /// The reason the install failed, when it did.
         error: Option<String>,
@@ -1603,6 +1608,7 @@ mod tests {
                 result: Ok(2),
             },
             AppMessage::PluginInstalled {
+                id: "demo".into(),
                 name: "demo".into(),
                 warning: None,
                 error: None,
