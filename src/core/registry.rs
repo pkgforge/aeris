@@ -273,7 +273,7 @@ pub fn merge(listings: Vec<Vec<PluginEntry>>) -> Vec<PluginEntry> {
 
     for listing in listings {
         for entry in listing {
-            if seen.iter().any(|id| *id == entry.id) {
+            if seen.contains(&entry.id) {
                 continue;
             }
             seen.push(entry.id.clone());

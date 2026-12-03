@@ -148,7 +148,7 @@ impl CommandAdapter {
     ///
     /// A built-in can be turned off but not taken away, so there is always
     /// something to turn back on.
-    pub fn as_builtin(mut self) -> Self {
+    pub fn into_builtin(mut self) -> Self {
         self.info.is_builtin = true;
         self
     }

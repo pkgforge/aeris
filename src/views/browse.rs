@@ -1497,7 +1497,7 @@ pub fn want_icons_for<'a>(
 /// finishes.
 pub fn pump_icon_queue(state: &mut AppState) {
     pump_icon_queue_with(state, |future| {
-        let _ = crate::runtime::tokio_spawn(future);
+        drop(crate::runtime::tokio_spawn(future));
     });
 }
 
@@ -1609,8 +1609,7 @@ mod tests {
             &mut state,
             AppMessage::PackageDetail {
                 request_id: 8,
-                package: package("demo"),
-                detail: Ok(newer.clone()),
+                detail: Ok(Box::new(newer.clone())),
             },
         );
         assert!(state.browse_state.detail_loading);
@@ -1620,15 +1619,14 @@ mod tests {
             &mut state,
             AppMessage::PackageDetail {
                 request_id: 7,
-                package: package("demo"),
-                detail: Ok(PackageDetail {
+                detail: Ok(Box::new(PackageDetail {
                     package: package("demo"),
                     pkg_type: None,
                     source: None,
                     build_date: None,
                     download_url: None,
                     extra: Vec::new(),
-                }),
+                })),
             },
         );
         assert!(!state.browse_state.detail_loading);
@@ -1640,8 +1638,7 @@ mod tests {
             &mut state,
             AppMessage::PackageDetail {
                 request_id: 9,
-                package: package("demo"),
-                detail: Ok(newer.clone()),
+                detail: Ok(Box::new(newer.clone())),
             },
         );
         let shown = state.browse_state.selected_detail.as_ref().unwrap();

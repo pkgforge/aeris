@@ -35,7 +35,7 @@ use crate::manifest_file::{
 /// the detail panel with no snapshot; the selection itself still stands.
 pub fn read_manifest_entry(state: &AppState, name: &str) -> Option<ManifestEntrySnapshot> {
     manifest_path(state)
-        .and_then(|path| read_entry(&path, &name).ok())
+        .and_then(|path| read_entry(&path, name).ok())
         .flatten()
 }
 
@@ -689,8 +689,7 @@ pub fn load_package_detail(state: &mut AppState, package: Package) {
             &ui_sender,
             AppMessage::PackageDetail {
                 request_id,
-                package,
-                detail: result.map_err(|error| error.to_string()),
+                detail: result.map(Box::new).map_err(|error| error.to_string()),
             },
         );
     });
@@ -1972,20 +1971,19 @@ pub fn apply_manifest_edit(state: &mut AppState) {
         state.manifest_state.edit = Some(edit);
         return;
     }
-    if let ManifestEditKind::Edit(original) = &edit.kind {
-        if original != &snapshot.name {
-            if let Some(path) = manifest_path(state) {
-                mark_self_write(state);
-                if let Err(error) = remove_entry(&path, original) {
-                    state.manifest_state.save_error = Some(error.clone());
-                    toast(
-                        state,
-                        ToastLevel::Error,
-                        format!("Manifest save failed: {error}"),
-                    );
-                    return;
-                }
-            }
+    if let ManifestEditKind::Edit(original) = &edit.kind
+        && original != &snapshot.name
+        && let Some(path) = manifest_path(state)
+    {
+        mark_self_write(state);
+        if let Err(error) = remove_entry(&path, original) {
+            state.manifest_state.save_error = Some(error.clone());
+            toast(
+                state,
+                ToastLevel::Error,
+                format!("Manifest save failed: {error}"),
+            );
+            return;
         }
     }
 
@@ -2151,16 +2149,16 @@ pub fn process_manifest_watch(state: &mut AppState) -> bool {
             Some(Instant::now() + Duration::from_millis(MANIFEST_RELOAD_COALESCE_MS));
     }
 
-    if let Some(due) = state.manifest_reload_due {
-        if Instant::now() >= due {
-            state.manifest_reload_due = None;
-            if state.manifest_state.edit.is_none() {
-                reload_manifest_diff(state);
-                return true;
-            }
-            state.manifest_reload_due =
-                Some(Instant::now() + Duration::from_millis(MANIFEST_RELOAD_COALESCE_MS));
+    if let Some(due) = state.manifest_reload_due
+        && Instant::now() >= due
+    {
+        state.manifest_reload_due = None;
+        if state.manifest_state.edit.is_none() {
+            reload_manifest_diff(state);
+            return true;
         }
+        state.manifest_reload_due =
+            Some(Instant::now() + Duration::from_millis(MANIFEST_RELOAD_COALESCE_MS));
     }
     false
 }
@@ -2694,7 +2692,7 @@ mod tests {
         };
         let first = vec![offer("work", "1.0.0")];
         let second = vec![offer("pkgforge", "9.9.9")];
-        let sources = vec![Source::Url("file:///first.toml".into())];
+        let sources = [Source::Url("file:///first.toml".into())];
         assert_eq!(sources.len(), 1);
 
         let merged = merge(vec![first, second]);
@@ -2738,15 +2736,13 @@ mod tests {
         assert!(prune);
         assert_eq!(listed.len(), 7);
 
-        let shown = format!(
-            "{}",
-            listed
-                .iter()
-                .take(5)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        let shown = listed
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+            .to_string();
         let more = listed.len().saturating_sub(5);
         let message = if more > 0 {
             format!("Apply manifest with prune? (User) This will remove: {shown} and {more} more.")

@@ -243,7 +243,7 @@ pub fn config_field_lines(state: &AppState) -> Vec<ConfigFieldLine> {
                 resolved_display(edit.as_ref(), current.as_ref(), field.default.as_ref());
             let checked = as_bool(edit.as_ref())
                 .or_else(|| as_bool(current.as_ref()))
-                .unwrap_or_else(|| matches!(field.default, Some(ConfigValue::Bool(true))));
+                .unwrap_or(matches!(field.default, Some(ConfigValue::Bool(true))));
             let options = match &field.field_type {
                 ConfigFieldType::Select(options) => options.clone(),
                 _ => Vec::new(),
@@ -1013,7 +1013,7 @@ fn action_button(
     text: &'static str,
     enabled: Memo<bool>,
     primary: bool,
-    mut on_press: impl FnMut() + 'static,
+    on_press: impl FnMut() + 'static,
 ) -> AnyElement {
     let background_enabled = enabled.clone();
     let border_enabled = enabled.clone();
@@ -1058,7 +1058,7 @@ fn action_button(
         .cursor(Cursor::Pointer)
         .hover(move |style| style.background(hovered))
         .disabled(move || !disabled.get())
-        .on_press(move || on_press())
+        .on_press(on_press)
         .child(
             label(text)
                 .text_size(font_size::SMALL)
@@ -1188,23 +1188,21 @@ fn render_config_field_row(
         },
     ));
     let mut block = column().width(pct(100.0));
-    if first_in_section {
-        if let Some(section) = section {
-            block = block.child(
-                column()
-                    .width(pct(100.0))
-                    .padding_xy(Size {
-                        width: 0.0,
-                        height: spacing::SM,
-                    })
-                    .child(
-                        label(section.to_uppercase())
-                            .text_size(font_size::CAPTION)
-                            .text_color(ColorToken::TEXT_MUTED)
-                            .weight(FontWeight::SEMI_BOLD),
-                    ),
-            );
-        }
+    if first_in_section && let Some(section) = section {
+        block = block.child(
+            column()
+                .width(pct(100.0))
+                .padding_xy(Size {
+                    width: 0.0,
+                    height: spacing::SM,
+                })
+                .child(
+                    label(section.to_uppercase())
+                        .text_size(font_size::CAPTION)
+                        .text_color(ColorToken::TEXT_MUTED)
+                        .weight(FontWeight::SEMI_BOLD),
+                ),
+        );
     }
     block.child(result.child(value)).into_any()
 }

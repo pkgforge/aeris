@@ -26,6 +26,34 @@ use crate::core::privilege::PackageMode;
 use crate::core::profile::Profile;
 use crate::styles::{font_size, radius, spacing};
 
+/// The mirrors a manager's repository section reads.
+#[derive(Clone)]
+pub struct RepoMirrors {
+    /// The repositories of each manager.
+    pub repos: RwSignal<Vec<(String, Vec<RepoInfo>)>>,
+    /// The managers whose repositories are loading.
+    pub loading: RwSignal<Vec<String>>,
+    /// Why a manager's repositories failed to load.
+    pub errors: RwSignal<Vec<(String, String)>>,
+    /// The repository being synced, when one is in flight.
+    pub syncing: RwSignal<Option<String>>,
+    /// Why a repository sync failed, when it did.
+    pub sync_error: RwSignal<Option<String>>,
+}
+
+/// The mirrors a manager's profile section reads.
+#[derive(Clone)]
+pub struct ProfileMirrors {
+    /// The profiles of each manager.
+    pub profiles: RwSignal<Vec<(String, Vec<Profile>)>>,
+    /// The managers whose profiles are loading.
+    pub loading: RwSignal<Vec<String>>,
+    /// Why a manager's profiles failed to load.
+    pub errors: RwSignal<Vec<(String, String)>>,
+    /// The profile being switched to, if any.
+    pub switching: RwSignal<Option<String>>,
+}
+
 /// Builds the Adapters page from the state and its signal mirrors.
 ///
 /// The first build asks the message pump to load the repositories, consider
@@ -56,15 +84,19 @@ pub fn render_adapter_info(state: &AppState, signals: &UiSignals) -> impl IntoEl
 
     let mode = signals.current_mode.clone();
     let cards = signals.adapter_cards.clone();
-    let repos = signals.adapter_repos.clone();
-    let repos_loading = signals.adapter_repos_loading.clone();
-    let repos_error = signals.adapter_repos_error.clone();
-    let profiles = signals.adapter_profiles.clone();
-    let profiles_loading = signals.adapter_profiles_loading.clone();
-    let profiles_error = signals.adapter_profiles_error.clone();
-    let switching = signals.switching_profile.clone();
-    let syncing = signals.repo_syncing.clone();
-    let sync_error = signals.repo_sync_error.clone();
+    let repos = RepoMirrors {
+        repos: signals.adapter_repos.clone(),
+        loading: signals.adapter_repos_loading.clone(),
+        errors: signals.adapter_repos_error.clone(),
+        syncing: signals.repo_syncing.clone(),
+        sync_error: signals.repo_sync_error.clone(),
+    };
+    let profiles = ProfileMirrors {
+        profiles: signals.adapter_profiles.clone(),
+        loading: signals.adapter_profiles_loading.clone(),
+        errors: signals.adapter_profiles_error.clone(),
+        switching: signals.switching_profile.clone(),
+    };
 
     let mut content = column()
         .gap(Size {
@@ -76,15 +108,8 @@ pub fn render_adapter_info(state: &AppState, signals: &UiSignals) -> impl IntoEl
         .child(adapter_cards(
             cards.clone(),
             mode.clone(),
-            repos.clone(),
-            repos_loading.clone(),
-            repos_error.clone(),
-            profiles.clone(),
-            profiles_loading.clone(),
-            profiles_error.clone(),
-            switching.clone(),
-            syncing.clone(),
-            sync_error.clone(),
+            repos,
+            profiles,
             sender.clone(),
         ));
 
@@ -277,19 +302,11 @@ fn hidden_section(visible: impl Fn() -> bool + 'static, child: impl IntoElement)
 /// from mirrors, so an Enable, Disable, install or remove changes the cards
 /// without rebuilding the page. A manager with profiles asks for them once on
 /// first render through [`render_profiles_section`].
-#[allow(clippy::too_many_arguments)]
 fn adapter_cards(
     cards: RwSignal<Vec<(AdapterInfo, bool)>>,
     mode: RwSignal<PackageMode>,
-    repos: RwSignal<Vec<(String, Vec<RepoInfo>)>>,
-    repos_loading: RwSignal<Vec<String>>,
-    repos_error: RwSignal<Vec<(String, String)>>,
-    profiles: RwSignal<Vec<(String, Vec<Profile>)>>,
-    profiles_loading: RwSignal<Vec<String>>,
-    profiles_error: RwSignal<Vec<(String, String)>>,
-    switching: RwSignal<Option<String>>,
-    syncing: RwSignal<Option<String>>,
-    sync_error: RwSignal<Option<String>>,
+    repos: RepoMirrors,
+    profiles: ProfileMirrors,
     sender: Option<UiSender<AppMessage>>,
 ) -> AnyElement {
     column()
@@ -335,35 +352,19 @@ fn adapter_cards(
                     if has_profiles {
                         let id = info.id.clone();
                         let when = enabled_signal.clone();
-                        let (p, pl, pe, sw, se) = (
-                            profiles.clone(),
-                            profiles_loading.clone(),
-                            profiles_error.clone(),
-                            switching.clone(),
-                            sender.clone(),
-                        );
+                        let (p, se) = (profiles.clone(), sender.clone());
                         section = section.child(shown(
                             move || when.get(),
-                            move || render_profiles_section(&id, &p, &pl, &pe, &sw, &se),
+                            move || render_profiles_section(&id, &p, &se),
                         ));
                     }
                     if can_list_repos {
                         let id = info.id.clone();
                         let when = enabled_signal.clone();
-                        let (m, r, rl, re, sy, se, sn) = (
-                            mode.clone(),
-                            repos.clone(),
-                            repos_loading.clone(),
-                            repos_error.clone(),
-                            syncing.clone(),
-                            sync_error.clone(),
-                            sender.clone(),
-                        );
+                        let (m, r, sn) = (mode.clone(), repos.clone(), sender.clone());
                         section = section.child(shown(
                             move || when.get(),
-                            move || {
-                                render_repos_section(&id, m.clone(), &r, &rl, &re, &sy, &se, &sn)
-                            },
+                            move || render_repos_section(&id, m.clone(), &r, &sn),
                         ));
                     }
                     section
@@ -548,12 +549,15 @@ pub fn render_adapter_card(
 /// worker answer repaints this section without rebuilding the page.
 pub fn render_profiles_section(
     adapter_id: &str,
-    profiles: &RwSignal<Vec<(String, Vec<Profile>)>>,
-    loading: &RwSignal<Vec<String>>,
-    errors: &RwSignal<Vec<(String, String)>>,
-    switching: &RwSignal<Option<String>>,
+    mirrors: &ProfileMirrors,
     sender: &Option<UiSender<AppMessage>>,
 ) -> AnyElement {
+    let ProfileMirrors {
+        profiles,
+        loading,
+        errors,
+        switching,
+    } = mirrors;
     let id = adapter_id.to_string();
 
     let first_sender = sender.clone();
@@ -656,13 +660,16 @@ pub fn render_profiles_section(
 pub fn render_repos_section(
     adapter_id: &str,
     mode: RwSignal<PackageMode>,
-    repos: &RwSignal<Vec<(String, Vec<RepoInfo>)>>,
-    loading: &RwSignal<Vec<String>>,
-    errors: &RwSignal<Vec<(String, String)>>,
-    syncing: &RwSignal<Option<String>>,
-    sync_error: &RwSignal<Option<String>>,
+    mirrors: &RepoMirrors,
     sender: &Option<UiSender<AppMessage>>,
 ) -> AnyElement {
+    let RepoMirrors {
+        repos,
+        loading,
+        errors,
+        syncing,
+        sync_error,
+    } = mirrors;
     let id = adapter_id.to_string();
     let mode_label = mode.clone();
     let sync_sender = sender.clone();
@@ -1699,10 +1706,12 @@ mod tests {
     /// Capability badges name only the operations a manager supports.
     #[test]
     fn capability_badges_name_the_supported_operations() {
-        let mut caps = Capabilities::default();
-        caps.can_search = true;
-        caps.can_install = true;
-        caps.has_profiles = true;
+        let caps = Capabilities {
+            can_search: true,
+            can_install: true,
+            has_profiles: true,
+            ..Capabilities::default()
+        };
         let source = include_str!("adapter_info.rs");
         for name in [
             "Search",

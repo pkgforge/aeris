@@ -94,7 +94,7 @@ mod tests {
             .expect("task failed");
         assert_eq!(value, 42);
 
-        let second_init = match std::panic::catch_unwind(|| init()) {
+        let second_init = match std::panic::catch_unwind(init) {
             Ok(()) => panic!("second init should panic"),
             Err(payload) => payload,
         };

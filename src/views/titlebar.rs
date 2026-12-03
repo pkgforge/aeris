@@ -236,7 +236,7 @@ mod tests {
     /// The probe reads the layout the app actually computed, not the insets
     /// passed to the builders, and drives real pointer events through it.
     fn layout_probe() -> App {
-        let app = App::new(
+        App::new(
             AppConfig {
                 viewport: Size {
                     width: 200.0,
@@ -268,8 +268,7 @@ mod tests {
                     )
                     .children(render_resize_edges())
             },
-        );
-        app
+        )
     }
 
     /// Builds a full-window root holding only the eight handles.

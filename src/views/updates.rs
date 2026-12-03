@@ -23,6 +23,21 @@ use crate::core::privilege::PackageMode;
 use crate::styles::{font_size, radius, spacing};
 use crate::views::browse::{adapter_badge, format_bytes_pub};
 
+/// The mirrors that follow update work in flight and its output.
+#[derive(Clone)]
+struct WorkMirrors {
+    /// The progress key of the work in flight, if any.
+    updating: RwSignal<Option<String>>,
+    /// The last reported status of each package, keyed by progress key.
+    progress: RwSignal<Vec<crate::app::PackageLine>>,
+    /// The progress key whose output panel is open.
+    output_open: RwSignal<Option<String>>,
+    /// The lines of the currently selected output log.
+    output_lines: RwSignal<Vec<String>>,
+    /// The progress keys whose output logs hold at least one line.
+    output_keys: RwSignal<Vec<String>>,
+}
+
 /// Builds the Updates page from the state and its signal mirrors.
 ///
 /// The header stays put while the list below it scrolls. Update All is shown
@@ -38,11 +53,13 @@ pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement
     let checked = signals.updates_checked.clone();
     let error = signals.update_error.clone();
     let limits = signals.update_limits.clone();
-    let updating = signals.updates_updating.clone();
-    let progress = signals.update_progress.clone();
-    let output_open = signals.output_open.clone();
-    let output_lines = signals.output_lines.clone();
-    let output_keys = signals.output_keys.clone();
+    let work = WorkMirrors {
+        updating: signals.updates_updating.clone(),
+        progress: signals.update_progress.clone(),
+        output_open: signals.output_open.clone(),
+        output_lines: signals.output_lines.clone(),
+        output_keys: signals.output_keys.clone(),
+    };
     let syncing = signals.syncing.clone();
     let mode = signals.current_mode.clone();
     let scope_note = signals.updates_scope_note.clone();
@@ -86,7 +103,7 @@ pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement
     );
 
     let busy_loading = loading.clone();
-    let busy_updating = updating.clone();
+    let busy_updating = work.updating.clone();
     let is_busy = move || busy_loading.get() || busy_updating.get().is_some();
 
     let update_all_sender = sender.clone();
@@ -114,7 +131,7 @@ pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement
                 let _ = sender.send(AppMessage::CheckUpdates);
             }
         })
-        .hidden(move || check_busy());
+        .hidden(check_busy);
 
     let sync_sender = sender.clone();
     let syncing_label = syncing.clone();
@@ -148,17 +165,7 @@ pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement
         );
 
     let results = render_results(
-        &sender,
-        &entries,
-        &selection,
-        &loading,
-        &checked,
-        &error,
-        &updating,
-        &progress,
-        &output_open,
-        &output_lines,
-        &output_keys,
+        &sender, &entries, &selection, &loading, &checked, &error, &work,
     );
     let mut body = column()
         .grow(1.0)
@@ -174,12 +181,8 @@ pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement
     let note_limits = limits.clone();
     let note_checked = checked.clone();
     let note_sender = sender.clone();
-    let note_progress = progress.clone();
-    let note_open = output_open.clone();
-    let note_lines = output_lines.clone();
-    let note_keys = output_keys.clone();
+    let note_work = work.clone();
     let note_busy = loading.clone();
-    let note_updating = updating.clone();
     let when_checked = note_checked.clone();
     let when_limits = note_limits.clone();
     body = body.child(
@@ -190,11 +193,7 @@ pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement
                     &note_sender,
                     &note_checked,
                     &note_limits,
-                    &note_progress,
-                    &note_open,
-                    &note_lines,
-                    &note_keys,
-                    &note_updating,
+                    &note_work,
                     &note_busy,
                 )
             },
@@ -226,11 +225,7 @@ fn render_results(
     loading: &RwSignal<bool>,
     checked: &RwSignal<bool>,
     error: &RwSignal<Option<String>>,
-    updating: &RwSignal<Option<String>>,
-    progress: &RwSignal<Vec<crate::app::PackageLine>>,
-    output_open: &RwSignal<Option<String>>,
-    output_lines: &RwSignal<Vec<String>>,
-    output_keys: &RwSignal<Vec<String>>,
+    work: &WorkMirrors,
 ) -> AnyElement {
     let loading_entries = entries.clone();
     let loading_flag = loading.clone();
@@ -341,11 +336,7 @@ fn render_results(
         {
             let sender = sender.clone();
             let selection = selection.clone();
-            let updating = updating.clone();
-            let progress = progress.clone();
-            let output_open = output_open.clone();
-            let output_lines = output_lines.clone();
-            let output_keys = output_keys.clone();
+            let work = work.clone();
             let rows_entries = entries.clone();
             move || {
                 let all_entries = rows_entries.clone();
@@ -356,11 +347,7 @@ fn render_results(
                     {
                         let sender = sender.clone();
                         let selection = selection.clone();
-                        let updating = updating.clone();
-                        let progress = progress.clone();
-                        let output_open = output_open.clone();
-                        let output_lines = output_lines.clone();
-                        let output_keys = output_keys.clone();
+                        let work = work.clone();
                         let entries_for_rows = rows_entries.clone();
                         move |line: &UpdateLine| {
                             spaced_row(update_card(
@@ -368,11 +355,7 @@ fn render_results(
                                 sender.clone(),
                                 row_entry(&entries_for_rows, &line.key),
                                 selection.clone(),
-                                updating.clone(),
-                                progress.clone(),
-                                output_open.clone(),
-                                output_lines.clone(),
-                                output_keys.clone(),
+                                work.clone(),
                             ))
                         }
                     },
@@ -416,11 +399,7 @@ fn render_notes(
     sender: &Option<UiSender<AppMessage>>,
     checked: &RwSignal<bool>,
     limits: &RwSignal<Vec<ManagerLimit>>,
-    progress: &RwSignal<Vec<crate::app::PackageLine>>,
-    output_open: &RwSignal<Option<String>>,
-    output_lines: &RwSignal<Vec<String>>,
-    output_keys: &RwSignal<Vec<String>>,
-    updating: &RwSignal<Option<String>>,
+    work: &WorkMirrors,
     loading: &RwSignal<bool>,
 ) -> AnyElement {
     let notes_checked = checked.clone();
@@ -430,11 +409,7 @@ fn render_notes(
         {
             let sender = sender.clone();
             let notes_limits = limits.clone();
-            let progress = progress.clone();
-            let output_open = output_open.clone();
-            let output_lines = output_lines.clone();
-            let output_keys = output_keys.clone();
-            let updating = updating.clone();
+            let work = work.clone();
             let loading = loading.clone();
             move || {
                 let all_limits = notes_limits.clone();
@@ -450,11 +425,7 @@ fn render_notes(
                             |limit: &ManagerLimit| limit.adapter_id.clone(),
                             {
                                 let sender = sender.clone();
-                                let progress = progress.clone();
-                                let output_open = output_open.clone();
-                                let output_lines = output_lines.clone();
-                                let output_keys = output_keys.clone();
-                                let updating = updating.clone();
+                                let work = work.clone();
                                 let loading = loading.clone();
                                 let limits_for_rows = notes_limits.clone();
                                 move |limit: ManagerLimit| {
@@ -462,11 +433,7 @@ fn render_notes(
                                         &limit,
                                         sender.clone(),
                                         limits_for_rows.clone(),
-                                        progress.clone(),
-                                        output_open.clone(),
-                                        output_lines.clone(),
-                                        output_keys.clone(),
-                                        updating.clone(),
+                                        work.clone(),
                                         loading.clone(),
                                     )
                                 }
@@ -490,13 +457,16 @@ fn manager_note(
     limit: &ManagerLimit,
     sender: Option<UiSender<AppMessage>>,
     limits: RwSignal<Vec<ManagerLimit>>,
-    progress: RwSignal<Vec<crate::app::PackageLine>>,
-    output_open: RwSignal<Option<String>>,
-    output_lines: RwSignal<Vec<String>>,
-    output_keys: RwSignal<Vec<String>>,
-    updating: RwSignal<Option<String>>,
+    work: WorkMirrors,
     loading: RwSignal<bool>,
 ) -> AnyElement {
+    let WorkMirrors {
+        updating,
+        progress,
+        output_open,
+        output_lines,
+        output_keys,
+    } = work;
     let manager_key = crate::core::adapter::manager_progress_key(&limit.adapter_id);
     let adapter_id = limit.adapter_id.clone();
     let fallback_name = limit.adapter_name.clone();
@@ -688,12 +658,15 @@ fn update_card(
     sender: Option<UiSender<AppMessage>>,
     entry: Memo<Option<UpdateLine>>,
     selection: RwSignal<Vec<String>>,
-    updating: RwSignal<Option<String>>,
-    progress: RwSignal<Vec<crate::app::PackageLine>>,
-    output_open: RwSignal<Option<String>>,
-    output_lines: RwSignal<Vec<String>>,
-    output_keys: RwSignal<Vec<String>>,
+    work: WorkMirrors,
 ) -> AnyElement {
+    let WorkMirrors {
+        updating,
+        progress,
+        output_open,
+        output_lines,
+        output_keys,
+    } = work;
     let key = line.key.clone();
     let progress_key = line.progress_key.clone();
     let adapter_id = line.adapter_id.clone();
@@ -999,12 +972,12 @@ fn update_card(
                 .corner_radius(radius::MD)
                 .border(0.0)
                 .on_press(move || {
-                    if let Some(sender) = &button_sender {
-                        if let Some(update) = rows.get() {
-                            let _ = sender.send(AppMessage::ConfirmUpdate {
-                                update: update.update.clone(),
-                            });
-                        }
+                    if let Some(sender) = &button_sender
+                        && let Some(update) = rows.get()
+                    {
+                        let _ = sender.send(AppMessage::ConfirmUpdate {
+                            update: update.update.clone(),
+                        });
                     }
                 })
             }
@@ -1254,11 +1227,13 @@ mod tests {
 
     /// Builds an adapter identity with the requested update capability flags.
     fn stub_info(id: &str, can_update_one: bool) -> AdapterInfo {
-        let mut capabilities = Capabilities::default();
-        capabilities.can_update = true;
-        capabilities.can_update_one = can_update_one;
-        capabilities.can_update_all = true;
-        capabilities.can_list_updates = true;
+        let capabilities = Capabilities {
+            can_update: true,
+            can_update_one,
+            can_update_all: true,
+            can_list_updates: true,
+            ..Capabilities::default()
+        };
         AdapterInfo {
             id: id.into(),
             name: id.into(),

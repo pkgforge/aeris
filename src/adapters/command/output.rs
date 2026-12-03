@@ -35,10 +35,8 @@ pub fn strip_ansi(text: &str) -> String {
                 while let Some(next) = chars.next() {
                     match next {
                         '\u{7}' => break,
-                        '\u{1b}' => {
-                            if chars.next() == Some('\\') {
-                                break;
-                            }
+                        '\u{1b}' if chars.next() == Some('\\') => {
+                            break;
                         }
                         _ => {}
                     }

@@ -631,6 +631,22 @@ fn close_overlay(sender: Option<UiSender<AppMessage>>, item: EscapeTarget) -> im
     }
 }
 
+/// Wraps a settings edit's text input in its bordered field box.
+fn input_box(input: RwSignal<String>) -> Element<Panel> {
+    column()
+        .grow(1.0)
+        .min_width(px(0.0))
+        .padding_xy(Size {
+            width: spacing::MD,
+            height: 10.0,
+        })
+        .corner_radius(radius::MD)
+        .background(ColorToken::SURFACE)
+        .border(1.0)
+        .border_color(ColorToken::BORDER)
+        .child(text_input(input).width(pct(100.0)))
+}
+
 #[cfg(test)]
 mod tests {
     //! The overlay constants, colors, order and confirmation strings.
@@ -825,20 +841,4 @@ mod tests {
         let signals = UiSignals::from_state(&state);
         let _ = view(&state, &signals);
     }
-}
-
-/// Wraps a settings edit's text input in its bordered field box.
-fn input_box(input: RwSignal<String>) -> Element<Panel> {
-    column()
-        .grow(1.0)
-        .min_width(px(0.0))
-        .padding_xy(Size {
-            width: spacing::MD,
-            height: 10.0,
-        })
-        .corner_radius(radius::MD)
-        .background(ColorToken::SURFACE)
-        .border(1.0)
-        .border_color(ColorToken::BORDER)
-        .child(text_input(input).width(pct(100.0)))
 }

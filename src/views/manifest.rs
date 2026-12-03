@@ -125,9 +125,10 @@ impl ManifestEntrySnapshot {
 }
 
 /// Where a manifest load stands, including any error text.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub enum ManifestStatus {
     /// No load has been attempted yet.
+    #[default]
     Idle,
     /// A load is in progress.
     Loading,
@@ -139,12 +140,6 @@ pub enum ManifestStatus {
     Loaded(ManifestDiff),
     /// The load failed for another reason.
     Failed(String),
-}
-
-impl Default for ManifestStatus {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 /// Whether the edit form adds a new entry or changes an existing one.
@@ -279,7 +274,7 @@ mod tests {
 
         let mut bare_version = blank_snapshot();
         bare_version.name.push_str("fd");
-        bare_version.version.push_str("*");
+        bare_version.version.push('*');
         assert!(!bare_version.needs_detailed());
     }
 
@@ -1407,10 +1402,10 @@ pub fn render_manifest(state: &AppState, signals: &UiSignals) -> impl IntoElemen
     let first_load_sender = sender.clone();
     let first_load_status = status.clone();
     smudge::core::reactive::RenderEffect::new(move || {
-        if first_load_status.get() == "Idle" {
-            if let Some(sender) = &first_load_sender {
-                let _ = sender.send(AppMessage::ManifestReload);
-            }
+        if first_load_status.get() == "Idle"
+            && let Some(sender) = &first_load_sender
+        {
+            let _ = sender.send(AppMessage::ManifestReload);
         }
     });
 

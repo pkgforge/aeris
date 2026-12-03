@@ -596,10 +596,12 @@ mod tests {
 
     /// Builds an adapter identity with the requested capability flags.
     fn stub_info(id: &str, declarative: bool, user: bool, system: bool) -> AdapterInfo {
-        let mut capabilities = Capabilities::default();
-        capabilities.supports_declarative = declarative;
-        capabilities.supports_user_packages = user;
-        capabilities.supports_system_packages = system;
+        let capabilities = Capabilities {
+            supports_declarative: declarative,
+            supports_user_packages: user,
+            supports_system_packages: system,
+            ..Capabilities::default()
+        };
         AdapterInfo {
             id: id.into(),
             name: id.into(),

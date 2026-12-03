@@ -141,10 +141,10 @@ fn dark_from_sources(dbus_stdout: &str, gtk_theme: Option<&str>) -> bool {
         return dark;
     }
 
-    if let Some(theme) = gtk_theme {
-        if let Some(dark) = dark_from_gtk_theme(theme) {
-            return dark;
-        }
+    if let Some(theme) = gtk_theme
+        && let Some(dark) = dark_from_gtk_theme(theme)
+    {
+        return dark;
     }
 
     true

@@ -974,10 +974,12 @@ mod tests {
 
     /// Builds an adapter identity with the requested capability flags.
     fn stub_info(id: &str, can_run: bool) -> AdapterInfo {
-        let mut capabilities = Capabilities::default();
-        capabilities.can_run = can_run;
-        capabilities.can_remove = true;
-        capabilities.can_list = true;
+        let capabilities = Capabilities {
+            can_run,
+            can_remove: true,
+            can_list: true,
+            ..Capabilities::default()
+        };
         AdapterInfo {
             id: id.into(),
             name: id.into(),

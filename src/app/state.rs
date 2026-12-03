@@ -633,10 +633,8 @@ pub enum AppMessage {
     PackageDetail {
         /// The request this reply answers.
         request_id: u64,
-        /// The package the detail is about.
-        package: Package,
         /// What the manager knows about the package, or why it failed.
-        detail: Result<PackageDetail, String>,
+        detail: Result<Box<PackageDetail>, String>,
     },
     /// The plugins the registries offered.
     RegistryResult {
@@ -1374,22 +1372,7 @@ mod tests {
             },
             AppMessage::PackageDetail {
                 request_id: 4,
-                package: Package {
-                    id: "pkg".into(),
-                    name: "pkg".into(),
-                    version: "1.0".into(),
-                    adapter_id: "soar".into(),
-                    description: None,
-                    size: None,
-                    homepage: None,
-                    license: None,
-                    installed: false,
-                    update_available: false,
-                    category: None,
-                    tags: Vec::new(),
-                    icon_url: None,
-                },
-                detail: Ok(PackageDetail {
+                detail: Ok(Box::new(PackageDetail {
                     package: Package {
                         id: "pkg".into(),
                         name: "pkg".into(),
@@ -1410,7 +1393,7 @@ mod tests {
                     build_date: None,
                     download_url: None,
                     extra: Vec::new(),
-                }),
+                })),
             },
             AppMessage::RegistryResult {
                 plugins: Vec::new(),

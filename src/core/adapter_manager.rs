@@ -345,10 +345,14 @@ mod tests {
     /// outside the requested scope are named in sorted order.
     #[test]
     fn unregister_and_outside_mode_report_the_enabled_scope() {
-        let mut soar = Capabilities::default();
-        soar.supports_user_packages = true;
-        let mut apt = Capabilities::default();
-        apt.supports_system_packages = true;
+        let soar = Capabilities {
+            supports_user_packages: true,
+            ..Capabilities::default()
+        };
+        let apt = Capabilities {
+            supports_system_packages: true,
+            ..Capabilities::default()
+        };
         let mut manager = AdapterManager::new();
         manager.register(mock(info("zypp", "Zypp"), Capabilities::default()));
         manager.register(mock(info("apt", "Apt"), apt));

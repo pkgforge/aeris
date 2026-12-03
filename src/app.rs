@@ -1178,7 +1178,7 @@ fn sorted_error_map(values: &HashMap<String, String>) -> Vec<(String, String)> {
 /// Lists the registered managers and their live enable flags for the Adapters cards.
 fn adapter_cards(state: &AppState) -> Vec<(crate::core::adapter::AdapterInfo, bool)> {
     let mut cards = state.adapter_manager.list_adapters_with_status();
-    cards.sort_by(|(a, _), (b, _)| b.is_builtin.cmp(&a.is_builtin));
+    cards.sort_by_key(|(info, _)| std::cmp::Reverse(info.is_builtin));
     cards
 }
 
@@ -1583,17 +1583,18 @@ impl AppState {
         let aeris_config = crate::config::AerisConfig::load();
         let selected_theme = aeris_config.theme();
         let startup_view = aeris_config.startup_view();
-        let mut state = Self::default();
-
-        state.aeris_config = aeris_config;
-        state.selected_theme = selected_theme;
-        state.current_view = startup_view;
+        let mut state = Self {
+            aeris_config,
+            selected_theme,
+            current_view: startup_view,
+            ..Self::default()
+        };
 
         let mut soar_problem = None;
         let mut adapter = None;
         if !state.aeris_config.is_adapter_disabled(SOAR_ID) {
             match CommandAdapter::from_command(SOAR_ID, DESCRIBE_ARGS)
-                .map(CommandAdapter::as_builtin)
+                .map(CommandAdapter::into_builtin)
             {
                 Ok(soar) => {
                     log::info!("Driving soar {}", soar.info().version);
@@ -2100,19 +2101,14 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
             state.updates_list = state.updates_state.updates.clone();
             state.updates_list_version = state.updates_state.result_version;
         }
-        AppMessage::PackageDetail {
-            request_id,
-            package,
-            detail,
-        } => {
-            let _ = package;
+        AppMessage::PackageDetail { request_id, detail } => {
             if request_id != state.browse_state.detail_request_id {
                 return;
             }
             state.browse_state.detail_loading = false;
             match detail {
                 Ok(detail) => {
-                    state.browse_state.selected_detail = Some(detail);
+                    state.browse_state.selected_detail = Some(*detail);
                     state.browse_state.detail_error = None;
                 }
                 Err(error) => {
@@ -2748,7 +2744,7 @@ pub fn apply(state: &mut AppState, message: AppMessage) {
                 add_toast(
                     state,
                     ToastLevel::Error,
-                    format!("Could not save the disabled adapters to disk"),
+                    "Could not save the disabled adapters to disk".to_string(),
                 );
             }
         }
@@ -3552,9 +3548,11 @@ mod tests {
 
     /// Builds a stub identity with the requested scopes.
     fn stub_info(id: &str, user: bool, system: bool) -> AdapterInfo {
-        let mut capabilities = Capabilities::default();
-        capabilities.supports_user_packages = user;
-        capabilities.supports_system_packages = system;
+        let capabilities = Capabilities {
+            supports_user_packages: user,
+            supports_system_packages: system,
+            ..Capabilities::default()
+        };
         AdapterInfo {
             id: id.into(),
             name: id.into(),
@@ -4184,15 +4182,14 @@ mod tests {
             &mut state,
             AppMessage::PackageDetail {
                 request_id: 6,
-                package: package(),
-                detail: Ok(PackageDetail {
+                detail: Ok(Box::new(PackageDetail {
                     package: package(),
                     pkg_type: None,
                     source: None,
                     build_date: None,
                     download_url: None,
                     extra: Vec::new(),
-                }),
+                })),
             },
         );
         assert!(state.browse_state.selected_detail.is_none());
@@ -4200,15 +4197,14 @@ mod tests {
             &mut state,
             AppMessage::PackageDetail {
                 request_id: 7,
-                package: package(),
-                detail: Ok(PackageDetail {
+                detail: Ok(Box::new(PackageDetail {
                     package: package(),
                     pkg_type: None,
                     source: None,
                     build_date: None,
                     download_url: None,
                     extra: Vec::new(),
-                }),
+                })),
             },
         );
         assert!(state.browse_state.selected_detail.is_some());
@@ -4217,7 +4213,6 @@ mod tests {
             &mut state,
             AppMessage::PackageDetail {
                 request_id: 7,
-                package: package(),
                 detail: Err("no detail".into()),
             },
         );
@@ -5221,9 +5216,11 @@ mod harness_tests {
 
     /// A manager that can search in the user scope.
     fn searchable_info() -> AdapterInfo {
-        let mut capabilities = Capabilities::default();
-        capabilities.can_search = true;
-        capabilities.supports_user_packages = true;
+        let capabilities = Capabilities {
+            can_search: true,
+            supports_user_packages: true,
+            ..Capabilities::default()
+        };
         AdapterInfo {
             id: "harness-stub".into(),
             name: "Harness Stub".into(),
@@ -5291,8 +5288,10 @@ mod harness_tests {
     /// mounted for it is the one visible in the first layout dump.
     #[test]
     fn startup_view_selection_reaches_the_layout() {
-        let mut initial = AppState::default();
-        initial.current_view = View::Settings;
+        let initial = AppState {
+            current_view: View::Settings,
+            ..AppState::default()
+        };
         let mut mounted = mount(initial);
         mounted.harness.frame();
 
@@ -5945,7 +5944,7 @@ mod harness_tests {
         let rects = dump_rects(&dump);
 
         assert!(
-            rects.iter().any(|rect| *rect == (0.0, 0.0, 1024.0, 768.0)),
+            rects.contains(&(0.0, 0.0, 1024.0, 768.0)),
             "the shell must cover the whole window: {dump}"
         );
         assert!(
@@ -5991,8 +5990,10 @@ mod harness_tests {
     /// content and never wider than the dialog width.
     #[test]
     fn a_dialog_is_centred_and_no_wider_than_its_limit() {
-        let mut initial = AppState::default();
-        initial.confirm_dialog = Some(ConfirmAction::UpdateAll(PackageMode::User));
+        let initial = AppState {
+            confirm_dialog: Some(ConfirmAction::UpdateAll(PackageMode::User)),
+            ..AppState::default()
+        };
         let mut mounted = mount(initial);
         mounted.harness.frame();
         mounted.harness.frame();
