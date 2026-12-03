@@ -538,11 +538,11 @@ pub fn render_adapter_card(
         .border(1.0)
         .border_color(ColorToken::BORDER)
         .child(name_row)
-        .child(
+        .children((!info.description.is_empty()).then(|| {
             label(info.description.clone())
                 .text_size(font_size::SMALL)
-                .text_color(ColorToken::TEXT_MUTED),
-        )
+                .text_color(ColorToken::TEXT_MUTED)
+        }))
         .child(render_capabilities(info.capabilities))
         .child(actions);
 
@@ -1206,7 +1206,10 @@ pub fn render_unusable_card(
                 }))
                 .child(badge_neutral("unavailable")),
         )
-        .child(label(info.description.clone()).text_size(font_size::BODY))
+        .children(
+            (!info.description.is_empty())
+                .then(|| label(info.description.clone()).text_size(font_size::BODY)),
+        )
         .child(
             label(said)
                 .text_size(font_size::SMALL)
@@ -1308,11 +1311,11 @@ pub fn render_registry_card(
         .border(1.0)
         .border_color(ColorToken::BORDER)
         .child(header)
-        .child(
+        .children((!entry.description.is_empty()).then(|| {
             label(entry.description.clone())
                 .text_size(font_size::SMALL)
-                .text_color(ColorToken::TEXT_MUTED),
-        );
+                .text_color(ColorToken::TEXT_MUTED)
+        }));
     if let Some(command) = &offered.waiting_for {
         card = card.child(
             label(format!(
