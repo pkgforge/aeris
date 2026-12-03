@@ -518,7 +518,7 @@ fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
                                 width: spacing::SM,
                                 height: spacing::SM,
                             })
-                            .child(text_input(input.clone()).grow(1.0))
+                            .child(input_box(input.clone()))
                             .child(
                                 outlined_button(if folder {
                                     "Pick folder…"
@@ -557,7 +557,7 @@ fn settings_edit_modal(state: &AppState, signals: &UiSignals) -> AnyElement {
                     body.child(choices).child(actions_row(cancel, save))
                 }
                 _ => body
-                    .child(text_input(input.clone()))
+                    .child(row().width(pct(100.0)).child(input_box(input.clone())))
                     .child(actions_row(cancel, save)),
             };
             backdrop(body)
@@ -860,4 +860,20 @@ mod tests {
         let signals = UiSignals::from_state(&state);
         let _ = view(&state, &signals);
     }
+}
+
+/// Wraps a settings edit's text input in its bordered field box.
+fn input_box(input: RwSignal<String>) -> Element<Panel> {
+    column()
+        .grow(1.0)
+        .min_width(px(0.0))
+        .padding_xy(Size {
+            width: spacing::MD,
+            height: 10.0,
+        })
+        .corner_radius(radius::MD)
+        .background(ColorToken::SURFACE)
+        .border(1.0)
+        .border_color(ColorToken::BORDER)
+        .child(text_input(input).width(pct(100.0)))
 }
