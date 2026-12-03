@@ -21,3 +21,6 @@ payload = "stipple"
 [bundle]
 strip = true
 scan-dlopen = true
+# winit draws its own decorations, so libdecor and its GTK plugin, which
+# the Wayland framework would bundle, are never loaded.
+no-wayland = true
