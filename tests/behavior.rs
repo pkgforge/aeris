@@ -193,7 +193,9 @@ fn config_parsing_reads_saved_choices_and_survives_a_bad_file() {
 
 /// XDG rules: manifests are discovered under `XDG_DATA_HOME/aeris/adapters`
 /// and a config under `XDG_CONFIG_HOME/aeris` is read. A manifest placed in a
-/// directory that is not the XDG data home is not loaded.
+/// directory that is not the XDG data home is not loaded. The unconfigured
+/// sandbox gets a soar stub that describes no manifest, so the probe outcome
+/// does not depend on what the running machine has installed.
 #[test]
 fn xdg_rules_decide_where_config_and_manifests_are_read() {
     let box_ = Sandbox::new("xdg");
@@ -221,6 +223,7 @@ fn xdg_rules_decide_where_config_and_manifests_are_read() {
     );
 
     let with_soar = Sandbox::new("xdg-soar");
+    with_soar.program("soar", "not a plugin manifest");
     let stderr = startup_log(&with_soar);
     assert!(
         stderr.contains("Soar is unavailable"),
