@@ -66,8 +66,6 @@ mod tests {
 
     #[test]
     fn a_relative_override_is_ignored() {
-        // The specification says a relative value is invalid, and treating it
-        // as valid would scatter files wherever the program was started.
         assert!(home_relative("PATH_THAT_IS_NOT_SET_HERE", ".config").is_absolute());
     }
 

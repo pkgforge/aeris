@@ -18,43 +18,67 @@ use serde::Deserialize;
 /// fields it gained are exactly the ones that would be ignored in silence.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// The operation that lists packages a manager knows about.
 pub const OP_LIST: &str = "list";
+/// The operation that lists packages already installed.
 pub const OP_LIST_INSTALLED: &str = "list_installed";
+/// The operation that lists installed packages with updates available.
 pub const OP_LIST_UPDATES: &str = "list_updates";
+/// The operation that searches for packages by name.
 pub const OP_SEARCH: &str = "search";
+/// The operation that describes a package available from the manager.
 pub const OP_INFO: &str = "info";
 /// Detail about a package as installed, for a manager whose installed listing
 /// is thinner than what it knows.
 pub const OP_INFO_INSTALLED: &str = "info_installed";
+/// The operation that installs a package.
 pub const OP_INSTALL: &str = "install";
+/// The operation that removes a package.
 pub const OP_REMOVE: &str = "remove";
+/// The operation that updates one package.
 pub const OP_UPDATE: &str = "update";
 /// Update everything the manager holds, for a manager that offers that as a
 /// command of its own rather than as an update naming no package.
 pub const OP_UPDATE_ALL: &str = "update_all";
+/// The operation that refreshes the manager's repositories.
 pub const OP_SYNC: &str = "sync";
+/// The operation that lists the manager's repositories.
 pub const OP_LIST_REPOS: &str = "list_repos";
+/// The operation that adds a repository.
 pub const OP_ADD_REPO: &str = "add_repo";
+/// The operation that removes a repository.
 pub const OP_REMOVE_REPO: &str = "remove_repo";
+/// The operation that enables or disables a repository.
 pub const OP_SET_REPO_ENABLED: &str = "set_repo_enabled";
+/// The operation that reports where the manager installs its files.
 pub const OP_PATHS: &str = "paths";
+/// The operation that prints a default configuration.
 pub const OP_DEFAULT_CONFIG: &str = "default_config";
+/// The operation that applies a declarative set of packages.
 pub const OP_APPLY: &str = "apply";
+/// The operation that prunes packages left out of a declarative set.
 pub const OP_APPLY_PRUNE: &str = "apply_prune";
+/// The operation that checks a declarative set without applying it.
 pub const OP_APPLY_CHECK: &str = "apply_check";
 
+/// The full description of one manager as a set of commands.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommandManifest {
+    /// The schema revision this manifest is written in.
     pub schema_version: u32,
+    /// The id the adapter is known by.
     pub id: String,
+    /// The name shown in the interface.
     pub name: String,
     /// Which revision of this manifest it is, counting from 1. What the
     /// registry compares to decide an adapter has an update, so a fix to the
     /// manifest alone still reaches whoever has it.
     #[serde(default)]
     pub version: String,
+    /// A short description of the manager.
     #[serde(default)]
     pub description: String,
+    /// An icon naming the manager, when it has one.
     #[serde(default)]
     pub icon: Option<String>,
     /// Set when the manager writes colour, so output is cleaned before it is
@@ -72,6 +96,7 @@ pub struct CommandManifest {
     /// bare one where it cannot.
     #[serde(default)]
     pub selector: Vec<String>,
+    /// What decides whether the manager is usable at all.
     pub detect: Detect,
     /// How the manager acts on packages for everyone rather than for the
     /// person running it. Absent means it cannot, and the mode is not
@@ -85,6 +110,7 @@ pub struct CommandManifest {
     /// in its own configuration file.
     #[serde(default)]
     pub config: Vec<Setting>,
+    /// The named operations the manager supports and how to run each one.
     #[serde(default)]
     pub ops: HashMap<String, Op>,
 }
@@ -92,16 +118,21 @@ pub struct CommandManifest {
 /// One setting, described well enough to offer and to write back.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Setting {
+    /// The key this setting has in the manager's own configuration file.
     pub key: String,
+    /// The label shown in the interface.
     pub label: String,
+    /// The kind of control used to edit the setting.
     #[serde(rename = "type")]
     pub kind: SettingKind,
+    /// Help text shown with the setting, when the manifest gives any.
     #[serde(default)]
     pub description: Option<String>,
     /// What to group this under, for a manager with more settings than fit
     /// on one screen.
     #[serde(default)]
     pub section: Option<String>,
+    /// The value used when the manager has no configuration of its own.
     #[serde(default)]
     pub default: Option<toml::Value>,
     /// The choices, for a setting that only accepts some.
@@ -109,13 +140,19 @@ pub struct Setting {
     pub options: Vec<String>,
 }
 
+/// The kind of control used to edit one setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingKind {
+    /// Free-form text.
     Text,
+    /// An on or off switch.
     Toggle,
+    /// A numeric value.
     Number,
+    /// One value chosen from a fixed list.
     Select,
+    /// A list of filesystem paths.
     PathList,
 }
 
@@ -139,6 +176,7 @@ pub struct SystemMode {
 /// What decides whether the manager is usable at all.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Detect {
+    /// The binary whose presence makes the manager usable.
     pub command: String,
     /// Arguments that make the manager print its version.
     #[serde(default)]
@@ -148,9 +186,12 @@ pub struct Detect {
     pub min_version: Option<String>,
 }
 
+/// One named operation the manager can perform.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Op {
+    /// The argv run for this operation, with placeholders for its inputs.
     pub args: Vec<String>,
+    /// How to read what the operation writes.
     pub output: Output,
     /// Maps a field aeris knows to the field the manager reports it under.
     #[serde(default)]
@@ -180,13 +221,16 @@ pub struct Op {
 /// One more thing a manager reports, and what to call it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Extra {
+    /// The label shown in the interface.
     pub label: String,
     /// The name the manager reports it under.
     pub field: String,
 }
 
+/// How to read what an operation writes.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Output {
+    /// The format the manager writes its records in.
     pub format: Format,
     /// Which part of a JSON document holds the records, as a path such as
     /// `$.items[*]`. Only field access and a trailing `[*]` are understood.
@@ -201,6 +245,7 @@ pub struct Output {
     pub separator: Option<String>,
 }
 
+/// The format an operation writes its output in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
@@ -216,10 +261,12 @@ pub enum Format {
 }
 
 impl CommandManifest {
+    /// Look up one named operation, when the manager supports it.
     pub fn op(&self, name: &str) -> Option<&Op> {
         self.ops.get(name)
     }
 
+    /// Refuse a manifest that cannot be driven safely.
     fn validate(&self) -> Result<(), String> {
         if self.schema_version == 0 || self.schema_version > SCHEMA_VERSION {
             return Err(format!(
@@ -245,9 +292,6 @@ impl CommandManifest {
                 regex::Regex::new(pattern)
                     .map_err(|e| format!("operation {name} has an unreadable pattern: {e}"))?;
             } else if op.output.format == Format::Lines && !op.fields.is_empty() {
-                // Only an operation expected to yield records needs one. An
-                // operation that just runs and prints for a person to watch
-                // has nothing to pull out of what it printed.
                 return Err(format!("operation {name} reads lines but has no pattern"));
             }
         }
@@ -256,6 +300,7 @@ impl CommandManifest {
     }
 }
 
+/// Read a manifest from TOML text, refusing one that cannot be driven.
 pub fn parse(text: &str) -> Result<CommandManifest, String> {
     let manifest: CommandManifest =
         toml::from_str(text).map_err(|e| format!("could not read manifest: {e}"))?;
@@ -263,6 +308,7 @@ pub fn parse(text: &str) -> Result<CommandManifest, String> {
     Ok(manifest)
 }
 
+/// Read a manifest from a file on disk.
 pub fn load(path: &Path) -> Result<CommandManifest, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
@@ -321,8 +367,11 @@ pub fn discover() -> Vec<(PathBuf, CommandManifest)> {
 
 #[cfg(test)]
 mod tests {
+    //! Checks that a manifest reads, and that the bad shapes are refused.
+
     use super::*;
 
+    /// A manifest with one search operation and nothing else.
     const MINIMAL: &str = r#"
 schema_version = 1
 id = "demo"
@@ -337,6 +386,7 @@ output = { format = "json", select = "$.items[*]" }
 fields = { name = "name" }
 "#;
 
+    /// A manifest with all its required fields reads and finds its operation.
     #[test]
     fn a_minimal_manifest_reads() {
         let manifest = parse(MINIMAL).expect("should read");
@@ -345,6 +395,7 @@ fields = { name = "name" }
         assert!(manifest.op(OP_INSTALL).is_none());
     }
 
+    /// A manifest declaring a newer schema is refused.
     #[test]
     fn a_newer_schema_is_refused() {
         let text = MINIMAL.replace("schema_version = 1", "schema_version = 2");
@@ -352,6 +403,7 @@ fields = { name = "name" }
         assert!(err.contains("schema 2"), "{err}");
     }
 
+    /// A lines operation that reads fields needs a pattern.
     #[test]
     fn an_operation_reading_records_from_lines_needs_a_pattern() {
         let text = MINIMAL.replace(
@@ -362,10 +414,9 @@ fields = { name = "name" }
         assert!(err.contains("no pattern"), "{err}");
     }
 
+    /// An operation that only runs needs no pattern.
     #[test]
     fn an_operation_that_only_runs_needs_no_pattern() {
-        // Installing prints for a person to watch, and nothing is read back
-        // out of it, so there is nothing to describe.
         let text = MINIMAL.replace(
             r#"[ops.search]
 args = ["search", "{query}"]
@@ -378,6 +429,7 @@ output = { format = "lines" }"#,
         parse(&text).expect("should accept");
     }
 
+    /// A pattern that regex cannot read is refused.
     #[test]
     fn an_unreadable_pattern_is_refused() {
         let text = MINIMAL.replace(

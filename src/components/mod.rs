@@ -1,2 +1,6 @@
-pub mod text_input;
-pub use text_input::TextInput;
+//! Small widgets the views share: sized buttons, conditional children and
+//! list rows.
+
+pub mod button;
+pub mod list;
+pub mod shown;

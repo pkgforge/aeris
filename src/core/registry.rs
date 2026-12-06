@@ -1,15 +1,24 @@
+//! Registries that offer adapters for installation, and their on-disk copies.
+//!
+//! A registry is a TOML listing of adapters. Sources are read in trust order:
+//! the first one offering an adapter is the one that offers it.
+
 use std::{fmt::Write, path::PathBuf};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::adapters::command::manifest::{self, search_paths};
+use crate::adapters::command::version::at_least;
+
 /// The registry format this build reads.
 ///
-/// Same bargain as a manifest's schema version: a listing written to a newer
-/// shape is refused rather than half understood. It says nothing about the
-/// adapters listed, so adding or updating one leaves it alone.
+/// A listing from a newer format is refused rather than read only in part. It
+/// says nothing about the plugins inside, so adding one leaves this version
+/// alone.
 pub const REGISTRY_VERSION: u32 = 1;
 
+/// The registry used when no other source is named.
 pub const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/pkgforge/aeris-registry/main/registry.toml";
 
@@ -18,16 +27,24 @@ pub const DEFAULT_REGISTRY_NAME: &str = "pkgforge";
 
 /// A registry to read: where it is, and what to call it.
 ///
-/// Written either as the address on its own, or as a table naming it. The
-/// name is what the window shows, since an address is no label.
+/// Written either as an address on its own or as a table naming it. The name
+/// is what the interface shows, since an address is no label.
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Source {
+    /// An address with no name of its own.
     Url(String),
-    Named { name: String, url: String },
+    /// An address together with the name it should be shown under.
+    Named {
+        /// The name shown in the interface.
+        name: String,
+        /// The address the listing is read from.
+        url: String,
+    },
 }
 
 impl Source {
+    /// The address the listing is read from.
     pub fn url(&self) -> &str {
         match self {
             Source::Url(url) => url,
@@ -35,8 +52,11 @@ impl Source {
         }
     }
 
-    /// What to call it. Unnamed, the host it is read from stands in, which is
-    /// shorter than the address and enough to tell two apart.
+    /// What to call the listing.
+    ///
+    /// A named source keeps its name. An unnamed one uses the built-in name
+    /// for the default address, the host for other addresses, and the file
+    /// stem for paths and `file://` addresses.
     pub fn name(&self) -> String {
         match self {
             Source::Named { name, .. } => name.clone(),
@@ -46,6 +66,7 @@ impl Source {
     }
 }
 
+/// The part of an address that stands in for its name.
 fn host_of(url: &str) -> String {
     let file = || {
         std::path::Path::new(url)
@@ -54,8 +75,6 @@ fn host_of(url: &str) -> String {
             .unwrap_or_else(|| url.to_string())
     };
 
-    // A path names no host, and neither does `file://`, so the file it points
-    // at stands in for one.
     match url.split_once("://") {
         None | Some(("file", _)) => file(),
         Some((_, rest)) => rest
@@ -67,34 +86,43 @@ fn host_of(url: &str) -> String {
     }
 }
 
+/// A registry listing and the plugins it offers.
 #[derive(Debug, Deserialize)]
 pub struct Registry {
+    /// The version and update time declared by the listing.
     pub registry: RegistryMeta,
+    /// The adapters on offer, defaulting to none.
     #[serde(default)]
     pub plugins: Vec<PluginEntry>,
 }
 
+/// The header of a registry listing.
 #[derive(Debug, Deserialize)]
 pub struct RegistryMeta {
+    /// The format version the listing declares.
     pub version: u32,
-    pub updated: String,
 }
 
 /// One adapter the registry offers, which is a manifest and nothing more.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PluginEntry {
+    /// The id the adapter is known by.
     pub id: String,
+    /// The name shown in the interface.
     pub name: String,
+    /// The version the registry offers.
     pub version: String,
+    /// A short description of the adapter.
     pub description: String,
+    /// Where the adapter's manifest can be read.
     pub manifest_url: String,
+    /// The expected SHA-256 of the manifest, when the registry gives one.
     #[serde(default)]
     pub manifest_checksum_sha256: String,
+    /// The adapter's repository, when the registry gives one.
     #[serde(default)]
     pub repo_url: String,
-    /// What the registry it was read from is called. Not part of the listing
-    /// itself: a registry does not name itself, so it is filled in on the way
-    /// past.
+    /// What the registry it was read from is called. Filled in on the way past.
     #[serde(skip)]
     pub source: String,
 }
@@ -102,7 +130,7 @@ pub struct PluginEntry {
 /// Where a manifest fetched from the registry is kept, which is the same
 /// place a hand-written one goes.
 fn adapter_path(id: &str) -> PathBuf {
-    crate::adapters::command::manifest::search_paths()
+    search_paths()
         .into_iter()
         .next()
         .unwrap_or_else(|| PathBuf::from("./adapters"))
@@ -111,8 +139,9 @@ fn adapter_path(id: &str) -> PathBuf {
 
 /// Where the last registry that was read is kept.
 ///
-/// This is a copy of something fetchable, so it belongs with the caches:
-/// losing it costs one request, not any state.
+/// The name is the first eight bytes of the SHA-256 of the source, rendered
+/// as sixteen lowercase hex characters. A copy can be fetched again, so it
+/// belongs with the caches.
 fn cache_path(source: &str) -> PathBuf {
     let mut named = String::new();
     for byte in Sha256::digest(source.as_bytes()).iter().take(8) {
@@ -152,6 +181,7 @@ pub fn cache_is_stale(source: &str, within: std::time::Duration) -> bool {
     read_at.elapsed().map(|age| age > within).unwrap_or(true)
 }
 
+/// Keep a copy of a registry that was read, when the cache can be written.
 fn write_cache(source: &str, text: &str) {
     let path = cache_path(source);
     let wrote = path
@@ -161,13 +191,11 @@ fn write_cache(source: &str, text: &str) {
         .and_then(|_| std::fs::write(&path, text));
 
     if let Err(e) = wrote {
-        // Worth saying, but not worth failing over: the listing was read.
         log::warn!("could not keep a copy of the registry: {e}");
     }
 }
 
-/// Read the registry from an HTTP(S) URL or a local path, falling back to
-/// the built-in default when no source is given.
+/// Read the registry from an HTTP(S) URL or a local path.
 pub fn fetch_registry(url: &str) -> Result<Registry, String> {
     let body = read_text(url)?;
     let registry: Registry =
@@ -188,12 +216,8 @@ pub fn fetch_registry(url: &str) -> Result<Registry, String> {
 /// Read every registry named, as one listing.
 ///
 /// A registry named earlier is trusted first: where two offer the same
-/// adapter, the earlier one is what is on offer and the later is left out.
-/// Offering both would show it twice, and each would go on offering an update
-/// to the other, since an installed adapter is known by its id alone.
-///
-/// A registry that cannot be read does not take the others down with it; it
-/// is named in the errors instead.
+/// adapter, the earlier one is what is on offer and the later is left out. A
+/// registry that cannot be read does not take the others down with it.
 pub fn fetch_all(sources: &[Source]) -> (Vec<PluginEntry>, Vec<String>) {
     let mut listings = Vec::new();
     let mut errors = Vec::new();
@@ -231,6 +255,7 @@ pub fn any_stale(sources: &[Source], within: std::time::Duration) -> bool {
         .any(|source| cache_is_stale(source.url(), within))
 }
 
+/// Name the plugins in a listing after the registry they were read from.
 fn from(source: &str, plugins: Vec<PluginEntry>) -> Vec<PluginEntry> {
     plugins
         .into_iter()
@@ -248,7 +273,7 @@ pub fn merge(listings: Vec<Vec<PluginEntry>>) -> Vec<PluginEntry> {
 
     for listing in listings {
         for entry in listing {
-            if seen.iter().any(|id| *id == entry.id) {
+            if seen.contains(&entry.id) {
                 continue;
             }
             seen.push(entry.id.clone());
@@ -261,9 +286,9 @@ pub fn merge(listings: Vec<Vec<PluginEntry>>) -> Vec<PluginEntry> {
 
 /// Fetch an adapter's manifest and put it where aeris looks for one.
 ///
-/// A manifest is read before it is kept, so a broken one is refused here
-/// rather than at the next start. The manifest URL may point at the network
-/// or at a local file.
+/// The manifest is read and parsed before it is kept, and its checksum is
+/// verified here when the registry names one. A mismatch or an id that does
+/// not match the listing is refused.
 pub fn download_plugin(entry: &PluginEntry) -> Result<PathBuf, String> {
     if entry.manifest_url.is_empty() {
         return Err(format!("{} offers no manifest", entry.id));
@@ -276,8 +301,7 @@ pub fn download_plugin(entry: &PluginEntry) -> Result<PathBuf, String> {
 
     let text = String::from_utf8(manifest)
         .map_err(|_| format!("{} sent a manifest that is not text", entry.id))?;
-    let parsed = crate::adapters::command::manifest::parse(&text)
-        .map_err(|e| format!("{}: {e}", entry.id))?;
+    let parsed = manifest::parse(&text).map_err(|e| format!("{}: {e}", entry.id))?;
 
     if parsed.id != entry.id {
         return Err(format!(
@@ -296,6 +320,7 @@ pub fn download_plugin(entry: &PluginEntry) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Remove the manifest installed for an adapter, when there is one.
 pub fn remove_plugin(id: &str) -> Result<(), String> {
     let path = adapter_path(id);
     if !path.exists() {
@@ -306,32 +331,27 @@ pub fn remove_plugin(id: &str) -> Result<(), String> {
 }
 
 /// The newer version an installed adapter could be updated to, if any.
-///
-/// Versions are compared the way a manager's own are, since a registry says
-/// whatever the manager says about itself.
 pub fn update_for(entry: &PluginEntry) -> Option<String> {
     let installed = installed_plugin_version(&entry.id)?;
 
     (!entry.version.is_empty()
         && entry.version != installed
-        && crate::adapters::command::version::at_least(&entry.version, &installed))
+        && at_least(&entry.version, &installed))
     .then(|| entry.version.clone())
 }
 
 /// The command an adapter already on disk needs in order to work.
-///
-/// A manifest is kept whether or not that command is there, so this is how
-/// the page can say what is still missing.
 pub fn installed_needs(id: &str) -> Option<String> {
     let text = std::fs::read_to_string(adapter_path(id)).ok()?;
-    let manifest = crate::adapters::command::manifest::parse(&text).ok()?;
+    let manifest = manifest::parse(&text).ok()?;
 
     Some(manifest.detect.command)
 }
 
+/// The version of an adapter already on disk, when its manifest gives one.
 pub fn installed_plugin_version(id: &str) -> Option<String> {
     let text = std::fs::read_to_string(adapter_path(id)).ok()?;
-    let manifest = crate::adapters::command::manifest::parse(&text).ok()?;
+    let manifest = manifest::parse(&text).ok()?;
 
     (!manifest.version.is_empty()).then_some(manifest.version)
 }
@@ -370,6 +390,7 @@ fn read_text(source: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| format!("{source} is not valid UTF-8: {e}"))
 }
 
+/// Check a manifest's SHA-256 against the hex the registry gave.
 fn verify_checksum(data: &[u8], expected_hex: &str) -> Result<(), String> {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -388,8 +409,11 @@ fn verify_checksum(data: &[u8], expected_hex: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    //! Checks trust order, naming, source parsing, local reads and updates.
+
     use super::*;
 
+    /// A plugin offer with empty fields apart from its id and version.
     fn offered(id: &str, version: &str) -> PluginEntry {
         PluginEntry {
             id: id.to_string(),
@@ -403,6 +427,7 @@ mod tests {
         }
     }
 
+    /// A listing of offers named after the registry that made it.
     fn from_source(name: &str, ids: &[(&str, &str)]) -> Vec<PluginEntry> {
         from(
             name,
@@ -412,11 +437,9 @@ mod tests {
         )
     }
 
+    /// The earlier registry wins where two offer the same adapter.
     #[test]
     fn the_registry_named_first_is_the_one_offering_an_adapter() {
-        // Both carry `am`, and the second carries a higher version. Offering
-        // both would show it twice, and each would go on offering an update
-        // to the other, since an installed adapter is known by its id alone.
         let merged = merge(vec![
             from_source("work", &[("am", "1.0.0"), ("internal", "2.0.0")]),
             from_source("pkgforge", &[("am", "9.9.9"), ("pacstall", "6.4.5")]),
@@ -437,6 +460,7 @@ mod tests {
         );
     }
 
+    /// A source is named after itself, the default, its host or its file.
     #[test]
     fn a_registry_is_named_after_itself_when_it_is_not_named() {
         assert_eq!(
@@ -462,10 +486,13 @@ mod tests {
         assert_eq!(Source::Url("file:///srv/r.toml".into()).name(), "r");
     }
 
+    /// A source reads from either an address or a named table.
     #[test]
     fn a_registry_is_written_as_an_address_or_as_a_table() {
+        /// The part of a configuration that names registries.
         #[derive(serde::Deserialize)]
         struct Config {
+            /// The sources in the order they are trusted.
             registries: Vec<Source>,
         }
 
@@ -484,12 +511,14 @@ mod tests {
         assert_eq!(config.registries[1].url(), "file:///srv/r.toml");
     }
 
+    /// Install a manifest at the path registry code looks for it.
     fn install(id: &str, body: &str) {
         let path = adapter_path(id);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
     }
 
+    /// A minimal manifest naming an id and a version.
     fn manifest_saying(id: &str, version: &str) -> String {
         format!(
             r#"schema_version = 1
@@ -503,24 +532,26 @@ command = "true"
         )
     }
 
+    /// An adapter that is not installed offers no update.
     #[test]
     fn an_adapter_nobody_has_is_not_an_update() {
         assert_eq!(update_for(&offered("absent-adapter-test", "2.0")), None);
     }
 
+    /// A newer registry version is offered; the same or older one is not.
     #[test]
     fn a_newer_version_in_the_registry_is_offered() {
         let id = "update-check-test";
         install(id, &manifest_saying(id, "1.0"));
 
         assert_eq!(update_for(&offered(id, "1.1")).as_deref(), Some("1.1"));
-        // The same version, and an older one, are both nothing to do.
         assert_eq!(update_for(&offered(id, "1.0")), None);
         assert_eq!(update_for(&offered(id, "0.9")), None);
 
         let _ = std::fs::remove_file(adapter_path(id));
     }
 
+    /// Only HTTP and HTTPS sources are remote.
     #[test]
     fn http_is_remote_and_a_path_is_not() {
         assert!(is_remote("https://example.com/registry.toml"));
@@ -530,13 +561,14 @@ command = "true"
         assert!(!is_remote("file:///etc/aeris/registry.toml"));
     }
 
+    /// A registry at a local path is read from disk.
     #[test]
     fn a_local_registry_is_read_from_disk() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("aeris-registry-{nanos}.toml"));
+        let path = crate::test_scratch_dir().join(format!("aeris-registry-{nanos}.toml"));
         std::fs::write(&path, "[registry]\nversion = 1\nupdated = \"now\"\n").unwrap();
 
         let registry = fetch_registry(path.to_str().unwrap()).expect("should read the registry");
@@ -546,6 +578,7 @@ command = "true"
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Reading a missing local registry explains why it failed.
     #[test]
     fn a_missing_local_registry_explains_itself() {
         let err = fetch_registry("/no/such/aeris-registry.toml")

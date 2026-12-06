@@ -4,8 +4,10 @@
 ///
 /// Managers print anything from a bare number to a sentence, so the first
 /// token that starts with a digit is taken, with a leading `v` dropped.
+/// Terminal colour codes are removed first, so a coloured warning printed
+/// before the version is not mistaken for one.
 pub fn extract(output: &str) -> Option<String> {
-    output
+    strip_escapes(output)
         .split_whitespace()
         .filter_map(|token| {
             let token = token.strip_prefix('v').unwrap_or(token);
@@ -17,10 +19,31 @@ pub fn extract(output: &str) -> Option<String> {
         .next()
 }
 
+/// Removes the terminal control sequences, such as colours, from `text`.
+fn strip_escapes(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            plain.push(c);
+            continue;
+        }
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    plain
+}
+
 /// Whether `found` is at least `required`, compared segment by segment.
 ///
 /// This is not semver: managers version themselves however they like, so
 /// numeric segments compare as numbers and anything else compares as text.
+/// A version that runs out of segments is the older of the two.
 pub fn at_least(found: &str, required: &str) -> bool {
     let split = |s: &str| -> Vec<String> {
         s.split(|c: char| !c.is_ascii_alphanumeric())
@@ -41,7 +64,6 @@ pub fn at_least(found: &str, required: &str) -> bool {
                 (Ok(l), Ok(r)) => l.cmp(&r),
                 _ => l.cmp(r),
             },
-            // A version that runs out of segments is the older of the two.
             (Some(_), None) => std::cmp::Ordering::Greater,
             (None, Some(_)) => std::cmp::Ordering::Less,
             (None, None) => std::cmp::Ordering::Equal,
@@ -58,8 +80,18 @@ pub fn at_least(found: &str, required: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    //! Checks extracting a version and comparing versions segment by segment.
+
     use super::*;
 
+    /// A coloured warning printed before the version is skipped.
+    #[test]
+    fn a_coloured_warning_before_the_version_is_skipped() {
+        let printed = "Missing command(s): \u{1b}[0;32mwget\u{1b}[0m\n10.4.1\n";
+        assert_eq!(extract(printed).as_deref(), Some("10.4.1"));
+    }
+
+    /// A version is found beside a manager name and in several written forms.
     #[test]
     fn a_version_is_found_beside_a_name() {
         assert_eq!(extract("soar-cli 0.12.7").as_deref(), Some("0.12.7"));
@@ -68,6 +100,7 @@ mod tests {
         assert_eq!(extract("no version here"), None);
     }
 
+    /// Versions compare numeric segments numerically and others as text.
     #[test]
     fn versions_compare_by_segment() {
         assert!(at_least("0.13.0", "0.13.0"));
@@ -77,6 +110,7 @@ mod tests {
         assert!(!at_least("0.9.0", "0.10.0"));
     }
 
+    /// A longer version outranks the prefix it extends.
     #[test]
     fn a_longer_version_outranks_the_prefix_it_extends() {
         assert!(at_least("0.13.0.1", "0.13.0"));

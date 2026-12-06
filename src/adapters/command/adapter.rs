@@ -1,5 +1,3 @@
-//! An adapter that drives a package manager by running it.
-
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read},
@@ -11,9 +9,7 @@ use std::{
 use serde_json::Value;
 
 use crate::core::{
-    adapter::{
-        Adapter, AdapterError, AdapterInfo, HealthStatus, ProgressEvent, ProgressSender, Result,
-    },
+    adapter::{Adapter, AdapterError, AdapterInfo, ProgressEvent, ProgressSender, Result},
     capabilities::Capabilities,
     config::{AdapterConfig, ConfigField, ConfigFieldType, ConfigSchema, ConfigValue},
     package::{InstallResult, InstalledPackage, Package, PackageDetail, Update},
@@ -36,16 +32,20 @@ use super::{
 /// How many lines of a failed run are kept to explain it.
 const ERROR_LINES: usize = 3;
 
+/// The named values an operation's argument templates are filled from.
 type Values = HashMap<String, String>;
 
+/// A package manager driven through the commands its manifest declares.
 pub struct CommandAdapter {
+    /// The manifest describing the manager's commands and fields.
     manifest: Arc<CommandManifest>,
-    /// The binary for each scope, where one is installed. A manager shipping
-    /// one per scope may well have only one of them here, and works in that
-    /// scope alone.
+    /// The resolved user-scope program, when the command was found.
     user_program: Option<PathBuf>,
+    /// The resolved system-scope program, when the command was found.
     system_program: Option<PathBuf>,
+    /// The identity the manager reports about itself.
     info: AdapterInfo,
+    /// The operations the manager declared it supports.
     capabilities: Capabilities,
 }
 
@@ -55,8 +55,6 @@ impl CommandAdapter {
     pub fn new(manifest: CommandManifest, source: Option<PathBuf>) -> Result<Self> {
         let user_program = which::which(&manifest.detect.command).ok();
 
-        // A system mode naming no command of its own is the same binary with
-        // more arguments, so it stands or falls with that one.
         let system_program = match &manifest.system {
             Some(config) => match &config.command {
                 Some(named) => which::which(named).ok(),
@@ -66,7 +64,6 @@ impl CommandAdapter {
         };
 
         let program = match (manifest.system_only, &user_program, &system_program) {
-            // Nothing installed for any scope this manager works in.
             (_, None, None) | (true, _, None) => {
                 return Err(AdapterError::PluginError(missing(&manifest)));
             }
@@ -99,8 +96,6 @@ impl CommandAdapter {
         let info = AdapterInfo {
             id: manifest.id.clone(),
             name: manifest.name.clone(),
-            // The version of the manager being driven, not of the manifest,
-            // because that is what decides how it behaves.
             version: found.unwrap_or_else(|| manifest.version.clone()),
             manifest_version: manifest.version.clone(),
             capabilities,
@@ -153,7 +148,7 @@ impl CommandAdapter {
     ///
     /// A built-in can be turned off but not taken away, so there is always
     /// something to turn back on.
-    pub fn as_builtin(mut self) -> Self {
+    pub fn into_builtin(mut self) -> Self {
         self.info.is_builtin = true;
         self
     }
@@ -193,6 +188,7 @@ impl CommandAdapter {
             .ok_or(AdapterError::NotSupported)
     }
 
+    /// Looks up a declared operation, or reports it as not supported.
     fn op(&self, name: &str) -> Result<&Op> {
         self.manifest.op(name).ok_or(AdapterError::NotSupported)
     }
@@ -237,9 +233,6 @@ impl CommandAdapter {
                 );
             }
 
-            // Asking for a password on a terminal nobody can see would wait
-            // for an answer that cannot come, so this is refused rather than
-            // left to hang.
             if elevate {
                 return Err(AdapterError::Other(format!(
                     "{op_name} needs a terminal, so it cannot also ask for a password"
@@ -287,8 +280,6 @@ impl CommandAdapter {
                         found.insert(selector, record);
                     }
                 }
-                // One package that will not answer is not worth failing the
-                // whole listing over: it keeps what the listing gave it.
                 Err(e) => log::warn!("{} could not detail {selector}: {e}", self.info.id),
             }
         }
@@ -318,9 +309,6 @@ impl CommandAdapter {
     async fn query(&self, op_name: &str, values: Values, mode: PackageMode) -> Result<Vec<Value>> {
         let ran = self.run(op_name, values, None, String::new(), mode).await?;
 
-        // A question that goes unanswered is a failure however the manager
-        // exited, and what it complained about says more than the empty
-        // answer does.
         if ran.printed.trim().is_empty() {
             return Err(AdapterError::Other(format!(
                 "{} answered nothing: {}",
@@ -343,6 +331,7 @@ impl CommandAdapter {
             .unwrap_or_default()
     }
 
+    /// Reads one listed record into a package, skipping a record with no name.
     fn to_package(&self, record: &Value, fields: &HashMap<String, String>) -> Option<Package> {
         let mut values: Values = fields
             .keys()
@@ -438,7 +427,6 @@ impl CommandAdapter {
         let op = self.op(op_name)?;
 
         if !takes_a_package(op) {
-            // Progress goes to whoever was asked about, or nowhere at all.
             let addressed = match packages {
                 [only] => only.id.clone(),
                 _ => String::new(),
@@ -540,8 +528,6 @@ impl Adapter for CommandAdapter {
             .to_package(record, fields)
             .ok_or_else(|| AdapterError::PackageNotFound(package_id.to_string()))?;
 
-        // Whatever else the manifest asked to be shown, in the order it
-        // asked. Nothing here knows what any of them mean.
         let extra = self
             .op(OP_INFO)?
             .extra
@@ -665,28 +651,6 @@ impl Adapter for CommandAdapter {
         Ok(())
     }
 
-    async fn health_check(&self) -> Result<HealthStatus> {
-        let count = match self.query(OP_LIST, Values::new(), PackageMode::User).await {
-            Ok(records) => Some(records.len() as u64),
-            Err(AdapterError::NotSupported) => None,
-            Err(e) => {
-                return Ok(HealthStatus {
-                    healthy: false,
-                    message: e.to_string(),
-                    ..Default::default()
-                });
-            }
-        };
-
-        Ok(HealthStatus {
-            healthy: true,
-            message: format!("{} {}", self.manifest.detect.command, self.info.version),
-            package_count: count,
-            repo_count: None,
-            cache_size: None,
-        })
-    }
-
     async fn list_repositories(&self) -> Result<Vec<Repository>> {
         let records = self
             .query(OP_LIST_REPOS, Values::new(), PackageMode::User)
@@ -704,37 +668,6 @@ impl Adapter for CommandAdapter {
                 })
             })
             .collect())
-    }
-
-    async fn add_repository(&self, repo: &Repository) -> Result<()> {
-        let values = Values::from([
-            ("name".into(), repo.name.clone()),
-            ("url".into(), repo.url.clone()),
-        ]);
-        self.run(
-            OP_ADD_REPO,
-            values,
-            None,
-            repo.name.clone(),
-            PackageMode::User,
-        )
-        .await?;
-
-        Ok(())
-    }
-
-    async fn remove_repository(&self, repo_name: &str) -> Result<()> {
-        let values = Values::from([("name".into(), repo_name.to_string())]);
-        self.run(
-            OP_REMOVE_REPO,
-            values,
-            None,
-            repo_name.to_string(),
-            PackageMode::User,
-        )
-        .await?;
-
-        Ok(())
     }
 
     async fn set_repo_enabled(&self, name: &str, enabled: bool, mode: PackageMode) -> Result<()> {
@@ -774,30 +707,6 @@ impl Adapter for CommandAdapter {
         })
     }
 
-    async fn get_config(&self) -> Result<AdapterConfig> {
-        let document = self.read_config().await?;
-
-        let values = self
-            .manifest
-            .config
-            .iter()
-            .filter_map(|setting| {
-                let value = document
-                    .get(&setting.key)
-                    .or(setting.default.as_ref())
-                    .and_then(to_value)?;
-
-                Some((setting.key.clone(), value))
-            })
-            .collect();
-
-        Ok(AdapterConfig { values })
-    }
-
-    /// What the editor starts with: the values actually written to the
-    /// manager's configuration file. Declared defaults are deliberately not
-    /// folded in here, so a field still at its default reads as unset and is
-    /// shown (muted) from the schema rather than filled into the input.
     fn initial_config(&self) -> Option<AdapterConfig> {
         let path = self.file_paths().ok()?.get("config").cloned()?;
         let text = std::fs::read_to_string(&path).ok()?;
@@ -821,9 +730,6 @@ impl Adapter for CommandAdapter {
 
         let path = self.file("config").await?;
 
-        // Only some of what a configuration file holds is described here, so
-        // writing one from nothing would leave out whatever the manager needs
-        // but never offered. Ask it for a whole one first.
         if !Path::new(&path).exists() && self.op(OP_DEFAULT_CONFIG).is_ok() {
             self.run(
                 OP_DEFAULT_CONFIG,
@@ -840,8 +746,6 @@ impl Adapter for CommandAdapter {
             .and_then(|text| text.parse::<DocumentMut>().ok())
             .unwrap_or_default();
 
-        // Only what the manifest declares, so a setting soar has and this
-        // frontend does not know about is left as the user wrote it.
         for setting in &self.manifest.config {
             let Some(value) = config.values.get(&setting.key) else {
                 continue;
@@ -925,6 +829,7 @@ impl Adapter for CommandAdapter {
     }
 }
 
+/// Describes a manifest setting as a field the settings page can edit.
 fn to_field(setting: &Setting) -> ConfigField {
     ConfigField {
         key: setting.key.clone(),
@@ -943,6 +848,8 @@ fn to_field(setting: &Setting) -> ConfigField {
     }
 }
 
+/// Converts a TOML value into a setting value, or nothing for a shape no
+/// setting holds.
 fn to_value(value: &toml::Value) -> Option<ConfigValue> {
     match value {
         toml::Value::String(s) => Some(ConfigValue::String(s.clone())),
@@ -958,6 +865,8 @@ fn to_value(value: &toml::Value) -> Option<ConfigValue> {
     }
 }
 
+/// Writes one setting into the manager's config, removing the key when the
+/// value is blank so the manager falls back to its own default.
 fn write_setting(document: &mut toml_edit::DocumentMut, key: &str, value: &ConfigValue) {
     match value {
         ConfigValue::Bool(v) => document[key] = toml_edit::value(*v),
@@ -969,8 +878,6 @@ fn write_setting(document: &mut toml_edit::DocumentMut, key: &str, value: &Confi
             }
             document[key] = toml_edit::value(array);
         }
-        // A field cleared in the form means "unset", which is not the same as
-        // an empty string: the manager should fall back to its own default.
         ConfigValue::String(s) if s.trim().is_empty() => {
             document.remove(key);
         }
@@ -1022,7 +929,6 @@ fn changes(record: &Value, key: &str, removing: bool) -> Vec<ManifestEntry> {
                     Some(ManifestEntry {
                         name: text(item, "name")?,
                         current_version: text(item, "current_version"),
-                        // A package on its way out has no version to move to.
                         new_version: (!removing).then_some(version).flatten(),
                     })
                 })
@@ -1031,6 +937,7 @@ fn changes(record: &Value, key: &str, removing: bool) -> Vec<ManifestEntry> {
         .unwrap_or_default()
 }
 
+/// Reads the list of package names a record holds under one key.
 fn names(record: &Value, key: &str) -> Vec<String> {
     record
         .get(key)
@@ -1087,9 +994,6 @@ fn scoped_capabilities(
         can_list: has(OP_LIST) || has(OP_LIST_INSTALLED),
         can_list_updates: has(OP_LIST_UPDATES),
         can_sync: has(OP_SYNC),
-        // Running a package means finding the commands it put on the path, so
-        // a manager has to say both where the package went and where it links
-        // what it installs.
         can_run: has(OP_PATHS)
             && manifest
                 .op(OP_LIST_INSTALLED)
@@ -1103,8 +1007,6 @@ fn scoped_capabilities(
             .ops
             .values()
             .any(|op| op.fields.contains_key("size")),
-        // A scope is offered only when this manager works that way and the
-        // binary it works with is here.
         supports_user_packages: !manifest.system_only && user_available,
         supports_system_packages: manifest.system.is_some() && system_available,
         ..Default::default()
@@ -1126,6 +1028,8 @@ fn takes_a_package(op: &Op) -> bool {
     op.args.iter().any(|arg| arg.contains('{'))
 }
 
+/// Fills an operation's argument templates, failing on one with nothing to
+/// fill it.
 fn fill_args(op: &Op, values: &Values) -> Result<Vec<String>> {
     op.args
         .iter()
@@ -1138,11 +1042,17 @@ fn fill_args(op: &Op, values: &Values) -> Result<Vec<String>> {
 
 /// What a streaming operation needs to report progress.
 struct Progress {
+    /// Where progress events are sent.
     sender: ProgressSender,
+    /// The manager the events are reported for.
     adapter_id: String,
+    /// The package the events are reported for.
     package_id: String,
+    /// Which field of a record carries each event value.
     map: HashMap<String, String>,
+    /// How the manager writes each progress line.
     format: Format,
+    /// The expression that reads a plain line, for the lines format.
     pattern: Option<String>,
 }
 
@@ -1215,13 +1125,8 @@ fn answer_for(progress: &Progress, printed: &str, question: &str) -> Option<Stri
 /// A manager's line, reduced to something worth putting on a button, or
 /// nothing when the line says nothing at all.
 fn stage_from(line: &str) -> Option<String> {
-    // A progress bar rewrites the one line over and over, and only the last
-    // thing it wrote still stands.
     let line = line.rsplit('\r').next().unwrap_or(line).trim();
 
-    // Managers mark and grade their lines before saying anything, so
-    // `[+] INFO: Sourcing pacscript` is three characters of decoration, one
-    // word of grading, and then the news.
     let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
     let line = ["INFO:", "WARNING:", "ERROR:"]
         .iter()
@@ -1256,7 +1161,9 @@ fn complaint(text: &str, pattern: &str) -> Option<String> {
 
 /// What a run left behind: its answer, and whatever it said beside it.
 struct Ran {
+    /// What the run wrote to standard output.
     printed: String,
+    /// What the run wrote to standard error.
     complained: String,
 }
 
@@ -1275,8 +1182,6 @@ fn run_on_terminal(
     let pty = portable_pty::native_pty_system()
         .openpty(portable_pty::PtySize {
             rows: 24,
-            // Wide enough that a manager laying its answer out in columns is
-            // not the thing that decides where the text breaks.
             cols: 200,
             pixel_width: 0,
             pixel_height: 0,
@@ -1285,8 +1190,6 @@ fn run_on_terminal(
 
     let mut command = portable_pty::CommandBuilder::new(program);
     command.args(args);
-    // A manager that asks for a terminal usually wants to drive one, so this
-    // has to name a terminal that can do what it asks of it.
     command.env("TERM", "xterm-256color");
 
     let mut child = pty
@@ -1294,8 +1197,6 @@ fn run_on_terminal(
         .spawn_command(command)
         .map_err(|e| AdapterError::Other(format!("could not run {}: {e}", program.display())))?;
 
-    // The end we handed the manager has to go, or nothing ever reads as
-    // finished: our own copy would hold the terminal open past its exit.
     drop(pty.slave);
 
     let mut reader = pty
@@ -1307,9 +1208,6 @@ fn run_on_terminal(
         .take_writer()
         .map_err(|e| AdapterError::Other(format!("could not write to the terminal: {e}")))?;
 
-    // Read bytes rather than lines: a manager asking something leaves the
-    // question unfinished, with no newline behind it, and a reader waiting
-    // for one would sit on the very thing we need to see.
     let (chunks, arriving) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
         let mut buffer = [0u8; 4096];
@@ -1322,14 +1220,8 @@ fn run_on_terminal(
 
     let reporter = progress.map(Reporter::new);
     let mut printed = String::new();
-    // What the manager has written since its last newline. A question lives
-    // here until it is answered.
     let mut unfinished = String::new();
     let mut asked = 0usize;
-    // A terminal echoes what is typed at it, so an answer comes straight back
-    // as though the manager had said it. Whoever answered has seen it already,
-    // and reporting it would leave their own words sitting on the card as the
-    // last thing that happened.
     let mut echoed: Option<String> = None;
 
     loop {
@@ -1370,7 +1262,6 @@ fn run_on_terminal(
                 }
 
                 let Some(progress) = progress else {
-                    // Nobody is listening, so nobody can answer.
                     let _ = child.kill();
                     return Err(AdapterError::Other(format!(
                         "it asked something and there was nobody to answer: {}",
@@ -1432,6 +1323,8 @@ fn run_on_terminal(
     })
 }
 
+/// Run a program with its output piped back, reporting each line as it
+/// arrives and asking for privileges first when `elevate` is set.
 fn run(
     program: &Path,
     args: &[String],
@@ -1443,16 +1336,8 @@ fn run(
     let mut base = Command::new(program);
     base.args(args);
 
-    // There is no terminal here, and `dumb` is the name for that. Without it
-    // a manager asking a terminal what it can do gets no answer at all, and
-    // sudo makes it worse: it hands on `unknown`, which is not a terminal any
-    // more than nothing is. pkexec drops the variable along with the rest of
-    // the environment, leaving it unset, which comes to the same thing.
     base.env("TERM", "dumb");
 
-    // Asking through the desktop's own prompt is the only way a window can
-    // ask for a password. Without it the manager would sit waiting on a
-    // terminal that is not there.
     let mut elevator = None;
     if elevate {
         let (raised, asked) = crate::core::privilege::elevated(PackageMode::System, base)
@@ -1468,8 +1353,6 @@ fn run(
         .spawn()
         .map_err(|e| AdapterError::Other(format!("could not run {}: {e}", program.display())))?;
 
-    // Drained on its own thread: a manager writing more diagnostics than the
-    // pipe holds would otherwise block while we are still reading stdout.
     let mut errors = child.stderr.take();
     let draining = std::thread::spawn(move || {
         let mut collected = String::new();
@@ -1506,8 +1389,6 @@ fn run(
         AdapterError::Other(format!("could not wait for {}: {e}", program.display()))
     })?;
 
-    // Diagnostics are as colourful as the rest, and this text ends up in
-    // front of someone.
     let errors = draining.join().unwrap_or_default();
     let errors = if strip_ansi {
         output::strip_ansi(&errors)
@@ -1515,7 +1396,6 @@ fn run(
         errors
     };
 
-    // A manager that says it failed has failed, whatever it exited with.
     if let Some(said) = failure
         .and_then(|pattern| complaint(&printed, pattern).or_else(|| complaint(&errors, pattern)))
     {
@@ -1524,8 +1404,6 @@ fn run(
     }
 
     if !status.success() {
-        // A refusal to run at all reads as the manager failing, because its
-        // exit code is whatever the elevator handed back.
         if let Some(why) =
             elevator.and_then(|asked| crate::core::privilege::refused(asked, status, &errors))
         {
@@ -1546,10 +1424,6 @@ fn run(
 
 /// Keeps the tail of what a failed run complained about.
 fn last_lines(text: &str) -> String {
-    // A manager that prints a stack trace puts it after the thing that went
-    // wrong, so taking the last lines would report how it got there rather
-    // than what happened. Frames are marked with an arrow, and a line of
-    // pure rule says nothing at all.
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -1569,8 +1443,11 @@ fn last_lines(text: &str) -> String {
 /// telling us one thing, and the button it lands on is not wide.
 const STAGE_LIMIT: usize = 44;
 
+/// Turns the lines a running operation prints into progress events.
 struct Reporter<'a> {
+    /// The operation being reported on.
     progress: &'a Progress,
+    /// The compiled line expression, for the lines format.
     pattern: Option<regex::Regex>,
     /// The last stage reported, so a manager repeating itself does not make
     /// the window redraw for nothing.
@@ -1578,6 +1455,7 @@ struct Reporter<'a> {
 }
 
 impl<'a> Reporter<'a> {
+    /// Builds a reporter, compiling the line expression once up front.
     fn new(progress: &'a Progress) -> Self {
         let pattern = progress
             .pattern
@@ -1591,12 +1469,10 @@ impl<'a> Reporter<'a> {
         }
     }
 
+    /// Keeps one printed line and sends the event it describes, if any.
     fn report(&self, line: &str) {
         self.keep(line);
 
-        // Most managers have nothing machine readable to say while they work.
-        // Their own words are still better than a label that sits at
-        // "Starting" until the whole thing is over.
         if self.progress.map.is_empty() {
             self.report_in_its_own_words(line);
             return;
@@ -1624,6 +1500,7 @@ impl<'a> Reporter<'a> {
         });
     }
 
+    /// Reports a line as the stage it names, for a manager with no event map.
     fn report_in_its_own_words(&self, line: &str) {
         let Some(stage) = stage_from(line) else {
             return;
@@ -1638,11 +1515,10 @@ impl<'a> Reporter<'a> {
             adapter_id: self.progress.adapter_id.clone(),
             package_id: self.progress.package_id.clone(),
             phase: stage,
-            // Nothing here says how far along it is, only what it is doing.
-            progress_percent: 0.0,
         });
     }
 
+    /// Reads one line into a record, in the format the manifest declares.
     fn record(&self, line: &str) -> Option<Value> {
         match self.progress.format {
             Format::Ndjson => serde_json::from_str(line).ok(),
@@ -1661,12 +1537,11 @@ impl<'a> Reporter<'a> {
 
                 Some(Value::Object(record))
             }
-            // Neither is whole until the run ends, so they say nothing while
-            // the work is still going.
             Format::Json | Format::KeyValue => None,
         }
     }
 
+    /// Turns a record into the progress event its mapped fields describe.
     fn event(&self, record: &Value) -> Option<ProgressEvent> {
         let map = &self.progress.map;
         let adapter_id = self.progress.adapter_id.clone();
@@ -1687,9 +1562,6 @@ impl<'a> Reporter<'a> {
             }
         };
 
-        // The package aeris asked about, which is how it tracks the work.
-        // A manager names packages its own way, so its name only stands in
-        // where the operation covered no particular package.
         let package_id = Some(self.progress.package_id.clone())
             .filter(|id| !id.is_empty())
             .or_else(|| text("message"))
@@ -1703,10 +1575,6 @@ impl<'a> Reporter<'a> {
                 total_bytes: total,
             }),
             _ => {
-                // Without a fraction to report, the name of what is happening
-                // is all there is to say, so an event carrying none is not
-                // worth sending. The stage says more than the event does, when
-                // the manager reports one.
                 let phase = named("stage")
                     .and_then(stage_name)
                     .or_else(|| text("event"))?;
@@ -1714,13 +1582,14 @@ impl<'a> Reporter<'a> {
                     adapter_id,
                     package_id,
                     phase,
-                    progress_percent: 0.0,
                 })
             }
         }
     }
 }
 
+/// Asks the manager for its version, or nothing when the manifest gives no
+/// way to ask or the answer cannot be read.
 fn detect_version(program: &Path, manifest: &CommandManifest) -> Option<String> {
     if manifest.detect.version.is_empty() {
         return None;
@@ -1733,8 +1602,6 @@ fn detect_version(program: &Path, manifest: &CommandManifest) -> Option<String> 
     {
         Ok(printed) => printed,
         Err(e) => {
-            // Worth saying out loud: this reads the same as a manager that ran
-            // and said nothing, and the two are fixed differently.
             log::warn!("could not ask {} for its version: {e}", program.display());
             return None;
         }
@@ -1751,13 +1618,16 @@ fn detect_version(program: &Path, manifest: &CommandManifest) -> Option<String> 
 }
 
 #[cfg(test)]
+/// Tests for the command adapter.
 mod tests {
     use super::*;
 
+    /// Parses a manifest that must be valid.
     fn manifest(text: &str) -> CommandManifest {
         manifest::parse(text).expect("should read")
     }
 
+    /// A manifest declaring search and install, for the tests that read one.
     const DEMO: &str = r#"
 schema_version = 1
 id = "demo"
@@ -1778,6 +1648,7 @@ output = { format = "ndjson" }
 progress = { event = "type", current = "current", total = "total", message = "pkg_name" }
 "#;
 
+    /// Builds an adapter without looking for its command on the machine.
     fn adapter(manifest: CommandManifest) -> CommandAdapter {
         let capabilities = capabilities_from(&manifest);
         CommandAdapter {
@@ -1801,6 +1672,7 @@ progress = { event = "type", current = "current", total = "total", message = "pk
     }
 
     #[test]
+    /// Capabilities follow the operations a manifest declares.
     fn capabilities_follow_the_operations_a_manifest_declares() {
         let capabilities = capabilities_from(&manifest(DEMO));
         assert!(capabilities.can_search);
@@ -1811,6 +1683,7 @@ progress = { event = "type", current = "current", total = "total", message = "pk
     }
 
     #[test]
+    /// Naming a package is what makes an update about one.
     fn naming_a_package_is_what_makes_an_update_about_one() {
         let one = manifest(
             r#"
@@ -1831,7 +1704,6 @@ output = { format = "lines" }
         assert!(caps.can_update_one);
         assert!(!caps.can_update_all);
 
-        // Everything at once, which is not something to offer per package.
         let wholesale = manifest(
             r#"
 schema_version = 1
@@ -1853,6 +1725,7 @@ output = { format = "lines" }
     }
 
     #[test]
+    /// Running needs both a bin directory and a package path.
     fn running_needs_both_a_bin_directory_and_a_package_path() {
         let both = manifest(
             r#"
@@ -1914,6 +1787,7 @@ fields = { name = "name", path = "installed_path" }
     }
 
     #[test]
+    /// A package takes the most specific name its manager understands.
     fn a_package_takes_the_most_specific_name_its_manager_understands() {
         let adapter = adapter(manifest(DEMO));
         let fields = &adapter.manifest.op(OP_SEARCH).unwrap().fields;
@@ -1930,6 +1804,7 @@ fields = { name = "name", path = "installed_path" }
     }
 
     #[test]
+    /// A record without a name is skipped.
     fn a_record_without_a_name_is_skipped() {
         let adapter = adapter(manifest(DEMO));
         let fields = &adapter.manifest.op(OP_SEARCH).unwrap().fields;
@@ -1939,6 +1814,7 @@ fields = { name = "name", path = "installed_path" }
     }
 
     #[test]
+    /// Arguments are filled from the package being acted on.
     fn arguments_are_filled_from_the_package_being_acted_on() {
         let manifest = manifest(DEMO);
         let op = manifest.op(OP_INSTALL).unwrap();
@@ -1949,6 +1825,7 @@ fields = { name = "name", path = "installed_path" }
     }
 
     #[test]
+    /// An operation naming no package runs once.
     fn an_operation_naming_no_package_runs_once() {
         let manifest = manifest(DEMO);
         assert!(takes_a_package(manifest.op(OP_INSTALL).unwrap()));
@@ -1971,6 +1848,7 @@ output = { format = "ndjson" }
         assert!(!takes_a_package(sync.op(OP_SYNC).unwrap()));
     }
 
+    /// Builds a reporter for the given progress.
     fn reporter_for(progress: &Progress) -> Reporter<'_> {
         Reporter::new(progress)
     }
@@ -1989,6 +1867,7 @@ output = { format = "ndjson" }
         None
     }
 
+    /// A progress for the demo manager with a typical event map.
     fn progress(
         format: Format,
     ) -> (
@@ -2015,6 +1894,7 @@ output = { format = "ndjson" }
     }
 
     #[test]
+    /// A stream carrying a fraction reports a download.
     fn a_stream_carrying_a_fraction_reports_a_download() {
         let (progress, mut receiver) = progress(Format::Ndjson);
         reporter_for(&progress)
@@ -2035,9 +1915,8 @@ output = { format = "ndjson" }
     }
 
     #[test]
+    /// Progress is reported against the package aeris asked about.
     fn progress_is_reported_against_the_package_aeris_asked_about() {
-        // The manager calls this package `cat`; aeris knows it as
-        // `busybox/cat`, and that is what the rest of the app watches for.
         let (progress, mut receiver) = progress(Format::Ndjson);
         reporter_for(&progress)
             .report(r#"{"type":"installing","pkg_name":"cat","stage":"extracting"}"#);
@@ -2049,10 +1928,9 @@ output = { format = "ndjson" }
     }
 
     #[test]
+    /// An operation naming no package reports the one the manager names.
     fn an_operation_naming_no_package_reports_the_one_the_manager_names() {
         let (mut progress, mut receiver) = progress(Format::Ndjson);
-        // Updating everything at once names no package up front, so the only
-        // name available is the one the manager reports as it goes.
         progress.package_id = String::new();
 
         reporter_for(&progress)
@@ -2065,6 +1943,7 @@ output = { format = "ndjson" }
     }
 
     #[test]
+    /// A stream carrying only a stage reports a phase.
     fn a_stream_carrying_only_a_stage_reports_a_phase() {
         let (progress, mut receiver) = progress(Format::Ndjson);
         reporter_for(&progress).report(r#"{"type":"installing","pkg_name":"cat"}"#);
@@ -2076,6 +1955,7 @@ output = { format = "ndjson" }
     }
 
     #[test]
+    /// An apply is reported by the event it ends with.
     fn an_apply_is_reported_by_the_event_it_ends_with() {
         let printed = concat!(
             "{\"type\":\"installing\",\"pkg_name\":\"cat\"}\n",
@@ -2089,6 +1969,7 @@ output = { format = "ndjson" }
     }
 
     #[test]
+    /// An apply that never says how it went reports nothing.
     fn an_apply_that_never_says_how_it_went_reports_nothing() {
         let report = apply_report("{\"type\":\"installing\",\"pkg_name\":\"cat\"}\n", "type");
         assert_eq!(report.installed, 0);
@@ -2096,6 +1977,7 @@ output = { format = "ndjson" }
     }
 
     #[test]
+    /// A package on its way out has no version to move to.
     fn a_package_on_its_way_out_has_no_version_to_move_to() {
         let diff: Value = serde_json::from_str(
             r#"{"to_install":[{"name":"rg","version":"15.2.0","current_version":null}],
@@ -2117,12 +1999,11 @@ output = { format = "ndjson" }
     }
 
     #[test]
+    /// Every line is passed on whole however little it means.
     fn every_line_is_passed_on_whole_however_little_it_means() {
         let (progress, mut receiver) = progress(Format::Ndjson);
         let reporter = reporter_for(&progress);
 
-        // Far longer than a card can show, and not an event at all. The log
-        // wants it anyway, and unshortened.
         let long = "WARNING: this build is not transparent, and we cannot say what is inside it";
         reporter.report(long);
         reporter.report("   ");
@@ -2144,6 +2025,7 @@ output = { format = "ndjson" }
     }
 
     #[test]
+    /// A line that is not an event reports nothing.
     fn a_line_that_is_not_an_event_reports_nothing() {
         let (progress, mut receiver) = progress(Format::Ndjson);
         let reporter = reporter_for(&progress);
@@ -2155,6 +2037,7 @@ output = { format = "ndjson" }
     }
 
     #[test]
+    /// What a failed run said is kept to the tail.
     fn what_a_failed_run_said_is_kept_to_the_tail() {
         assert_eq!(last_lines("a\nb\nc\nd\n"), "b; c; d");
         assert_eq!(last_lines("   \n"), "it said nothing");
@@ -2165,9 +2048,7 @@ output = { format = "ndjson" }
     fn fake_manager(name: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
-        // A directory of its own per run, so a stale file from an earlier run
-        // and a file another test is still writing are both out of the way.
-        let dir = std::env::temp_dir().join(format!("aeris-fake-{}-{name}", std::process::id()));
+        let dir = crate::test_scratch_dir().join(format!("aeris-fake-{name}"));
         std::fs::create_dir_all(&dir).expect("should make a scratch directory");
 
         let path = dir.join("manager");
@@ -2231,10 +2112,6 @@ esac
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("should be runnable");
 
-        // Another test forking at the moment this file was being written
-        // leaves its child holding a write handle to it, and exec refuses a
-        // file anyone is writing. The child clears in moments, so wait for the
-        // file to be runnable rather than let an unrelated test fail the run.
         for attempt in 0..10 {
             let ran = Command::new(&path)
                 .arg("--version")
@@ -2249,6 +2126,8 @@ esac
         path
     }
 
+    /// A manifest driving the given fake manager, requiring at least
+    /// `min_version`.
     fn manifest_for(program: &Path, min_version: &str) -> String {
         format!(
             r#"
@@ -2303,6 +2182,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
         )
     }
 
+    /// Runs a future to completion on a fresh single-thread runtime.
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2312,6 +2192,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// A manager older than the manifest asks for is refused.
     fn a_manager_older_than_the_manifest_asks_for_is_refused() {
         let program = fake_manager("too-old");
         let manifest = manifest(&manifest_for(&program, "2.0.0"));
@@ -2323,6 +2204,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// A manager is searched and installed through its manifest.
     fn a_manager_is_searched_and_installed_through_its_manifest() {
         let program = fake_manager("whole-path");
         let manifest = manifest(&manifest_for(&program, "1.0.0"));
@@ -2356,6 +2238,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// Repositories and file locations are read from the manager.
     fn repositories_and_file_locations_are_read_from_the_manager() {
         let program = fake_manager("repos-and-paths");
         let manifest = manifest(&manifest_for(&program, "1.0.0"));
@@ -2377,6 +2260,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// Settings are offered as the manifest declares them.
     fn settings_are_offered_as_the_manifest_declares_them() {
         let program = fake_manager("settings");
         let manifest = manifest(&manifest_for(&program, "1.0.0"));
@@ -2391,34 +2275,34 @@ fields = {{ config = "config", packages_config = "packages_config" }}
         ));
         assert_eq!(schema.fields[1].section.as_deref(), Some("Advanced"));
 
-        // Nothing written yet, so what is offered is what the manifest says.
-        let config = block_on(adapter.get_config()).expect("should read");
-        assert_eq!(config.values.get("limit"), Some(&ConfigValue::Integer(4)));
+        let limit = schema
+            .fields
+            .iter()
+            .find(|field| field.key == "limit")
+            .expect("should declare a limit");
+        assert_eq!(limit.default, Some(ConfigValue::Integer(4)));
 
-        let mut changed = config.clone();
+        let mut changed = AdapterConfig::default();
         changed
             .values
             .insert("limit".into(), ConfigValue::Integer(9));
         block_on(adapter.set_config(&changed)).expect("should write");
 
-        let after = block_on(adapter.get_config()).expect("should read back");
+        let after = adapter.initial_config().expect("should read back");
         assert_eq!(after.values.get("limit"), Some(&ConfigValue::Integer(9)));
     }
 
     #[test]
+    /// Initial config reads what is written without the defaults.
     fn initial_config_reads_what_is_written_without_the_defaults() {
         let program = fake_manager("initial-config");
         let manifest = manifest(&manifest_for(&program, "1.0.0"));
         let adapter = CommandAdapter::new(manifest, None).expect("should accept");
         let path = format!("{}.config.toml", program.display());
 
-        // No file yet: nothing to start the editor with, even though the
-        // manifest declares defaults, which are shown separately.
         let _ = std::fs::remove_file(&path);
         assert!(adapter.initial_config().is_none());
 
-        // A value the manager wrote is read back; a key it did not write is
-        // not filled in from the manifest's default.
         std::fs::write(&path, "limit = 9\n").unwrap();
         let config = adapter
             .initial_config()
@@ -2433,6 +2317,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// A setting the manifest does not declare is left as it was.
     fn a_setting_the_manifest_does_not_declare_is_left_as_it_was() {
         let program = fake_manager("untouched-settings");
         let manifest = manifest(&manifest_for(&program, "1.0.0"));
@@ -2461,6 +2346,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// A manager with no system mode refuses to act in one.
     fn a_manager_with_no_system_mode_refuses_to_act_in_one() {
         let program = fake_manager("user-only");
         let manifest = manifest(&manifest_for(&program, "1.0.0"));
@@ -2475,6 +2361,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// Acting system wide can mean a different binary and more arguments.
     fn acting_system_wide_can_mean_a_different_binary_and_more_arguments() {
         let program = fake_manager("two-scoped");
         let elsewhere = fake_manager("two-scoped-system");
@@ -2494,7 +2381,6 @@ fields = {{ config = "config", packages_config = "packages_config" }}
         assert_eq!(before, ["--system"]);
         assert!(!elevate);
 
-        // The user mode is untouched by any of that.
         let (binary, before, elevate) = adapter.invocation(PackageMode::User).expect("user mode");
         assert_eq!(binary, program);
         assert!(before.is_empty());
@@ -2502,11 +2388,11 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// A manager shipping one binary per scope works with either alone.
     fn a_manager_shipping_one_binary_per_scope_works_with_either_alone() {
         let user_only = fake_manager("user-half");
         let absent = user_only.parent().unwrap().join("not-installed-at-all");
 
-        // Only the per-user half is here, so only that scope is offered.
         let user_half = manifest(&format!(
             "{}\n[system]\ncommand = \"{}\"\n",
             manifest_for(&user_only, "1.0.0"),
@@ -2521,7 +2407,6 @@ fields = {{ config = "config", packages_config = "packages_config" }}
             Err(AdapterError::NotSupported)
         ));
 
-        // Now the other way round: only the system half exists.
         let system_only = fake_manager("system-half");
         let other_way = manifest(&format!(
             "{}\n[system]\ncommand = \"{}\"\n",
@@ -2537,8 +2422,9 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// A manager with neither binary is refused naming both.
     fn a_manager_with_neither_binary_is_refused_naming_both() {
-        let here = std::env::temp_dir();
+        let here = crate::test_scratch_dir();
         let manifest = manifest(&format!(
             "{}\n[system]\ncommand = \"{}\"\n",
             manifest_for(&here.join("no-such-user-half"), "1.0.0"),
@@ -2552,10 +2438,9 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// A manager that only acts system wide says so.
     fn a_manager_that_only_acts_system_wide_says_so() {
         let program = fake_manager("system-only");
-        // `system_only` is a top level key, so it has to come before any
-        // table header or TOML reads it as part of that table.
         let manifest = manifest(&format!(
             "system_only = true\n{}\n[system]\nelevate = true\n",
             manifest_for(&program, "1.0.0")
@@ -2565,12 +2450,12 @@ fields = {{ config = "config", packages_config = "packages_config" }}
         assert!(!adapter.capabilities().supports_user_packages);
         assert!(adapter.capabilities().supports_system_packages);
 
-        // Even asked for the user mode, there is only the one way it works.
         let (_, _, elevate) = adapter.invocation(PackageMode::User).expect("only mode");
         assert!(elevate);
     }
 
     #[test]
+    /// A terminal operation will not also ask for a password.
     fn a_terminal_operation_will_not_also_ask_for_a_password() {
         let program = fake_manager("terminal-elevated");
         let manifest = manifest(&format!(
@@ -2579,8 +2464,6 @@ fields = {{ config = "config", packages_config = "packages_config" }}
         ));
         let adapter = CommandAdapter::new(manifest, None).expect("should accept");
 
-        // Waiting on a password nobody can be shown would hang, so this has
-        // to come back as a failure rather than not come back.
         let Err(err) = block_on(adapter.run(
             OP_LIST_UPDATES,
             Values::new(),
@@ -2594,6 +2477,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// An operation that says it needs no password does not ask.
     fn an_operation_that_says_it_needs_no_password_does_not_ask() {
         let program = fake_manager("terminal-unelevated");
         let manifest = manifest(&format!(
@@ -2618,6 +2502,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// A system only manager has no user packages to offer.
     fn a_system_only_manager_has_no_user_packages_to_offer() {
         let program = fake_manager("scope");
         let manifest = manifest(&format!(
@@ -2627,14 +2512,12 @@ fields = {{ config = "config", packages_config = "packages_config" }}
         let adapter = CommandAdapter::new(manifest, None).expect("should accept");
         let capabilities = *adapter.capabilities();
 
-        // It still answers when asked, which is why the asking has to be the
-        // thing that stops: its answer would be system packages under the
-        // user's name.
         assert!(!capabilities.works_in(PackageMode::User));
         assert!(capabilities.works_in(PackageMode::System));
     }
 
     #[test]
+    /// An operation a manifest does not declare is not supported.
     fn an_operation_a_manifest_does_not_declare_is_not_supported() {
         let program = fake_manager("undeclared");
         let manifest = manifest(&manifest_for(&program, "1.0.0"));
@@ -2651,12 +2534,12 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// A question that goes unanswered says what the manager complained about.
     fn a_question_that_goes_unanswered_says_what_the_manager_complained_about() {
         let program = fake_manager("silent");
         let manifest = manifest(&manifest_for(&program, "1.0.0"));
         let adapter = CommandAdapter::new(manifest, None).expect("should accept");
 
-        // `quiet` is not a case the fake handles, so it says nothing at all.
         let op = adapter.manifest.op(OP_SEARCH).unwrap().clone();
         let mut manifest = (*adapter.manifest).clone();
         manifest.ops.insert(
@@ -2675,12 +2558,11 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// An operation that needs a terminal is given one.
     fn an_operation_that_needs_a_terminal_is_given_one() {
         let program = fake_manager("terminal");
         let args = vec!["terminal".to_string()];
 
-        // That it fails on a pipe is what makes the terminal the thing under
-        // test rather than an ornament.
         assert!(run(&program, &args, false, None, None, false).is_err());
 
         let ran = run_on_terminal(&program, &args, false, None, None).expect("should answer");
@@ -2692,6 +2574,7 @@ fields = {{ config = "config", packages_config = "packages_config" }}
     }
 
     #[test]
+    /// A thin installed listing is filled in one package at a time.
     fn a_thin_installed_listing_is_filled_in_one_package_at_a_time() {
         let program = fake_manager("thin");
         let manifest = manifest(&format!(
@@ -2721,8 +2604,6 @@ fields = {{ name = "name", version = "version", description = "description", siz
         let listed = block_on(adapter.list_installed(PackageMode::User)).expect("should list");
         assert_eq!(listed.len(), 2);
 
-        // The listing gave a name and nothing else, so each of these came
-        // from asking about that package on its own.
         for entry in &listed {
             assert_eq!(entry.package.version, "2.0", "{:?}", entry.package.name);
             assert_eq!(
@@ -2734,6 +2615,7 @@ fields = {{ name = "name", version = "version", description = "description", siz
     }
 
     #[test]
+    /// A manager that fails in words has failed.
     fn a_manager_that_fails_in_words_has_failed() {
         let program = fake_manager("says-no");
         let manifest = manifest(&format!(
@@ -2771,7 +2653,6 @@ output = {{ format = "lines" }}
             icon_url: None,
         };
 
-        // The command exited cleanly, so only what it said can give it away.
         let results = block_on(adapter.install(&[package], None, PackageMode::User))
             .expect("the call itself goes through");
         assert_eq!(results.len(), 1);
@@ -2782,6 +2663,7 @@ output = {{ format = "lines" }}
     }
 
     #[test]
+    /// What went wrong is reported over how it got there.
     fn what_went_wrong_is_reported_over_how_it_got_there() {
         let said = last_lines(
             "bwrap: Can't mount proc on /newroot/proc: Operation not permitted\n\
@@ -2791,16 +2673,14 @@ output = {{ format = "lines" }}
              \u{2570}\u{2500}\u{27a4}TRACEBACK: /usr/share/pacstall/scripts/bwrap.sh:27\n",
         );
 
-        // The trace says how it got there. The line above it says what
-        // happened, and that is the part worth putting in front of someone.
         assert!(said.contains("Can't mount proc"), "{said}");
         assert!(!said.contains("MAIN()"), "{said}");
         assert!(!said.contains("TRACEBACK"), "{said}");
     }
 
     #[test]
+    /// A line is reduced to the stage it reports.
     fn a_line_is_reduced_to_the_stage_it_reports() {
-        // Real lines, from the managers this exists for.
         assert_eq!(
             stage_from("[+] INFO: Sourcing pacscript").as_deref(),
             Some("Sourcing pacscript")
@@ -2813,35 +2693,29 @@ output = {{ format = "lines" }}
             stage_from("Setting up hello-rhino ...").as_deref(),
             Some("Setting up hello-rhino ...")
         );
-        // Long enough that only its beginning fits.
         assert_eq!(
             stage_from("Setting up hello-rhino (2025.2-pacstall1) ...").as_deref(),
             Some("Setting up hello-rhino (2025.2-pacstall1) .\u{2026}")
         );
 
-        // Nothing worth saying.
         assert_eq!(stage_from(""), None);
         assert_eq!(stage_from("   "), None);
         assert_eq!(stage_from("======="), None);
         assert_eq!(stage_from(" ├─➤ "), None);
 
-        // A bar rewrites its line, and only the last state stands.
         assert_eq!(
             stage_from("Unpacking 10%\rUnpacking 50%\rUnpacking 90%").as_deref(),
             Some("Unpacking 90%")
         );
 
-        // Too long to sit on a button.
         let long = stage_from(&"a".repeat(200)).expect("should say something");
         assert_eq!(long.chars().count(), STAGE_LIMIT);
         assert!(long.ends_with('\u{2026}'), "{long}");
     }
 
     #[test]
+    /// Silence alone is not a question.
     fn silence_alone_is_not_a_question() {
-        // A progress bar leaves its line unfinished for as long as the work
-        // takes, and interrupting that would be the common case, not the rare
-        // one.
         assert!(!is_a_question(""));
         assert!(!is_a_question("   "));
         assert!(!is_a_question("hello-rhino 45%[=======>      ]"));
@@ -2853,6 +2727,7 @@ output = {{ format = "lines" }}
     }
 
     #[test]
+    /// A manager that stops to ask is answered.
     fn a_manager_that_stops_to_ask_is_answered() {
         let program = fake_manager("asks");
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -2866,7 +2741,6 @@ output = {{ format = "lines" }}
             pattern: None,
         };
 
-        // Whoever is watching answers as soon as it is asked.
         let answering = std::thread::spawn(move || {
             while let Some(event) = events.blocking_recv() {
                 if let ProgressEvent::Asked {
@@ -2874,8 +2748,6 @@ output = {{ format = "lines" }}
                 } = event
                 {
                     assert!(question.contains("Which do you choose?"), "{question}");
-                    // The choices came along with it, or the question could
-                    // not be answered.
                     assert!(question.contains("another thing"), "{question}");
                     let _ = answer.send("2".to_string());
                     return true;
@@ -2896,8 +2768,6 @@ output = {{ format = "lines" }}
         assert!(answering.join().unwrap_or(false), "should have been asked");
         assert!(ran.printed.contains("chose 2"), "{}", ran.printed);
 
-        // The terminal echoes the answer straight back. Kept, it would be
-        // read as the manager's own last word and left sitting on the card.
         let echoed: Vec<&str> = ran
             .printed
             .lines()
@@ -2907,6 +2777,7 @@ output = {{ format = "lines" }}
     }
 
     #[test]
+    /// A question nobody answers gives up.
     fn a_question_nobody_answers_gives_up() {
         let program = fake_manager("asks-unanswered");
         let (sender, events) = tokio::sync::mpsc::unbounded_channel();
@@ -2920,7 +2791,6 @@ output = {{ format = "lines" }}
             pattern: None,
         };
 
-        // Nobody is listening, so the way back closes the moment it is asked.
         drop(events);
 
         let Err(err) = run_on_terminal(
@@ -2936,6 +2806,7 @@ output = {{ format = "lines" }}
     }
 
     #[test]
+    /// A run that fails is reported with what it said.
     fn a_run_that_fails_is_reported_with_what_it_said() {
         let program = fake_manager("failing");
         let manifest = manifest(&manifest_for(&program, "1.0.0"));

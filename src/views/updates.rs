@@ -1,651 +1,1493 @@
-use std::collections::{HashMap, HashSet};
+//! The Updates page: the updates managers offer and the actions for them.
+//!
+//! The view reads the application state and the mirrors the shell keeps. It
+//! never calls a manager: every button sends an [`AppMessage`] through the
+//! sender carried in the state, and the message pump applies it. Each value
+//! that can change after the element tree is built is read from a mirror
+//! inside a binding, so one write repaints only what shows it.
 
-use gpui::*;
+use smudge::core::channel::UiSender;
+use smudge::core::element::{AnyElement, for_each};
+use smudge::core::reactive::{Memo, RwSignal};
+use smudge::image::load_svg_bytes;
+use smudge::prelude::*;
+use smudge::widgets::virtual_list_keyed;
+use std::rc::Rc;
 
-use crate::{
-    app::{App, OperationStatus},
-    core::{package::Update, privilege::PackageMode},
-    styles, theme,
-};
+use crate::app::{AppMessage, AppState, ManagerLimit, UiSignals, UpdateLine};
+use crate::assets::CHECK_ICON;
+use crate::components::button::{labeled_button, sized_button, toolbar_button};
+use crate::components::list::{CARD_ESTIMATE, spaced_row};
+use crate::components::shown::shown;
+use crate::core::privilege::PackageMode;
+use crate::styles::{font_size, radius, spacing};
+use crate::views::browse::{adapter_badge, format_bytes_pub};
 
-/// Something a manager cannot do that the Updates view would otherwise be
-/// expected to offer, and the manager it is about.
-#[derive(Debug, Clone)]
-pub struct ManagerLimit {
-    pub adapter_id: String,
-    pub adapter_name: String,
-    pub said: String,
-    /// Whether updating everything it holds is still on the table.
-    pub can_update_all: bool,
+/// The mirrors that follow update work in flight and its output.
+#[derive(Clone)]
+struct WorkMirrors {
+    /// The progress key of the work in flight, if any.
+    updating: RwSignal<Option<String>>,
+    /// The last reported status of each package, keyed by progress key.
+    progress: RwSignal<Vec<crate::app::PackageLine>>,
+    /// The progress key whose output panel is open.
+    output_open: RwSignal<Option<String>>,
+    /// The lines of the currently selected output log.
+    output_lines: RwSignal<Vec<String>>,
+    /// The progress keys whose output logs hold at least one line.
+    output_keys: RwSignal<Vec<String>>,
 }
 
-#[derive(Debug, Default)]
-pub struct UpdatesState {
-    pub updates: Vec<Update>,
-    pub loading: bool,
-    pub checked: bool,
-    pub error: Option<String>,
-    pub result_version: u64,
-    /// What is being updated: a package's [`progress_key`], a manager's id when
-    /// it is updating everything it holds, or `__all__` / `__batch__`. Packages
-    /// carry their manager because two managers can offer the same name.
-    ///
-    /// [`progress_key`]: crate::core::adapter::progress_key
-    pub updating: Option<String>,
-    pub limits: Vec<ManagerLimit>,
-    pub selected: HashSet<String>,
-    pub package_progress: HashMap<String, OperationStatus>,
-}
+/// Builds the Updates page from the state and its signal mirrors.
+///
+/// The header stays put while the list below it scrolls. Update All is shown
+/// only while there are updates to apply and no work is in flight; Check and
+/// the manager notes' Update all buttons follow the same busy flag. The
+/// floating bar appears only while a unique key is selected.
+pub fn render_updates(state: &AppState, signals: &UiSignals) -> impl IntoElement + use<> {
+    let sender = state.ui_sender.clone();
 
-impl App {
-    pub fn render_updates(
-        &mut self,
-        theme: &theme::Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        if !self.updates_state.checked && !self.updates_state.loading {
-            self.check_updates(cx);
-        }
+    let entries = signals.update_entries.clone();
+    let selection = signals.update_selection.clone();
+    let loading = signals.updates_loading.clone();
+    let checked = signals.updates_checked.clone();
+    let error = signals.update_error.clone();
+    let limits = signals.update_limits.clone();
+    let work = WorkMirrors {
+        updating: signals.updates_updating.clone(),
+        progress: signals.update_progress.clone(),
+        output_open: signals.output_open.clone(),
+        output_lines: signals.output_lines.clone(),
+        output_keys: signals.output_keys.clone(),
+    };
+    let syncing = signals.syncing.clone();
+    let mode = signals.current_mode.clone();
+    let scope_note = signals.updates_scope_note.clone();
 
-        let surface = theme.surface;
-        let border = theme.border;
-        let text_muted = theme.text_muted;
-        let primary = theme.primary;
-        let hover = theme.hover;
-
-        let mode = self.current_mode;
-        let title = match mode {
-            PackageMode::User => "Updates (User)",
-            PackageMode::System => "Updates (System)",
-        };
-        let subtitle = match mode {
-            PackageMode::User => "Available updates for your user packages.",
-            PackageMode::System => "Available updates for system packages.",
-        };
-
-        let is_busy = self.updates_state.updating.is_some() || self.updates_state.loading;
-
-        let mut title_block = div()
-            .flex()
-            .flex_col()
-            .gap(px(styles::spacing::XXS))
-            .child(
-                div()
-                    .text_size(px(styles::font_size::TITLE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(px(styles::font_size::SMALL))
-                    .text_color(text_muted)
-                    .child(subtitle),
-            );
-
-        if let Some(note) = crate::app::scope_note(&self.adapter_manager.outside_mode(mode), mode) {
-            title_block = title_block.child(
-                div()
-                    .text_size(px(styles::font_size::CAPTION))
-                    .text_color(text_muted)
-                    .child(note),
-            );
-        }
-
-        let mut header_buttons = div().flex().flex_row().gap(px(styles::spacing::SM));
-
-        if !self.updates_state.updates.is_empty() && !is_busy {
-            let update_all_listener = cx.listener(|app, _: &ClickEvent, _window, cx| {
-                app.confirm_dialog = Some(crate::app::ConfirmAction::UpdateAll(app.current_mode));
-                cx.notify();
-            });
-            header_buttons = header_buttons.child(
-                div()
-                    .id("update-all-btn")
-                    .px(px(18.0))
-                    .py(px(styles::spacing::SM))
-                    .rounded(px(styles::radius::MD))
-                    .bg(primary)
-                    .text_color(gpui::white())
-                    .cursor_pointer()
-                    .text_size(px(styles::font_size::SMALL))
-                    .on_click(update_all_listener)
-                    .child("Update All"),
-            );
-        }
-
-        if !is_busy {
-            let check_listener = cx.listener(|app, _: &ClickEvent, _window, cx| {
-                app.check_updates(cx);
-            });
-            header_buttons = header_buttons.child(
-                div()
-                    .id("check-updates-btn")
-                    .px(px(14.0))
-                    .py(px(styles::spacing::XS))
-                    .rounded(px(styles::radius::MD))
-                    .bg(surface)
-                    .border_1()
-                    .border_color(border)
-                    .cursor_pointer()
-                    .text_size(px(styles::font_size::SMALL))
-                    .hover(move |s| s.bg(hover))
-                    .on_click(check_listener)
-                    .child("Check"),
-            );
-        }
-
-        let sync_listener = cx.listener(|app, _: &ClickEvent, _window, cx| {
-            app.sync_all_repos(cx);
-        });
-        let syncing = self.adapter_view.syncing.is_some();
-        let sync_label = if syncing { "Syncing..." } else { "Sync" };
-        header_buttons = header_buttons.child(
-            div()
-                .id("updates-sync-btn")
-                .px(px(14.0))
-                .py(px(styles::spacing::XS))
-                .rounded(px(styles::radius::MD))
-                .bg(surface)
-                .border_1()
-                .border_color(border)
-                .cursor_pointer()
-                .text_size(px(styles::font_size::SMALL))
-                .hover(move |s| s.bg(hover))
-                .on_click(sync_listener)
-                .child(sync_label),
+    let title_mode = mode.clone();
+    let subtitle_mode = mode.clone();
+    let mut title_block = column()
+        .gap(Size {
+            width: spacing::XXS,
+            height: spacing::XXS,
+        })
+        .child(
+            label(move || match title_mode.get() {
+                PackageMode::User => "Updates (User)".to_string(),
+                PackageMode::System => "Updates (System)".to_string(),
+            })
+            .text_size(font_size::TITLE)
+            .weight(FontWeight::SEMI_BOLD),
+        )
+        .child(
+            label(move || match subtitle_mode.get() {
+                PackageMode::User => "Available updates for your user packages.".to_string(),
+                PackageMode::System => "Available updates for system packages.".to_string(),
+            })
+            .text_size(font_size::SMALL)
+            .text_color(ColorToken::TEXT_MUTED),
         );
 
-        let header_row = div()
-            .flex()
-            .flex_row()
-            .items_start()
-            .justify_between()
-            .w_full()
-            .child(title_block)
-            .child(header_buttons);
+    let note_when = scope_note.clone();
+    title_block = title_block.child(
+        shown(
+            move || note_when.get().is_some(),
+            move || {
+                let note_text = scope_note.clone();
+                label(move || note_text.get().unwrap_or_default())
+                    .text_size(font_size::CAPTION)
+                    .text_color(ColorToken::TEXT_MUTED)
+            },
+        )
+        .column(),
+    );
 
-        let content: AnyElement = if self.updates_state.loading {
-            div()
-                .py(px(styles::spacing::XXL))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_size(px(styles::font_size::BODY))
-                        .text_color(text_muted)
-                        .child("Checking for updates..."),
-                )
-                .into_any_element()
-        } else if let Some(ref err) = self.updates_state.error {
-            div()
-                .py(px(styles::spacing::XXL))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_size(px(styles::font_size::BODY))
-                        .text_color(text_muted)
-                        .child(format!("Failed: {err}")),
-                )
-                .into_any_element()
-        } else if self.updates_state.updates.is_empty() {
-            let msg = if self.updates_state.checked {
-                "All packages are up to date"
-            } else {
-                "Click Check to look for updates"
-            };
-            div()
-                .py(px(styles::spacing::XXL))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_size(px(styles::font_size::BODY))
-                        .text_color(text_muted)
-                        .child(msg),
-                )
-                .into_any_element()
-        } else {
-            // Only what is on screen is built, the same as the other listings.
-            let waiting = self.updates_state.updates.len();
-            if self.updates_list_version != self.updates_state.result_version {
-                self.updates_list.reset(waiting);
-                self.updates_list_version = self.updates_state.result_version;
+    let busy_loading = loading.clone();
+    let busy_updating = work.updating.clone();
+    let is_busy = move || busy_loading.get() || busy_updating.get().is_some();
+
+    let update_all_sender = sender.clone();
+    let update_all_entries = entries.clone();
+    let update_all_busy = is_busy.clone();
+    let update_all = sized_button("Update All", font_size::SMALL)
+        .primary()
+        .padding_xy(Size {
+            width: 18.0,
+            height: spacing::SM,
+        })
+        .corner_radius(radius::MD)
+        .on_press(move || {
+            if let Some(sender) = &update_all_sender {
+                let _ = sender.send(AppMessage::ConfirmUpdateAll);
             }
+        })
+        .hidden(move || update_all_entries.get().is_empty() || update_all_busy());
 
-            let held = cx.entity();
-            let theme = theme.clone();
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(
-                    list(self.updates_list.clone(), move |idx, _window, cx| {
-                        held.update(cx, |app, cx| {
-                            let Some(update) = app.updates_state.updates.get(idx).cloned() else {
-                                return div().into_any_element();
-                            };
+    let check_busy = is_busy.clone();
+    let check_sender = sender.clone();
+    let check = toolbar_button("Check")
+        .on_press(move || {
+            if let Some(sender) = &check_sender {
+                let _ = sender.send(AppMessage::CheckUpdates);
+            }
+        })
+        .hidden(check_busy);
 
-                            app.want_icons_for(
-                                std::iter::once((
-                                    update.package.adapter_id.as_str(),
-                                    update.package.name.as_str(),
-                                )),
-                                cx,
-                            );
+    let sync_sender = sender.clone();
+    let syncing_label = syncing.clone();
+    let sync = toolbar_button(move || {
+        if syncing_label.get() {
+            "Syncing...".to_string()
+        } else {
+            "Sync".to_string()
+        }
+    })
+    .on_press(move || {
+        if let Some(sender) = &sync_sender {
+            let _ = sender.send(AppMessage::SyncRepos);
+        }
+    });
 
-                            div()
-                                .pb(px(styles::spacing::SM))
-                                .child(app.render_update_card(&update, idx, &theme, cx))
-                                .into_any_element()
-                        })
-                    })
-                    .size_full(),
+    let header = row()
+        .align_items(Align::Start)
+        .justify_content(Justify::SpaceBetween)
+        .width(pct(100.0))
+        .child(title_block)
+        .child(
+            row()
+                .gap(Size {
+                    width: spacing::SM,
+                    height: spacing::SM,
+                })
+                .child(update_all)
+                .child(check)
+                .child(sync),
+        );
+
+    let results = render_results(
+        &sender, &entries, &selection, &loading, &checked, &error, &work,
+    );
+    let mut body = column()
+        .grow(1.0)
+        .min_height(px(0.0))
+        .width(pct(100.0))
+        .padding(px(spacing::XL))
+        .gap(Size {
+            width: spacing::MD,
+            height: spacing::MD,
+        })
+        .child(header);
+
+    let note_limits = limits.clone();
+    let note_checked = checked.clone();
+    let note_sender = sender.clone();
+    let note_work = work.clone();
+    let note_busy = loading.clone();
+    let when_checked = note_checked.clone();
+    let when_limits = note_limits.clone();
+    body = body.child(
+        shown(
+            move || when_checked.get() && !when_limits.get().is_empty(),
+            move || {
+                render_notes(
+                    &note_sender,
+                    &note_checked,
+                    &note_limits,
+                    &note_work,
+                    &note_busy,
                 )
-                .into_any_element()
-        };
+            },
+        )
+        .column(),
+    );
 
-        let mut notes_col = div()
-            .flex()
-            .flex_col()
-            .gap(px(styles::spacing::XS))
-            .w_full();
-        let mut has_notes = false;
+    body = body.child(results);
 
-        if self.updates_state.checked {
-            for limit in &self.updates_state.limits {
-                has_notes = true;
-                let ManagerLimit {
-                    adapter_id,
-                    adapter_name,
-                    said,
-                    can_update_all,
-                } = limit;
+    let selection_when = selection.clone();
+    let bar_selection = selection.clone();
+    let bar_sender = sender.clone();
+    body = body.child(
+        shown(move || !selection_when.get().is_empty(), {
+            move || update_action_bar(bar_selection.clone(), bar_sender.clone())
+        })
+        .column(),
+    );
 
-                let mut note = div()
-                    .px(px(styles::spacing::MD))
-                    .py(px(styles::spacing::SM))
-                    .rounded(px(styles::radius::MD))
-                    .bg(surface)
-                    .border_1()
-                    .border_color(border)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(styles::spacing::MD))
-                    .w_full()
+    body
+}
+
+/// Builds the results region, switching between loading, error, empty and
+/// list states as the mirrors report them.
+fn render_results(
+    sender: &Option<UiSender<AppMessage>>,
+    entries: &RwSignal<Rc<[UpdateLine]>>,
+    selection: &RwSignal<Vec<String>>,
+    loading: &RwSignal<bool>,
+    checked: &RwSignal<bool>,
+    error: &RwSignal<Option<String>>,
+    work: &WorkMirrors,
+) -> AnyElement {
+    let loading_entries = entries.clone();
+    let loading_flag = loading.clone();
+    let first_load_grow = entries.clone();
+    let first_load_loading = loading.clone();
+    let first_load = shown(
+        move || loading_flag.get() && loading_entries.get().is_empty(),
+        || {
+            column()
+                .width(pct(100.0))
+                .height(pct(100.0))
+                .align_items(Align::Center)
+                .justify_content(Justify::Center)
+                .child(label("Checking for updates...").text_size(font_size::BODY))
+        },
+    )
+    .column()
+    .grow(move || {
+        if first_load_loading.get() && first_load_grow.get().is_empty() {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
+
+    let error_when = error.clone();
+    let failed_loading = loading.clone();
+    let failed_grow = error.clone();
+    let failed_load_grow = loading.clone();
+    let failed = shown(
+        move || !failed_loading.get() && error_when.get().is_some(),
+        {
+            let error_text = error.clone();
+            move || {
+                let error_text = error_text.clone();
+                column()
+                    .width(pct(100.0))
+                    .height(pct(100.0))
+                    .align_items(Align::Center)
+                    .justify_content(Justify::Center)
                     .child(
-                        div()
-                            .text_size(px(styles::font_size::SMALL))
-                            .text_color(text_muted)
-                            .child(format!("{adapter_name} {said}")),
-                    );
-
-                let manager_key = crate::core::adapter::manager_progress_key(adapter_id);
-                let working = self
-                    .updates_state
-                    .package_progress
-                    .get(&manager_key)
-                    .cloned();
-
-                if let Some(status) = working {
-                    note = note.child(self.status_pill(&manager_key, status.label(), theme, cx));
-                } else if *can_update_all && !is_busy {
-                    let for_adapter = adapter_id.clone();
-                    let named = adapter_name.clone();
-                    let update_everything = cx.listener(move |app, _: &ClickEvent, _window, cx| {
-                        app.confirm_dialog = Some(crate::app::ConfirmAction::UpdateEverythingIn {
-                            adapter_id: for_adapter.clone(),
-                            adapter_name: named.clone(),
-                            mode: app.current_mode,
-                        });
-                        cx.notify();
-                    });
-
-                    note = note.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "update-everything-{adapter_id}"
-                            )))
-                            .flex_shrink_0()
-                            .px(px(14.0))
-                            .py(px(styles::spacing::XS))
-                            .rounded(px(styles::radius::MD))
-                            .bg(surface)
-                            .border_1()
-                            .border_color(border)
-                            .cursor_pointer()
-                            .text_size(px(styles::font_size::SMALL))
-                            .hover(move |s| s.bg(hover))
-                            .on_click(update_everything)
-                            .child("Update all"),
-                    );
-                }
-
-                notes_col = notes_col.child(note);
-
-                if self.output_is_open(&manager_key) {
-                    notes_col = notes_col.child(self.render_output_log(
-                        &manager_key,
-                        adapter_name,
-                        theme,
-                        cx,
-                    ));
-                }
+                        label(move || format!("Failed: {}", error_text.get().unwrap_or_default()))
+                            .text_size(font_size::BODY),
+                    )
             }
-        }
-
-        // The title, its buttons and what a manager cannot answer stay put, so
-        // a long list of updates cannot push them out of sight.
-        let mut pinned = div()
-            .flex_shrink_0()
-            .w_full()
-            .px(px(styles::spacing::XL))
-            .pt(px(styles::spacing::XL))
-            .pb(px(styles::spacing::MD))
-            .flex()
-            .flex_col()
-            .gap(px(styles::spacing::MD))
-            .child(header_row);
-
-        if has_notes {
-            pinned = pinned.child(notes_col);
-        }
-
-        let mut main_col = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap(px(styles::spacing::LG))
-            .w_full()
-            .child(content);
-
-        if !self.updates_state.selected.is_empty() {
-            let count = self.updates_state.selected.len();
-            let update_selected = cx.listener(|app, _: &ClickEvent, _window, cx| {
-                let count = app.updates_state.selected.len();
-                app.confirm_dialog = Some(crate::app::ConfirmAction::BatchUpdate { count });
-                cx.notify();
-            });
-            let clear_selection = cx.listener(|app, _: &ClickEvent, _window, _cx| {
-                app.updates_state.selected.clear();
-            });
-
-            main_col = main_col.child(self.floating_action_bar(
-                count,
-                "Update",
-                "updates-update-selected",
-                update_selected,
-                "updates-clear-selection",
-                clear_selection,
-                false,
-                theme,
-            ));
-        }
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(pinned)
-            // The cards scroll themselves, drawing only what is on screen,
-            // so nothing here may scroll around them.
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .w_full()
-                    .px(px(styles::spacing::XL))
-                    .pb(px(styles::spacing::XL))
-                    .flex()
-                    .flex_col()
-                    .child(main_col),
-            )
-    }
-
-    fn render_update_card(
-        &self,
-        update: &Update,
-        idx: usize,
-        theme: &theme::Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let surface = theme.surface;
-        let border = theme.border;
-        let primary = theme.primary;
-        let hover = theme.hover;
-        let success = theme.success;
-        let warning = theme.warning;
-        let text_muted = theme.text_muted;
-
-        let is_selected = self
-            .updates_state
-            .selected
-            .contains(&crate::core::adapter::package_key(
-                &update.package.adapter_id,
-                &update.package.id,
-            ));
-        let pkey =
-            crate::core::adapter::progress_key(&update.package.adapter_id, &update.package.id);
-        let pkg_status = self.updates_state.package_progress.get(&pkey);
-        let is_updating_this = self.updates_state.updating.as_deref() == Some(pkey.as_str());
-        let is_updating_all = self.updates_state.updating.as_deref() == Some("__all__");
-        let is_updating_batch =
-            self.updates_state.updating.as_deref() == Some("__batch__") && pkg_status.is_some();
-
-        let header = div()
-            .flex()
-            .flex_row()
-            .gap(px(styles::spacing::XS))
-            .items_center()
-            .child(
-                div()
-                    .text_size(px(styles::font_size::HEADING))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(update.package.name.clone()),
-            )
-            .child(
-                div()
-                    .px(px(styles::spacing::XS))
-                    .py(px(styles::spacing::XXXS))
-                    .rounded(px(styles::radius::SM))
-                    .bg(surface)
-                    .border_1()
-                    .border_color(border)
-                    .text_size(px(styles::font_size::CAPTION))
-                    .text_color(text_muted)
-                    .child(update.current_version.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(styles::font_size::SMALL))
-                    .text_color(text_muted)
-                    .child("\u{2192}"),
-            )
-            .child(
-                div()
-                    .px(px(styles::spacing::XS))
-                    .py(px(styles::spacing::XXXS))
-                    .rounded(px(styles::radius::SM))
-                    .bg(success.opacity(0.2))
-                    .border_1()
-                    .border_color(success.opacity(0.4))
-                    .text_size(px(styles::font_size::CAPTION))
-                    .text_color(success)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(update.new_version.clone()),
-            )
-            .child(self.adapter_badge(&update.package.adapter_id, theme));
-
-        let mut info_row = div()
-            .flex()
-            .flex_row()
-            .gap(px(styles::spacing::MD))
-            .items_center();
-
-        if let Some(size) = update.download_size {
-            info_row = info_row.child(
-                div()
-                    .text_size(px(styles::font_size::CAPTION))
-                    .text_color(text_muted)
-                    .child(format!(
-                        "Download: {}",
-                        crate::views::browse::format_bytes_pub(size)
-                    )),
-            );
-        }
-
-        if update.is_security {
-            info_row = info_row.child(
-                div()
-                    .px(px(styles::spacing::XS))
-                    .py(px(styles::spacing::XXXS))
-                    .rounded(px(styles::radius::SM))
-                    .bg(warning.opacity(0.2))
-                    .border_1()
-                    .border_color(warning.opacity(0.4))
-                    .text_size(px(styles::font_size::BADGE))
-                    .text_color(warning)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Security"),
-            );
-        }
-
-        // A manager that cannot be pointed at one package is asked from the
-        // note above the list instead.
-        let can_update_one = self
-            .adapter_manager
-            .get_adapter(&update.package.adapter_id)
-            .is_some_and(|a| a.capabilities().can_update_one);
-
-        let update_btn: AnyElement = if !can_update_one {
-            div().into_any_element()
-        } else if is_updating_this || is_updating_all || is_updating_batch {
-            let label = pkg_status
-                .map(|s| s.label())
-                .unwrap_or_else(|| "Updating...".into());
-            self.status_pill(&pkey, label, theme, cx).into_any_element()
+        },
+    )
+    .column()
+    .grow(move || {
+        if !failed_load_grow.get() && failed_grow.get().is_some() {
+            1.0
         } else {
-            let pkg_for_update = update.package.clone();
-            let update_listener = cx.listener(move |app, _: &ClickEvent, _window, cx| {
-                cx.stop_propagation();
-                app.confirm_dialog = Some(crate::app::ConfirmAction::Update(
-                    pkg_for_update.clone(),
-                    app.current_mode,
-                ));
-                cx.notify();
-            });
-            div()
-                .id(SharedString::from(format!("update-pkg-btn-{idx}")))
-                .px(px(styles::spacing::LG))
-                .py(px(styles::spacing::XS))
-                .rounded(px(styles::radius::MD))
-                .bg(primary)
-                .text_color(gpui::white())
-                .text_size(px(styles::font_size::SMALL))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .on_click(update_listener)
-                .child("Update")
-                .into_any_element()
-        };
-
-        let mut left = div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .gap(px(styles::spacing::XS))
-            .child(header)
-            .child(info_row);
-
-        if let Some(progress) = pkg_status.and_then(|s| s.progress()) {
-            left = left.child(
-                div().w_full().h(px(4.0)).rounded(px(2.0)).bg(border).child(
-                    div()
-                        .h(px(4.0))
-                        .rounded(px(2.0))
-                        .bg(primary)
-                        .w(relative(progress)),
-                ),
-            );
+            0.0
         }
+    })
+    .min_height(px(0.0));
 
-        let checkbox = div()
-            .size(px(18.0))
-            .rounded(px(styles::radius::SM))
-            .border_1()
-            .border_color(if is_selected { primary } else { border })
-            .bg(if is_selected { primary } else { surface })
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(if is_selected {
-                div()
-                    .text_size(px(12.0))
-                    .text_color(gpui::white())
-                    .child("\u{2713}")
-            } else {
-                div()
-            });
-
-        let card_bg = if is_selected {
-            primary.opacity(0.08)
+    let empty_entries = entries.clone();
+    let empty_loading = loading.clone();
+    let empty_error = error.clone();
+    let empty_checked = checked.clone();
+    let empty_grow = entries.clone();
+    let empty_load_grow = loading.clone();
+    let empty_error_grow = error.clone();
+    let empty = shown(
+        move || {
+            !empty_loading.get() && empty_error.get().is_none() && empty_entries.get().is_empty()
+        },
+        move || {
+            let empty_checked = empty_checked.clone();
+            column()
+                .width(pct(100.0))
+                .height(pct(100.0))
+                .align_items(Align::Center)
+                .justify_content(Justify::Center)
+                .child(
+                    label(move || {
+                        if empty_checked.get() {
+                            "All packages are up to date".to_string()
+                        } else {
+                            "Click Check to look for updates".to_string()
+                        }
+                    })
+                    .text_size(font_size::BODY),
+                )
+        },
+    )
+    .column()
+    .grow(move || {
+        if !empty_load_grow.get() && empty_error_grow.get().is_none() && empty_grow.get().is_empty()
+        {
+            1.0
         } else {
-            surface
-        };
-        let card_border = if is_selected {
-            primary.opacity(0.4)
-        } else {
-            border
-        };
+            0.0
+        }
+    })
+    .min_height(px(0.0));
 
-        let toggle_key =
-            crate::core::adapter::package_key(&update.package.adapter_id, &update.package.id);
-        let card_listener = cx.listener(move |app, _: &ClickEvent, _window, _cx| {
-            if app.updates_state.selected.contains(&toggle_key) {
-                app.updates_state.selected.remove(&toggle_key);
-            } else {
-                app.updates_state.selected.insert(toggle_key.clone());
+    let list_loading = loading.clone();
+    let list_error = error.clone();
+    let list_entries = entries.clone();
+    let cards_grow = entries.clone();
+    let cards_load_grow = loading.clone();
+    let cards_error_grow = error.clone();
+    let cards = shown(
+        move || !list_loading.get() && list_error.get().is_none() && !list_entries.get().is_empty(),
+        {
+            let sender = sender.clone();
+            let selection = selection.clone();
+            let work = work.clone();
+            let rows_entries = entries.clone();
+            move || {
+                let all_entries = rows_entries.clone();
+                virtual_list_keyed(
+                    move || all_entries.get(),
+                    |line: &UpdateLine| line.key.clone(),
+                    CARD_ESTIMATE,
+                    {
+                        let sender = sender.clone();
+                        let selection = selection.clone();
+                        let work = work.clone();
+                        let entries_for_rows = rows_entries.clone();
+                        move |line: &UpdateLine| {
+                            spaced_row(update_card(
+                                line,
+                                sender.clone(),
+                                row_entry(&entries_for_rows, &line.key),
+                                selection.clone(),
+                                work.clone(),
+                            ))
+                        }
+                    },
+                )
+                .grow(1.0)
+                .min_height(px(0.0))
             }
+        },
+    )
+    .column()
+    .grow(move || {
+        if !cards_load_grow.get()
+            && cards_error_grow.get().is_none()
+            && !cards_grow.get().is_empty()
+        {
+            1.0
+        } else {
+            0.0
+        }
+    })
+    .min_height(px(0.0));
+
+    column()
+        .width(pct(100.0))
+        .grow(1.0)
+        .min_height(px(0.0))
+        .child(first_load)
+        .child(failed)
+        .child(empty)
+        .child(cards)
+        .into_any()
+}
+
+/// Builds the per-manager notes that explain what a manager cannot offer.
+///
+/// A manager that cannot list updates but can update everything it holds gets
+/// an Update all button only while `can_update_all` still holds and no work is
+/// in flight. While that manager is working, its status pill and output panel
+/// take the button's place.
+fn render_notes(
+    sender: &Option<UiSender<AppMessage>>,
+    checked: &RwSignal<bool>,
+    limits: &RwSignal<Vec<ManagerLimit>>,
+    work: &WorkMirrors,
+    loading: &RwSignal<bool>,
+) -> AnyElement {
+    let notes_checked = checked.clone();
+    let notes_limits = limits.clone();
+    shown(
+        move || notes_checked.get() && !notes_limits.get().is_empty(),
+        {
+            let sender = sender.clone();
+            let notes_limits = limits.clone();
+            let work = work.clone();
+            let loading = loading.clone();
+            move || {
+                let all_limits = notes_limits.clone();
+                column()
+                    .width(pct(100.0))
+                    .gap(Size {
+                        width: spacing::XS,
+                        height: spacing::XS,
+                    })
+                    .child(
+                        for_each(
+                            move || all_limits.get(),
+                            |limit: &ManagerLimit| limit.adapter_id.clone(),
+                            {
+                                let sender = sender.clone();
+                                let work = work.clone();
+                                let loading = loading.clone();
+                                let limits_for_rows = notes_limits.clone();
+                                move |limit: ManagerLimit| {
+                                    manager_note(
+                                        &limit,
+                                        sender.clone(),
+                                        limits_for_rows.clone(),
+                                        work.clone(),
+                                        loading.clone(),
+                                    )
+                                }
+                            },
+                        )
+                        .column()
+                        .width(pct(100.0))
+                        .gap(Size {
+                            width: spacing::XS,
+                            height: spacing::XS,
+                        }),
+                    )
+            }
+        },
+    )
+    .into_any()
+}
+
+/// Builds one manager's note, its update-all button or its status pill.
+fn manager_note(
+    limit: &ManagerLimit,
+    sender: Option<UiSender<AppMessage>>,
+    limits: RwSignal<Vec<ManagerLimit>>,
+    work: WorkMirrors,
+    loading: RwSignal<bool>,
+) -> AnyElement {
+    let WorkMirrors {
+        updating,
+        progress,
+        output_open,
+        output_lines,
+        output_keys,
+    } = work;
+    let manager_key = crate::core::adapter::manager_progress_key(&limit.adapter_id);
+    let adapter_id = limit.adapter_id.clone();
+    let fallback_name = limit.adapter_name.clone();
+    let fallback_said = limit.said.clone();
+
+    let note = row()
+        .width(pct(100.0))
+        .padding_xy(Size {
+            width: spacing::MD,
+            height: spacing::SM,
+        })
+        .corner_radius(radius::MD)
+        .background(ColorToken::SURFACE)
+        .border(1.0)
+        .border_color(ColorToken::BORDER)
+        .align_items(Align::Center)
+        .justify_content(Justify::SpaceBetween)
+        .gap(Size {
+            width: spacing::MD,
+            height: spacing::MD,
+        })
+        .child(
+            label({
+                let limits_for_text = limits.clone();
+                let id = adapter_id.clone();
+                let name = fallback_name.clone();
+                let said = fallback_said.clone();
+                move || match limit_from(&limits_for_text, &id) {
+                    Some(current) => format!("{} {}", current.adapter_name, current.said),
+                    None => format!("{} {}", name, said),
+                }
+            })
+            .grow(1.0)
+            .min_width(px(0.0))
+            .text_size(font_size::SMALL)
+            .text_color(ColorToken::TEXT_MUTED),
+        );
+
+    let pill_sender = sender.clone();
+    let pill_open = output_open.clone();
+    let pill_keys = output_keys.clone();
+    let pill_progress = progress.clone();
+    let pill_key = manager_key.clone();
+    let pill_status_key = pill_key.clone();
+    let pill_output_key = pill_key.clone();
+    let pill_label_key = pill_key.clone();
+    let pill_when_progress = progress.clone();
+    let pill_when_key = manager_key.clone();
+    let pill = panel().hidden(move || !has_status(&pill_when_progress, &pill_when_key));
+    let pill = pill.child(crate::views::output::status_pill_reactive(
+        pill_sender,
+        pill_open,
+        move || has_output(&pill_keys, &pill_output_key),
+        &pill_status_key,
+        move || status_text(&pill_progress, &pill_label_key),
+    ));
+
+    let button_sender = sender.clone();
+    let button_limits = limits.clone();
+    let button_id = adapter_id.clone();
+    let button_fallback = fallback_name.clone();
+    let when_limits = limits.clone();
+    let when_id = adapter_id.clone();
+    let when_progress = progress.clone();
+    let when_key = manager_key.clone();
+    let when_updating = updating.clone();
+    let when_loading = loading.clone();
+    let update_all = toolbar_button("Update all")
+        .shrink(0.0)
+        .on_press(move || {
+            if let Some(sender) = &button_sender {
+                let name = limit_from(&button_limits, &button_id)
+                    .map(|limit| limit.adapter_name)
+                    .unwrap_or_else(|| button_fallback.clone());
+                let _ = sender.send(AppMessage::ConfirmUpdateEverythingIn {
+                    adapter_id: button_id.clone(),
+                    adapter_name: name,
+                });
+            }
+        })
+        .hidden(move || {
+            !limit_from(&when_limits, &when_id).is_some_and(|limit| limit.can_update_all)
+                || has_status(&when_progress, &when_key)
+                || when_updating.get().is_some()
+                || when_loading.get()
         });
 
-        let card = div()
-            .id(SharedString::from(format!("update-pkg-{idx}")))
-            .w_full()
-            .min_w_0()
-            .px(px(styles::spacing::LG))
-            .py(px(styles::spacing::MD))
-            .rounded(px(styles::radius::MD))
-            .bg(card_bg)
-            .border_1()
-            .border_color(card_border)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .on_click(card_listener)
-            .flex()
-            .flex_row()
-            .gap(px(styles::spacing::MD))
-            .items_center()
-            .child(checkbox)
-            .child(left)
-            .child(update_btn);
+    let note = note.child(pill).child(update_all);
 
-        let mut row = div().w_full().min_w_0().flex().flex_col().child(card);
+    let titled = limit_from(&limits, &adapter_id)
+        .map(|limit| format!("{} · {}", limit.adapter_id, limit.adapter_name))
+        .unwrap_or_else(|| format!("{} · {}", adapter_id, fallback_name));
+    column()
+        .width(pct(100.0))
+        .gap(Size {
+            width: spacing::XS,
+            height: spacing::XS,
+        })
+        .child(note)
+        .child(gated_output_log(
+            &sender,
+            &output_open,
+            &output_lines,
+            &manager_key,
+            &titled,
+        ))
+        .into_any()
+}
 
-        if self.output_is_open(&pkey) {
-            let titled = format!("{} · {}", update.package.adapter_id, update.package.name);
-            row = row.child(self.render_output_log(&pkey, &titled, theme, cx));
+/// Builds the floating bar shown while updates are selected.
+///
+/// The count and the button label are read from the selection mirror inside
+/// bindings, and the confirm message carries the count as it stands when the
+/// button is pressed.
+fn update_action_bar(
+    selection: RwSignal<Vec<String>>,
+    sender: Option<UiSender<AppMessage>>,
+) -> AnyElement {
+    let clear_sender = sender.clone();
+    let count_label = selection.clone();
+    let update_sender = sender;
+    row()
+        .width(pct(100.0))
+        .padding_xy(Size {
+            width: spacing::LG,
+            height: spacing::SM,
+        })
+        .corner_radius(radius::MD)
+        .background(ColorToken::SURFACE)
+        .border(1.0)
+        .border_color(ColorToken::BORDER)
+        .align_items(Align::Center)
+        .justify_content(Justify::SpaceBetween)
+        .child(
+            label(move || format!("{} selected", count_label.get().len()))
+                .text_size(font_size::BODY),
+        )
+        .child(
+            row()
+                .gap(Size {
+                    width: spacing::SM,
+                    height: spacing::SM,
+                })
+                .child(
+                    panel()
+                        .padding_xy(Size {
+                            width: 14.0,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(ColorToken::SURFACE)
+                        .border(1.0)
+                        .border_color(ColorToken::BORDER)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &clear_sender {
+                                let _ = sender.send(AppMessage::ClearUpdateSelection);
+                            }
+                        })
+                        .child(label("Clear").text_size(font_size::SMALL)),
+                )
+                .child(
+                    panel()
+                        .padding_xy(Size {
+                            width: 14.0,
+                            height: spacing::XS,
+                        })
+                        .corner_radius(radius::MD)
+                        .background(ColorToken::ACCENT)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move || {
+                            if let Some(sender) = &update_sender {
+                                let _ = sender.send(AppMessage::ConfirmUpdateBatch);
+                            }
+                        })
+                        .child(
+                            label(move || format!("Update {}", selection.get().len()))
+                                .text_size(font_size::SMALL)
+                                .text_color(ColorToken::ACCENT_TEXT),
+                        ),
+                ),
+        )
+        .into_any()
+}
+
+/// Builds one update card with reactive selection, status and output panel.
+fn update_card(
+    line: &UpdateLine,
+    sender: Option<UiSender<AppMessage>>,
+    entry: Memo<Option<UpdateLine>>,
+    selection: RwSignal<Vec<String>>,
+    work: WorkMirrors,
+) -> AnyElement {
+    let WorkMirrors {
+        updating,
+        progress,
+        output_open,
+        output_lines,
+        output_keys,
+    } = work;
+    let key = line.key.clone();
+    let progress_key = line.progress_key.clone();
+    let adapter_id = line.adapter_id.clone();
+
+    let tick_sender = sender.clone();
+    let bg_signal = selection.clone();
+    let bg_key = key.clone();
+    let border_signal = selection.clone();
+    let border_key = key.clone();
+    let check_when = selection.clone();
+    let check_key = key.clone();
+    let press_key = key.clone();
+    let tick = panel()
+        .width(px(18.0))
+        .height(px(18.0))
+        .corner_radius(radius::SM)
+        .border(1.0)
+        .background(move || {
+            if bg_signal.get().contains(&bg_key) {
+                smudge::core::theme::ColorValue::from(ColorToken::ACCENT)
+            } else {
+                smudge::core::theme::ColorValue::from(ColorToken::SURFACE)
+            }
+        })
+        .border_color(move || {
+            if border_signal.get().contains(&border_key) {
+                smudge::core::theme::ColorValue::from(ColorToken::ACCENT)
+            } else {
+                smudge::core::theme::ColorValue::from(ColorToken::BORDER)
+            }
+        })
+        .cursor(Cursor::Pointer)
+        .align_items(Align::Center)
+        .justify_content(Justify::Center)
+        .on_press(move || {
+            if let Some(sender) = &tick_sender {
+                let _ = sender.send(AppMessage::ToggleUpdateSelection {
+                    key: press_key.clone(),
+                });
+            }
+        })
+        .child(
+            shown(
+                move || check_when.get().contains(&check_key),
+                || {
+                    image(load_svg_bytes(CHECK_ICON, 12.0))
+                        .width(px(12.0))
+                        .height(px(12.0))
+                },
+            )
+            .column(),
+        );
+
+    let header = row()
+        .align_items(Align::Center)
+        .gap(Size {
+            width: spacing::XS,
+            height: spacing::XS,
+        })
+        .child(
+            label({
+                let rows = entry.clone();
+                let fallback = line.name.clone();
+                move || {
+                    rows.get()
+                        .map(|update| update.name)
+                        .unwrap_or_else(|| fallback.clone())
+                }
+            })
+            .min_width(px(0.0))
+            .max_lines(Some(1))
+            .text_size(font_size::HEADING)
+            .weight(FontWeight::SEMI_BOLD),
+        )
+        .child(
+            panel()
+                .shrink(0.0)
+                .padding_xy(Size {
+                    width: spacing::XS,
+                    height: spacing::XXXS,
+                })
+                .corner_radius(radius::SM)
+                .background(ColorToken::SURFACE)
+                .border(1.0)
+                .border_color(ColorToken::BORDER)
+                .child(
+                    label({
+                        let rows = entry.clone();
+                        let fallback = line.current_version.clone();
+                        move || {
+                            rows.get()
+                                .map(|update| update.current_version)
+                                .unwrap_or_else(|| fallback.clone())
+                        }
+                    })
+                    .text_size(font_size::CAPTION)
+                    .text_color(ColorToken::TEXT_MUTED),
+                ),
+        )
+        .child(
+            label("\u{2192}")
+                .text_size(font_size::SMALL)
+                .text_color(ColorToken::TEXT_MUTED),
+        )
+        .child(
+            panel()
+                .padding_xy(Size {
+                    width: spacing::XS,
+                    height: spacing::XXXS,
+                })
+                .corner_radius(radius::SM)
+                .background(ColorToken("success_faint"))
+                .border(1.0)
+                .border_color(ColorToken("success_soft"))
+                .child(
+                    label({
+                        let rows = entry.clone();
+                        let fallback = line.new_version.clone();
+                        move || {
+                            rows.get()
+                                .map(|update| update.new_version)
+                                .unwrap_or_else(|| fallback.clone())
+                        }
+                    })
+                    .text_size(font_size::CAPTION)
+                    .weight(FontWeight::MEDIUM)
+                    .text_color(ColorToken("success")),
+                ),
+        )
+        .child(adapter_badge(&adapter_id));
+
+    let mut info_row = row()
+        .align_items(Align::Center)
+        .gap(Size {
+            width: spacing::MD,
+            height: spacing::MD,
+        })
+        .min_width(px(0.0));
+
+    info_row = info_row.child(shown(
+        {
+            let rows = entry.clone();
+            move || rows.get().and_then(|update| update.download_size).is_some()
+        },
+        {
+            let rows = entry.clone();
+            move || {
+                let rows = rows.clone();
+                label(move || {
+                    let bytes = rows
+                        .get()
+                        .and_then(|update| update.download_size)
+                        .unwrap_or(0);
+                    format!("Download: {}", format_bytes_pub(bytes))
+                })
+                .text_size(font_size::CAPTION)
+                .text_color(ColorToken::TEXT_MUTED)
+            }
+        },
+    ));
+
+    info_row = info_row.child(
+        panel()
+            .shrink(0.0)
+            .padding_xy(Size {
+                width: spacing::XS,
+                height: spacing::XXXS,
+            })
+            .corner_radius(radius::SM)
+            .background(ColorToken("warning_faint"))
+            .border(1.0)
+            .border_color(ColorToken("warning_soft"))
+            .hidden({
+                let rows = entry.clone();
+                move || !rows.get().is_some_and(|update| update.is_security)
+            })
+            .child(
+                label("Security")
+                    .text_size(font_size::BADGE)
+                    .weight(FontWeight::MEDIUM)
+                    .text_color(ColorToken("warning")),
+            ),
+    );
+
+    let bar_progress = progress.clone();
+    let bar_key = progress_key.clone();
+    let mut left = column()
+        .grow(1.0)
+        .min_width(px(0.0))
+        .gap(Size {
+            width: spacing::XS,
+            height: spacing::XS,
+        })
+        .child(header)
+        .child(info_row)
+        .child(shown(
+            {
+                let bar_progress = bar_progress.clone();
+                let bar_key = bar_key.clone();
+                move || has_progress(&bar_progress, &bar_key)
+            },
+            move || {
+                let width_progress = bar_progress.clone();
+                let width_key = bar_key.clone();
+                panel()
+                    .width(pct(100.0))
+                    .height(px(4.0))
+                    .corner_radius(radius::SM)
+                    .background(ColorToken::BORDER)
+                    .child(
+                        panel()
+                            .height(px(4.0))
+                            .corner_radius(radius::SM)
+                            .background(ColorToken::ACCENT)
+                            .width(move || {
+                                let fraction = progress_fraction(&width_progress, &width_key);
+                                pct(fraction * 100.0)
+                            }),
+                    )
+            },
+        ));
+
+    let busy_progress = progress.clone();
+    let busy_updating = updating.clone();
+    let busy_key = progress_key.clone();
+    left = left.child(shown(
+        {
+            let busy_progress = busy_progress.clone();
+            let busy_updating = busy_updating.clone();
+            let busy_key = busy_key.clone();
+            move || {
+                let state = busy_updating.get();
+                state.as_deref() == Some("__all__")
+                    || state.as_deref() == Some(busy_key.as_str())
+                    || (state.as_deref() == Some("__batch__")
+                        && has_status(&busy_progress, &busy_key))
+            }
+        },
+        {
+            let pill_sender_base = sender.clone();
+            let pill_open_base = output_open.clone();
+            let pill_keys_base = output_keys.clone();
+            move || {
+                let pill_sender = pill_sender_base.clone();
+                let pill_open = pill_open_base.clone();
+                let pill_progress = busy_progress.clone();
+                let pill_keys = pill_keys_base.clone();
+                let key = busy_key.clone();
+                let status_key = key.clone();
+                let output_key = key.clone();
+                let label_key = key.clone();
+                panel().child(crate::views::output::status_pill_reactive(
+                    pill_sender,
+                    pill_open,
+                    move || has_output(&pill_keys, &output_key),
+                    &status_key,
+                    move || status_text(&pill_progress, &label_key),
+                ))
+            }
+        },
+    ));
+
+    let mut buttons = row().align_items(Align::Center).gap(Size {
+        width: spacing::XS,
+        height: spacing::XS,
+    });
+
+    let update_progress = progress.clone();
+    let update_updating = updating.clone();
+    let update_entries = entry.clone();
+    let update_key = key.clone();
+    let update_sender = sender.clone();
+    let update_progress_key = progress_key.clone();
+    buttons = buttons.child(shown(
+        {
+            let rows = update_entries.clone();
+            let id = update_key.clone();
+            let pkey = update_progress_key.clone();
+            let when_progress = update_progress.clone();
+            let when_updating = update_updating.clone();
+            move || {
+                rows.get().is_some_and(|update| update.can_update_one)
+                    && !is_busy_key(&when_updating, &when_progress, &id, &pkey)
+            }
+        },
+        {
+            let rows = update_entries.clone();
+            let button_sender = update_sender.clone();
+            move || {
+                let rows = rows.clone();
+                let button_sender = button_sender.clone();
+                labeled_button(
+                    label("Update")
+                        .text_size(font_size::SMALL)
+                        .weight(FontWeight::MEDIUM),
+                )
+                .accessible_label("Update")
+                .primary()
+                .padding_xy(Size {
+                    width: spacing::LG,
+                    height: spacing::XS,
+                })
+                .corner_radius(radius::MD)
+                .border(0.0)
+                .on_press(move || {
+                    if let Some(sender) = &button_sender
+                        && let Some(update) = rows.get()
+                    {
+                        let _ = sender.send(AppMessage::ConfirmUpdate {
+                            update: update.update.clone(),
+                        });
+                    }
+                })
+            }
+        },
+    ));
+
+    let card_sender = sender.clone();
+    let bg_signal = selection.clone();
+    let bg_key = key.clone();
+    let border_signal = selection.clone();
+    let border_key = key.clone();
+    let press_key = key.clone();
+    let card = panel()
+        .width(pct(100.0))
+        .min_width(px(0.0))
+        .padding_xy(Size {
+            width: spacing::LG,
+            height: spacing::MD,
+        })
+        .corner_radius(radius::MD)
+        .background(move || {
+            if bg_signal.get().contains(&bg_key) {
+                smudge::core::theme::ColorValue::from(ColorToken::SURFACE_SELECTED)
+            } else {
+                smudge::core::theme::ColorValue::from(ColorToken::SURFACE)
+            }
+        })
+        .border(1.0)
+        .border_color(move || {
+            if border_signal.get().contains(&border_key) {
+                smudge::core::theme::ColorValue::from(ColorToken("primary_soft"))
+            } else {
+                smudge::core::theme::ColorValue::from(ColorToken::BORDER)
+            }
+        })
+        .cursor(Cursor::Pointer)
+        .on_press(move || {
+            if let Some(sender) = &card_sender {
+                let _ = sender.send(AppMessage::ToggleUpdateSelection {
+                    key: press_key.clone(),
+                });
+            }
+        })
+        .child(
+            row()
+                .width(pct(100.0))
+                .align_items(Align::Center)
+                .gap(Size {
+                    width: spacing::MD,
+                    height: spacing::MD,
+                })
+                .child(tick)
+                .child(left)
+                .child(buttons),
+        );
+
+    let titled_entities = entry.clone();
+    let titled_fallback = format!("{} · {}", adapter_id, line.name);
+    let titled = titled_entities
+        .get()
+        .map(|update| format!("{} · {}", update.adapter_id, update.name))
+        .unwrap_or(titled_fallback);
+    column()
+        .width(pct(100.0))
+        .child(card)
+        .child(gated_output_log(
+            &sender,
+            &output_open,
+            &output_lines,
+            &progress_key,
+            &titled,
+        ))
+        .into_any()
+}
+
+/// Mounts an output panel only while its own log is open.
+///
+/// The shared helper keeps a body hidden when the key is closed; this gate
+/// keeps the whole panel, including its header and Hide button, out of the
+/// tree until the status pill opens that key's log.
+fn gated_output_log(
+    sender: &Option<UiSender<AppMessage>>,
+    open: &RwSignal<Option<String>>,
+    lines: &RwSignal<Vec<String>>,
+    key: &str,
+    titled: &str,
+) -> AnyElement {
+    let when_open = open.clone();
+    let open_key = key.to_string();
+    let build_sender = sender.clone();
+    let build_open = open.clone();
+    let build_lines = lines.clone();
+    let build_key = key.to_string();
+    let build_title = titled.to_string();
+    shown(
+        move || when_open.get().as_deref() == Some(open_key.as_str()),
+        move || {
+            crate::views::output::render_output_log_owned(
+                build_sender.clone(),
+                build_open.clone(),
+                build_lines.clone(),
+                &build_key,
+                &build_title,
+            )
+            .into_any()
+        },
+    )
+    .into_any()
+}
+
+/// Follows the update whose unique key is `key`, so a card's bindings read
+/// its own line instead of searching the whole list each time.
+fn row_entry(entries: &RwSignal<Rc<[UpdateLine]>>, key: &str) -> Memo<Option<UpdateLine>> {
+    let entries = entries.clone();
+    let key = key.to_string();
+    Memo::new(move || entries.with(|lines| lines.iter().find(|line| line.key == key).cloned()))
+}
+
+/// Finds the current form of one manager limit by its adapter id.
+fn limit_from(limits: &RwSignal<Vec<ManagerLimit>>, adapter_id: &str) -> Option<ManagerLimit> {
+    limits
+        .get()
+        .into_iter()
+        .find(|limit| limit.adapter_id == adapter_id)
+}
+
+/// Whether an operation other than this card's update is in flight.
+fn is_busy_key(
+    updating: &RwSignal<Option<String>>,
+    progress: &RwSignal<Vec<crate::app::PackageLine>>,
+    key: &str,
+    progress_key: &str,
+) -> bool {
+    let state = updating.get();
+    state.as_deref() == Some("__all__")
+        || state.as_deref() == Some(key)
+        || (state.as_deref() == Some("__batch__") && has_status(progress, progress_key))
+}
+
+/// Whether the mirror holds a status for one progress key.
+fn has_status(progress: &RwSignal<Vec<crate::app::PackageLine>>, key: &str) -> bool {
+    progress.get().iter().any(|line| line.package_id == key)
+}
+
+/// Whether one progress key has a download fraction worth drawing.
+fn has_progress(progress: &RwSignal<Vec<crate::app::PackageLine>>, key: &str) -> bool {
+    progress
+        .get()
+        .iter()
+        .any(|line| line.package_id == key && line.progress.is_some())
+}
+
+/// Whether one progress key has an output log with at least one line.
+fn has_output(keys: &RwSignal<Vec<String>>, key: &str) -> bool {
+    keys.get().iter().any(|entry| entry == key)
+}
+
+/// The status label recorded for one progress key, or an empty string.
+fn status_text(progress: &RwSignal<Vec<crate::app::PackageLine>>, key: &str) -> String {
+    progress
+        .get()
+        .iter()
+        .find(|line| line.package_id == key)
+        .map(|line| line.status.clone())
+        .unwrap_or_default()
+}
+
+/// The fraction a download reports for one progress key, or zero.
+fn progress_fraction(progress: &RwSignal<Vec<crate::app::PackageLine>>, key: &str) -> f32 {
+    progress
+        .get()
+        .iter()
+        .find(|line| line.package_id == key)
+        .and_then(|line| line.progress)
+        .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+/// Tests for the Updates page's limits, selection and confirm wiring.
+mod tests {
+    use super::*;
+    use crate::core::adapter::{Adapter, AdapterInfo};
+    use crate::core::capabilities::Capabilities;
+    use crate::core::package::{InstallResult, InstalledPackage, Package, Update};
+    use std::sync::Arc;
+
+    /// An adapter carrying only an identity and its capabilities.
+    struct StubAdapter(AdapterInfo);
+
+    #[async_trait::async_trait]
+    impl Adapter for StubAdapter {
+        fn info(&self) -> &AdapterInfo {
+            &self.0
         }
 
-        row
+        fn capabilities(&self) -> &Capabilities {
+            &self.0.capabilities
+        }
+
+        async fn search(
+            &self,
+            _: &str,
+            _: Option<usize>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<Package>> {
+            Ok(Vec::new())
+        }
+
+        async fn install(
+            &self,
+            _: &[Package],
+            _: Option<crate::core::adapter::ProgressSender>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<InstallResult>> {
+            Ok(Vec::new())
+        }
+
+        async fn remove(
+            &self,
+            _: &[Package],
+            _: Option<crate::core::adapter::ProgressSender>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<()> {
+            Ok(())
+        }
+
+        async fn update(
+            &self,
+            _: &[Package],
+            _: Option<crate::core::adapter::ProgressSender>,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<InstallResult>> {
+            Ok(Vec::new())
+        }
+
+        async fn list_installed(
+            &self,
+            _: PackageMode,
+        ) -> crate::core::adapter::Result<Vec<InstalledPackage>> {
+            Ok(Vec::new())
+        }
+
+        async fn list_updates(&self, _: PackageMode) -> crate::core::adapter::Result<Vec<Update>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Builds an adapter identity with the requested update capability flags.
+    fn stub_info(id: &str, can_update_one: bool) -> AdapterInfo {
+        let capabilities = Capabilities {
+            can_update: true,
+            can_update_one,
+            can_update_all: true,
+            can_list_updates: true,
+            ..Capabilities::default()
+        };
+        AdapterInfo {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0".into(),
+            manifest_version: "1".into(),
+            capabilities,
+            enabled: true,
+            is_builtin: false,
+            plugin_path: None,
+            description: String::new(),
+            icon: None,
+        }
+    }
+
+    /// Builds an update with a known name, version and adapter.
+    fn update(name: &str, version: &str, adapter_id: &str) -> Update {
+        Update {
+            package: Package {
+                id: name.into(),
+                name: name.into(),
+                version: version.into(),
+                adapter_id: adapter_id.into(),
+                description: None,
+                size: None,
+                homepage: None,
+                license: None,
+                installed: true,
+                update_available: true,
+                category: None,
+                tags: Vec::new(),
+                icon_url: None,
+            },
+            current_version: version.into(),
+            new_version: "2.0".into(),
+            download_size: Some(2048),
+            is_security: false,
+            changelog_url: None,
+        }
+    }
+
+    /// Registers one adapter with the requested update capability.
+    fn state_with(adapter_id: &str, can_update_one: bool) -> AppState {
+        let mut state = AppState::default();
+        state
+            .adapter_manager
+            .register(Arc::new(StubAdapter(stub_info(adapter_id, can_update_one))));
+        state
+    }
+
+    /// Two updates with the same name but different ids get distinct keys.
+    #[test]
+    fn selection_uses_unique_keys_not_just_names() {
+        let first = update("demo", "1.0", "soar");
+        let second = update("demo", "1.0", "brew");
+        let first_key = crate::core::adapter::package_key("soar", "demo");
+        let second_key = crate::core::adapter::package_key("brew", "demo");
+        assert_ne!(first_key, second_key);
+
+        let mut state = state_with("soar", true);
+        state
+            .adapter_manager
+            .register(Arc::new(StubAdapter(stub_info("brew", true))));
+        state.updates_state.updates = vec![first, second];
+        crate::app::apply(
+            &mut state,
+            AppMessage::ToggleUpdateSelection {
+                key: first_key.clone(),
+            },
+        );
+        assert!(state.updates_state.selected.contains(&first_key));
+        assert!(!state.updates_state.selected.contains(&second_key));
+
+        let signals = UiSignals::from_state(&state);
+        signals.sync(&state);
+        assert_eq!(signals.update_selection.get(), vec![first_key]);
+        let lines = signals.update_entries.get();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0].key,
+            crate::core::adapter::package_key("soar", "demo")
+        );
+        assert_eq!(
+            lines[1].key,
+            crate::core::adapter::package_key("brew", "demo")
+        );
+    }
+
+    /// A second toggle of the same key clears it, and Clear empties the rest.
+    #[test]
+    fn toggling_and_clearing_the_selection() {
+        let mut state = state_with("soar", true);
+        let key = crate::core::adapter::package_key("soar", "demo");
+        crate::app::apply(
+            &mut state,
+            AppMessage::ToggleUpdateSelection { key: key.clone() },
+        );
+        assert!(state.updates_state.selected.contains(&key));
+        crate::app::apply(
+            &mut state,
+            AppMessage::ToggleUpdateSelection { key: key.clone() },
+        );
+        assert!(state.updates_state.selected.is_empty());
+
+        state.updates_state.selected.insert("soar:demo".into());
+        crate::app::apply(&mut state, AppMessage::ClearUpdateSelection);
+        assert!(state.updates_state.selected.is_empty());
+    }
+
+    /// Each manager-wide limit message and its update-all flag are preserved.
+    #[test]
+    fn each_limit_message_and_offer_is_kept() {
+        let mut state = state_with("soar", false);
+        state.updates_state.checked = true;
+        state.updates_state.limits = vec![
+            ManagerLimit {
+                adapter_id: "soar".into(),
+                adapter_name: "Soar".into(),
+                said: "does not report which packages have updates.".into(),
+                can_update_all: true,
+            },
+            ManagerLimit {
+                adapter_id: "brew".into(),
+                adapter_name: "Brew".into(),
+                said: "updates everything it holds in one go.".into(),
+                can_update_all: false,
+            },
+        ];
+        let signals = UiSignals::from_state(&state);
+        signals.sync(&state);
+        let limits = signals.update_limits.get();
+        assert_eq!(limits.len(), 2);
+        assert_eq!(
+            limits[0].said,
+            "does not report which packages have updates."
+        );
+        assert!(limits[0].can_update_all);
+        assert_eq!(limits[1].said, "updates everything it holds in one go.");
+        assert!(!limits[1].can_update_all);
+        assert!(limit_from(&signals.update_limits, "soar").is_some_and(|l| l.can_update_all));
+        assert!(!limit_from(&signals.update_limits, "brew").is_some_and(|l| l.can_update_all));
+    }
+
+    /// A manager that cannot list updates still gets an update-all offer.
+    #[test]
+    fn a_manager_wide_update_offer_reaches_the_confirmation() {
+        let mut state = state_with("soar", false);
+        state.current_mode = PackageMode::System;
+        crate::app::apply(
+            &mut state,
+            AppMessage::ConfirmUpdateEverythingIn {
+                adapter_id: "soar".into(),
+                adapter_name: "Soar".into(),
+            },
+        );
+        assert!(matches!(
+            state.confirm_dialog,
+            Some(crate::app::ConfirmAction::UpdateEverythingIn {
+                ref adapter_id,
+                ref adapter_name,
+                mode: PackageMode::System,
+            }) if adapter_id == "soar" && adapter_name == "Soar"
+        ));
+    }
+
+    /// The header, batch, single and check messages reach the right actions.
+    #[test]
+    fn update_messages_open_the_right_confirmations() {
+        let mut state = state_with("soar", true);
+        crate::app::apply(&mut state, AppMessage::ConfirmUpdateAll);
+        assert!(matches!(
+            state.confirm_dialog,
+            Some(crate::app::ConfirmAction::UpdateAll(PackageMode::User))
+        ));
+        state.confirm_dialog = None;
+        state.updates_state.selected.insert("soar:demo".into());
+        state.updates_state.selected.insert("brew:demo".into());
+        crate::app::apply(&mut state, AppMessage::ConfirmUpdateBatch);
+        assert!(matches!(
+            state.confirm_dialog,
+            Some(crate::app::ConfirmAction::BatchUpdate { count: 2 })
+        ));
+        state.confirm_dialog = None;
+        crate::app::apply(
+            &mut state,
+            AppMessage::ConfirmUpdate {
+                update: update("demo", "1.0", "soar"),
+            },
+        );
+        assert!(matches!(
+            state.confirm_dialog,
+            Some(crate::app::ConfirmAction::Update(..))
+        ));
+    }
+
+    /// The output-presence mirror follows each log independently of the open one.
+    #[test]
+    fn output_presence_is_tracked_for_every_key() {
+        let mut state = AppState::default();
+        crate::app::apply(
+            &mut state,
+            AppMessage::ProgressStatus {
+                adapter_id: "soar".into(),
+                package_id: "demo".into(),
+                message: "a line".into(),
+            },
+        );
+        let signals = UiSignals::from_state(&state);
+        signals.sync(&state);
+        assert!(has_output(&signals.output_keys, "soar:demo"));
+        assert!(!has_output(&signals.output_keys, "soar:other"));
+        assert!(signals.output_open.get().is_none());
+    }
+
+    /// A non-download phase does not draw a zero-percent progress bar.
+    #[test]
+    fn a_phase_without_a_fraction_has_no_progress_bar() {
+        let progress = RwSignal::new(vec![crate::app::PackageLine {
+            package_id: "soar:demo".into(),
+            status: "Unpacking".into(),
+            ..crate::app::PackageLine::default()
+        }]);
+        assert!(!has_progress(&progress, "soar:demo"));
+        progress.set(vec![crate::app::PackageLine {
+            package_id: "soar:demo".into(),
+            status: "Downloading".into(),
+            progress: Some(0.5),
+            ..crate::app::PackageLine::default()
+        }]);
+        assert!(has_progress(&progress, "soar:demo"));
+    }
+
+    /// Selecting the Updates page starts the first update check.
+    #[test]
+    fn selecting_updates_starts_the_first_check() {
+        let _ = std::panic::catch_unwind(crate::runtime::init);
+        let mut state = AppState::default();
+        assert!(!state.updates_state.loading);
+        crate::app::apply(
+            &mut state,
+            AppMessage::SetView {
+                view: crate::config::View::Updates,
+            },
+        );
+        assert!(state.updates_state.loading);
+        let signals = UiSignals::from_state(&state);
+        signals.sync(&state);
+        assert!(signals.updates_loading.get());
+    }
+
+    /// An empty state builds a page without touching a manager.
+    #[test]
+    fn an_empty_state_builds_a_page() {
+        let state = AppState::default();
+        let signals = UiSignals::from_state(&state);
+        let _ = render_updates(&state, &signals);
     }
 }

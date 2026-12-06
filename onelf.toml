@@ -16,9 +16,11 @@ homepage = "https://github.com/pkgforge/aeris"
 
 [compression]
 level = 22
+payload = "stipple"
 
 [bundle]
 strip = true
 scan-dlopen = true
-vulkan = true
-include = ["libvulkan.so.1", "libvulkan_lvp.so"]
+# winit draws its own decorations, so libdecor and its GTK plugin, which
+# the Wayland framework would bundle, are never loaded.
+no-wayland = true

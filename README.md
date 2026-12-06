@@ -21,7 +21,7 @@
 **Manages your package managers.**
 
 A desktop front end for the ones you already have,
-built with Rust and [GPUI](https://gpui.rs).
+built with Rust and [smudge](https://github.com/QaidVoid/smudge).
 
 </div>
 
@@ -75,8 +75,8 @@ are cut only when there is something new to build.
 
 ### From source
 
-Requires a Rust toolchain and the usual GPUI build dependencies
-(fontconfig, freetype, libxcb, libxkbcommon, wayland, and alsa headers).
+Requires a Rust toolchain. The default smudge build needs no system
+development packages; fonts are loaded at runtime.
 
 ```sh
 cargo build --release
