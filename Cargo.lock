@@ -772,6 +772,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crop"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fa28d21af9044d49bcfb1eceddeeb9fadc6a17207c6a1bf0d841ef0bd9ad36e"
+dependencies = [
+ "str_indices",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3100,7 +3109,9 @@ dependencies = [
 
 [[package]]
 name = "smudge"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dcdb99ff7211b442d58d84c504c7c28fab4f24c1d134eea1c0b70dacd595bd5"
 dependencies = [
  "smudge-core",
  "smudge-image",
@@ -3111,7 +3122,9 @@ dependencies = [
 
 [[package]]
 name = "smudge-a11y"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0be680d3761de4c6828d01ac947efab51879538b62a5b8e62dc50406d015a7c7"
 dependencies = [
  "accesskit",
  "smudge-core",
@@ -3119,7 +3132,9 @@ dependencies = [
 
 [[package]]
 name = "smudge-core"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd7624445625529472df45b3c9517fabf59c2931623812129fca4eab5a8008be"
 dependencies = [
  "slotmap",
  "taffy",
@@ -3128,9 +3143,12 @@ dependencies = [
 
 [[package]]
 name = "smudge-cpu"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8023875d8d4fd2d8ff1119fb4bdc01fbdd4c1de1301b28194a31369a5c97245"
 dependencies = [
  "bytemuck",
+ "png",
  "skrifa",
  "smudge-core",
  "tiny-skia",
@@ -3138,7 +3156,9 @@ dependencies = [
 
 [[package]]
 name = "smudge-image"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "080e7474ac81d3ec225ad052cbd2ffaadd992c9bea7aa268b0889c36ebdd2c4c"
 dependencies = [
  "png",
  "resvg",
@@ -3148,7 +3168,9 @@ dependencies = [
 
 [[package]]
 name = "smudge-platform"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de67fffc702046a32fb10a1dfaf8b458a8dd6ca5c7f7a0e95db4ca8ca1b0fde6"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -3171,7 +3193,9 @@ dependencies = [
 
 [[package]]
 name = "smudge-test"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f46e9f69eb30df86be1dd952eba84ccf52ca993a99d0949dc591de5e4015c45f"
 dependencies = [
  "smudge-core",
  "smudge-cpu",
@@ -3180,8 +3204,11 @@ dependencies = [
 
 [[package]]
 name = "smudge-text"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec4b179353dfdc31089c0389e893ef4245cac62d0a063c0e9882f5027820b9fc"
 dependencies = [
+ "crop",
  "fontique",
  "icu_segmenter",
  "parley",
@@ -3192,7 +3219,9 @@ dependencies = [
 
 [[package]]
 name = "smudge-widgets"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eda5ff1a81c91695f5a32f5164bdc9d29ef2325f07d1db6d0d86bee16dbd1af"
 dependencies = [
  "smudge-core",
  "smudge-text",
@@ -3241,6 +3270,12 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "str_indices"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "strict-num"
